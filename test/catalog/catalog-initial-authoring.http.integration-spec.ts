@@ -170,7 +170,9 @@ describe('Catalog initial authoring HTTP', () => {
     const instructor = await createInstructor(app, observer, plan);
     const invalidInputs: readonly object[] = [
       { title: 'Missing price', lessons: createCourseInput().lessons },
+      { ...createCourseInput(), price: [] },
       { ...createCourseInput(), lessons: [null] },
+      { ...createCourseInput(), lessons: [[]] },
       { ...createCourseInput(), price: { amount: 9007199254740992, currency: 'USD' } },
       {
         ...createCourseInput(),
@@ -237,19 +239,41 @@ describe('Catalog initial authoring HTTP', () => {
     expect(rows).toEqual([{ price_amount: '9007199254740991' }]);
   });
 
-  it('Database constraints reject duplicate lesson order and cross-course candidate pointers', async () => {
+  it('Database constraints reject duplicate lesson order on an unattached draft and cross-course candidate pointers', async () => {
     const instructor = await createInstructor(app, observer, plan);
     const first = await createInitialCourse(app, instructor, 'First constrained candidate');
     const second = await createInitialCourse(app, instructor, 'Second constrained candidate');
 
+    const draftCourse = await observer.query(
+      `INSERT INTO "${plan.schemaName}".catalog_courses (owner_id) VALUES ($1) RETURNING id`,
+      [instructor.userId],
+    );
+    const draftCourseId = draftCourse[0]?.id;
+    if (typeof draftCourseId !== 'string') throw new Error('Expected an unattached draft course.');
+    const draftRevision = await observer.query(
+      `INSERT INTO "${plan.schemaName}".catalog_course_revisions
+       (course_id, revision_number, initial_generation, kind, lifecycle, title, price_amount, price_currency)
+       VALUES ($1, 1, 1, 'INITIAL', 'DRAFT', 'Unattached draft', 1000, 'USD')
+       RETURNING id`,
+      [draftCourseId],
+    );
+    const draftRevisionId = draftRevision[0]?.id;
+    if (typeof draftRevisionId !== 'string')
+      throw new Error('Expected an unattached draft revision.');
+    await observer.query(
+      `INSERT INTO "${plan.schemaName}".catalog_course_revision_lessons
+       (course_revision_id, stable_lesson_id, title, lesson_order)
+       VALUES ($1, gen_random_uuid(), 'Valid draft lesson', 0)`,
+      [draftRevisionId],
+    );
     await expect(
       observer.query(
         `INSERT INTO "${plan.schemaName}".catalog_course_revision_lessons
          (course_revision_id, stable_lesson_id, title, lesson_order)
          VALUES ($1, gen_random_uuid(), 'Duplicate lesson order', 0)`,
-        [first.currentInitialCandidateId],
+        [draftRevisionId],
       ),
-    ).rejects.toThrow();
+    ).rejects.toThrow('uq_catalog_revision_lesson_order');
     await expect(
       observer.query(
         `UPDATE "${plan.schemaName}".catalog_courses
@@ -355,6 +379,82 @@ describe('Catalog initial authoring HTTP', () => {
         [created.currentInitialCandidateId],
       ),
     ).rejects.toThrow();
+  });
+
+  it('C2 accepts UUID-equivalent uppercase course and revision identifiers', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const created = await createInitialCourse(app, instructor, 'Uppercase identifier candidate');
+
+    const replacement = await request(app.getHttpServer())
+      .post(
+        `/api/v1/courses/${created.courseId.toUpperCase()}/initial-candidates/${created.currentInitialCandidateId.toUpperCase()}/replace`,
+      )
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({ ...createCourseInput(), title: 'Uppercase identifier replacement' })
+      .expect(201);
+
+    const replacementId = replacement.body.data.currentInitialCandidateId as string;
+    await expectReplacementSnapshot(
+      observer,
+      plan,
+      created.courseId,
+      created.currentInitialCandidateId,
+      replacementId,
+      'Uppercase identifier candidate',
+      'Uppercase identifier replacement',
+    );
+  });
+
+  it('Database keeps a sealed snapshot immutable after pointer clear and restore in one transaction', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const created = await createInitialCourse(app, instructor, 'Pointer restoration candidate');
+    const runner = observer.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    let transactionClosed = false;
+
+    try {
+      await runner.query(
+        `UPDATE "${plan.schemaName}".catalog_courses
+         SET current_initial_candidate_id = NULL WHERE id = $1`,
+        [created.courseId],
+      );
+      await runner.query('SAVEPOINT attempted_sealed_lesson_append');
+      await expect(
+        runner.query(
+          `INSERT INTO "${plan.schemaName}".catalog_course_revision_lessons
+           (course_revision_id, stable_lesson_id, title, lesson_order)
+           VALUES ($1, gen_random_uuid(), 'Illicit sealed lesson', 99)`,
+          [created.currentInitialCandidateId],
+        ),
+      ).rejects.toThrow('catalog course revision lesson membership is immutable');
+      await runner.query('ROLLBACK TO SAVEPOINT attempted_sealed_lesson_append');
+      await runner.query(
+        `UPDATE "${plan.schemaName}".catalog_courses
+         SET current_initial_candidate_id = $1 WHERE id = $2`,
+        [created.currentInitialCandidateId, created.courseId],
+      );
+      await runner.commitTransaction();
+      transactionClosed = true;
+    } finally {
+      if (!transactionClosed) await runner.rollbackTransaction();
+      await runner.release();
+    }
+
+    await expectCurrentCandidate(
+      observer,
+      plan,
+      created.courseId,
+      created.currentInitialCandidateId,
+    );
+    const lessons = await observer.query(
+      `SELECT title, lesson_order FROM "${plan.schemaName}".catalog_course_revision_lessons
+       WHERE course_revision_id = $1 ORDER BY lesson_order`,
+      [created.currentInitialCandidateId],
+    );
+    expect(lessons).toEqual([{ title: 'First lesson', lesson_order: 0 }]);
   });
 
   it('C2 forbids a non-owner and leaves the initial pointer untouched', async () => {

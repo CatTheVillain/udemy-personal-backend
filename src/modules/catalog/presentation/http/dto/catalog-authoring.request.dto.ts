@@ -7,6 +7,7 @@ import {
   IsDefined,
   IsInt,
   IsNotEmpty,
+  IsObject,
   IsOptional,
   IsString,
   Matches,
@@ -58,6 +59,7 @@ export class CourseAuthoredSnapshotDto {
   public readonly description?: Optional<Nullable<string>>;
 
   @IsDefined()
+  @IsObject()
   @ValidateNested()
   @Type(() => PriceSnapshotDto)
   public readonly price!: PriceSnapshotDto;
@@ -66,6 +68,7 @@ export class CourseAuthoredSnapshotDto {
   @ArrayMinSize(1)
   @ArrayMaxSize(200)
   @ArrayUnique((lesson: Nullable<LessonSnapshotDto>) => lesson?.order)
+  @IsObject({ each: true })
   @ValidateNested({ each: true })
   @Type(() => LessonSnapshotDto)
   public readonly lessons!: readonly LessonSnapshotDto[];

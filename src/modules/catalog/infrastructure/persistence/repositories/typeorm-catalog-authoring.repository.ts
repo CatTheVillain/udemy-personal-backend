@@ -37,6 +37,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
   public async replaceInitial(
     command: ReplaceInitialCandidateCommand,
   ): Promise<ReplaceInitialCandidateResult> {
+    const revisionId = command.revisionId.toLowerCase();
     const courses = this.entityManager.getRepository(CourseEntity);
     const course = await courses.findOne({
       where: { id: command.courseId },
@@ -45,9 +46,9 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     if (course === null) return { kind: 'course_not_found' };
     if (course.ownerId !== command.actorId) return { kind: 'not_owner' };
     if (course.currentPublishedRevisionId !== null) return { kind: 'initial_candidate_superseded' };
-    if (course.currentInitialCandidateId !== command.revisionId) {
+    if (course.currentInitialCandidateId !== revisionId) {
       const revision = await this.entityManager.getRepository(CourseRevisionEntity).findOneBy({
-        id: command.revisionId,
+        id: revisionId,
         courseId: course.id,
       });
       return revision === null
@@ -56,7 +57,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     }
     const revisions = this.entityManager.getRepository(CourseRevisionEntity);
     const current = await revisions.findOne({
-      where: { id: command.revisionId, courseId: course.id },
+      where: { id: revisionId, courseId: course.id },
       lock: { mode: 'pessimistic_write' },
     });
     if (current === null) return { kind: 'revision_not_found' };

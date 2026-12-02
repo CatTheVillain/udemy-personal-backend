@@ -126,6 +126,47 @@ export class AddCatalogInitialAuthoring1760918400000 implements MigrationInterfa
        FOR EACH ROW EXECUTE FUNCTION ${schema}.catalog_current_initial_candidate_guard()`,
     );
     await queryRunner.query(
+      `CREATE TABLE ${schema}.catalog_course_revision_membership_seals (
+        course_revision_id uuid PRIMARY KEY REFERENCES ${schema}.catalog_course_revisions(id),
+        sealed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      )`,
+    );
+    await queryRunner.query(
+      `CREATE OR REPLACE FUNCTION ${schema}.catalog_course_revision_membership_seal_immutable_guard()
+       RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         RAISE EXCEPTION 'catalog course revision lesson membership seal is immutable';
+       END $$`,
+    );
+    await queryRunner.query(
+      `CREATE TRIGGER trg_catalog_course_revision_membership_seal_immutable
+       BEFORE UPDATE OR DELETE ON ${schema}.catalog_course_revision_membership_seals
+       FOR EACH ROW EXECUTE FUNCTION ${schema}.catalog_course_revision_membership_seal_immutable_guard()`,
+    );
+    await queryRunner.query(
+      `CREATE OR REPLACE FUNCTION ${schema}.catalog_course_revision_membership_seal()
+       RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         IF NEW.current_initial_candidate_id IS NOT NULL THEN
+           INSERT INTO ${schema}.catalog_course_revision_membership_seals (course_revision_id)
+           VALUES (NEW.current_initial_candidate_id)
+           ON CONFLICT (course_revision_id) DO NOTHING;
+         END IF;
+         IF NEW.current_published_revision_id IS NOT NULL THEN
+           INSERT INTO ${schema}.catalog_course_revision_membership_seals (course_revision_id)
+           VALUES (NEW.current_published_revision_id)
+           ON CONFLICT (course_revision_id) DO NOTHING;
+         END IF;
+         RETURN NEW;
+       END $$`,
+    );
+    await queryRunner.query(
+      `CREATE TRIGGER trg_catalog_course_revision_membership_seal
+       AFTER INSERT OR UPDATE OF current_initial_candidate_id, current_published_revision_id
+       ON ${schema}.catalog_courses
+       FOR EACH ROW EXECUTE FUNCTION ${schema}.catalog_course_revision_membership_seal()`,
+    );
+    await queryRunner.query(
       `CREATE TABLE ${schema}.catalog_course_revision_lessons (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         course_revision_id uuid NOT NULL REFERENCES ${schema}.catalog_course_revisions(id),
@@ -153,9 +194,8 @@ export class AddCatalogInitialAuthoring1760918400000 implements MigrationInterfa
               AND revision.lifecycle = 'DRAFT'
               AND NOT EXISTS (
                 SELECT 1
-                  FROM ${schema}.catalog_courses
-                 WHERE current_initial_candidate_id = revision.id
-                    OR current_published_revision_id = revision.id
+                  FROM ${schema}.catalog_course_revision_membership_seals seal
+                 WHERE seal.course_revision_id = revision.id
               )
          ) THEN
            RAISE EXCEPTION 'catalog course revision lesson membership is immutable';

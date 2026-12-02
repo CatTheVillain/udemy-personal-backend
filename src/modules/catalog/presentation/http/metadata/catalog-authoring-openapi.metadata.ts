@@ -48,7 +48,9 @@ function authoringDocumentation(
     ApiUnauthorizedResponse(
       problem('The authenticated session is missing, invalid, expired, or revoked.'),
     ),
-    ApiForbiddenResponse(problem('The actor is not an instructor or does not own the course.')),
+    ApiForbiddenResponse(
+      problem('The CSRF token, Origin, instructor right, or course ownership is not accepted.'),
+    ),
     ...(notFound === undefined ? [] : [notFound]),
     ...(conflict === undefined ? [] : [conflict]),
   );
