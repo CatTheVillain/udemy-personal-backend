@@ -45,6 +45,11 @@ interface CourseLessonInput {
   readonly contentProvenanceId: null;
 }
 
+interface UnattachedDraft {
+  readonly courseId: string;
+  readonly revisionId: string;
+}
+
 interface CatalogLockActivityRow {
   readonly blocked_by_locker?: unknown;
 }
@@ -457,6 +462,103 @@ describe('Catalog initial authoring HTTP', () => {
     expect(lessons).toEqual([{ title: 'First lesson', lesson_order: 0 }]);
   });
 
+  it('Database serializes lesson appends and snapshot sealing across separate transactions', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const sealFirst = await createUnattachedDraft(observer, plan, instructor.userId);
+    const firstSealer = observer.createQueryRunner();
+    const firstAppender = observer.createQueryRunner();
+    await firstSealer.connect();
+    await firstAppender.connect();
+    await firstSealer.startTransaction();
+    await firstAppender.startTransaction();
+    let firstSealerClosed = false;
+    let firstAppenderClosed = false;
+    let appendAfterSeal: Promise<unknown> | undefined;
+
+    try {
+      const sealerPid = await databaseBackendPid(firstSealer);
+      await firstSealer.query(
+        `UPDATE "${plan.schemaName}".catalog_courses
+         SET current_initial_candidate_id = $1 WHERE id = $2`,
+        [sealFirst.revisionId, sealFirst.courseId],
+      );
+      appendAfterSeal = firstAppender.query(
+        `INSERT INTO "${plan.schemaName}".catalog_course_revision_lessons
+         (course_revision_id, stable_lesson_id, title, lesson_order)
+         VALUES ($1, gen_random_uuid(), 'Must wait for seal', 0)`,
+        [sealFirst.revisionId],
+      );
+      await waitForObservedCatalogLocks(observer, sealerPid, 1);
+      await firstSealer.commitTransaction();
+      firstSealerClosed = true;
+      await expect(appendAfterSeal).rejects.toThrow(
+        'catalog course revision lesson membership is immutable',
+      );
+      await firstAppender.rollbackTransaction();
+      firstAppenderClosed = true;
+    } finally {
+      if (!firstSealerClosed) await firstSealer.rollbackTransaction();
+      if (!firstAppenderClosed) await firstAppender.rollbackTransaction();
+      await Promise.allSettled([appendAfterSeal].filter(isUnknownPromise));
+      await firstAppender.release();
+      await firstSealer.release();
+    }
+
+    await expectCurrentCandidate(observer, plan, sealFirst.courseId, sealFirst.revisionId);
+    const postSealLessons = await observer.query(
+      `SELECT lesson_order FROM "${plan.schemaName}".catalog_course_revision_lessons
+       WHERE course_revision_id = $1`,
+      [sealFirst.revisionId],
+    );
+    expect(postSealLessons).toEqual([]);
+
+    const appendFirst = await createUnattachedDraft(observer, plan, instructor.userId);
+    const secondAppender = observer.createQueryRunner();
+    const secondSealer = observer.createQueryRunner();
+    await secondAppender.connect();
+    await secondSealer.connect();
+    await secondAppender.startTransaction();
+    await secondSealer.startTransaction();
+    let secondAppenderClosed = false;
+    let secondSealerClosed = false;
+    let sealAfterAppend: Promise<unknown> | undefined;
+
+    try {
+      const appenderPid = await databaseBackendPid(secondAppender);
+      await secondAppender.query(
+        `INSERT INTO "${plan.schemaName}".catalog_course_revision_lessons
+         (course_revision_id, stable_lesson_id, title, lesson_order)
+         VALUES ($1, gen_random_uuid(), 'Valid before seal', 0)`,
+        [appendFirst.revisionId],
+      );
+      sealAfterAppend = secondSealer.query(
+        `UPDATE "${plan.schemaName}".catalog_courses
+         SET current_initial_candidate_id = $1 WHERE id = $2`,
+        [appendFirst.revisionId, appendFirst.courseId],
+      );
+      await waitForObservedCatalogLocks(observer, appenderPid, 1);
+      await secondAppender.commitTransaction();
+      secondAppenderClosed = true;
+      await sealAfterAppend;
+      await secondSealer.commitTransaction();
+      secondSealerClosed = true;
+    } finally {
+      if (!secondAppenderClosed) await secondAppender.rollbackTransaction();
+      if (!secondSealerClosed) await secondSealer.rollbackTransaction();
+      await Promise.allSettled([sealAfterAppend].filter(isUnknownPromise));
+      await secondSealer.release();
+      await secondAppender.release();
+    }
+
+    await expectCurrentCandidate(observer, plan, appendFirst.courseId, appendFirst.revisionId);
+    const preSealLessons = await observer.query(
+      `SELECT title, lesson_order FROM "${plan.schemaName}".catalog_course_revision_lessons
+       WHERE course_revision_id = $1`,
+      [appendFirst.revisionId],
+    );
+    expect(preSealLessons).toEqual([{ title: 'Valid before seal', lesson_order: 0 }]);
+  });
+
   it('C2 forbids a non-owner and leaves the initial pointer untouched', async () => {
     const owner = await createInstructor(app, observer, plan);
     const otherInstructor = await createInstructor(app, observer, plan);
@@ -672,6 +774,29 @@ async function createInitialCourse(
   return data;
 }
 
+async function createUnattachedDraft(
+  source: DataSource,
+  currentPlan: IsolatedPostgresPlan,
+  ownerId: string,
+): Promise<UnattachedDraft> {
+  const course = await source.query(
+    `INSERT INTO "${currentPlan.schemaName}".catalog_courses (owner_id) VALUES ($1) RETURNING id`,
+    [ownerId],
+  );
+  const courseId = course[0]?.id;
+  if (typeof courseId !== 'string') throw new Error('Expected an unattached draft course.');
+  const revision = await source.query(
+    `INSERT INTO "${currentPlan.schemaName}".catalog_course_revisions
+     (course_id, revision_number, initial_generation, kind, lifecycle, title, price_amount, price_currency)
+     VALUES ($1, 1, 1, 'INITIAL', 'DRAFT', 'Unattached draft', 1000, 'USD')
+     RETURNING id`,
+    [courseId],
+  );
+  const revisionId = revision[0]?.id;
+  if (typeof revisionId !== 'string') throw new Error('Expected an unattached draft revision.');
+  return { courseId, revisionId };
+}
+
 async function replaceInitialCandidate(
   application: INestApplication,
   instructor: AuthenticatedActor,
@@ -773,6 +898,10 @@ async function waitForObservedCatalogLocks(
 }
 
 function isResponsePromise(value: Promise<Response> | undefined): value is Promise<Response> {
+  return value !== undefined;
+}
+
+function isUnknownPromise(value: Promise<unknown> | undefined): value is Promise<unknown> {
   return value !== undefined;
 }
 

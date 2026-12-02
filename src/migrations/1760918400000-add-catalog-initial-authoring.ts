@@ -187,16 +187,21 @@ export class AddCatalogInitialAuthoring1760918400000 implements MigrationInterfa
            RAISE EXCEPTION 'catalog course revision lesson membership is immutable';
          END IF;
 
-         IF NOT EXISTS (
+         PERFORM 1
+           FROM ${schema}.catalog_course_revisions revision
+          WHERE revision.id = NEW.course_revision_id
+            AND revision.lifecycle = 'DRAFT'
+          FOR UPDATE;
+
+         IF NOT FOUND THEN
+           RAISE EXCEPTION 'catalog course revision lesson membership is immutable';
+         END IF;
+
+         -- Keep this read separate: under READ COMMITTED it observes a seal committed while FOR UPDATE waited.
+         IF EXISTS (
            SELECT 1
-             FROM ${schema}.catalog_course_revisions revision
-            WHERE revision.id = NEW.course_revision_id
-              AND revision.lifecycle = 'DRAFT'
-              AND NOT EXISTS (
-                SELECT 1
-                  FROM ${schema}.catalog_course_revision_membership_seals seal
-                 WHERE seal.course_revision_id = revision.id
-              )
+             FROM ${schema}.catalog_course_revision_membership_seals seal
+            WHERE seal.course_revision_id = NEW.course_revision_id
          ) THEN
            RAISE EXCEPTION 'catalog course revision lesson membership is immutable';
          END IF;
