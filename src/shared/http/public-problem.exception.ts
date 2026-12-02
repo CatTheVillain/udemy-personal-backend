@@ -13,7 +13,12 @@ export type PublicProblemCode =
   | 'csrf_bootstrap_rate_limited'
   | 'csrf_bootstrap_unavailable'
   | 'csrf_bootstrap_busy'
-  | 'csrf_bootstrap_capacity_unavailable';
+  | 'csrf_bootstrap_capacity_unavailable'
+  | 'catalog_instructor_required'
+  | 'catalog_not_owner'
+  | 'course_not_found'
+  | 'revision_not_found'
+  | 'INITIAL_CANDIDATE_SUPERSEDED';
 
 export class PublicProblemException extends HttpException {
   public constructor(

@@ -4,7 +4,10 @@
   "roots": ["<rootDir>/src", "<rootDir>/test"],
   "testEnvironment": "node",
   "testTimeout": 240000,
-  "testMatch": ["<rootDir>/test/identity/**/*.integration-spec.ts"],
+  "testMatch": [
+    "<rootDir>/test/identity/**/*.integration-spec.ts",
+    "<rootDir>/test/catalog/**/*.integration-spec.ts"
+  ],
   "transform": {
     "^.+\\.(t|j)s$": "ts-jest"
   },

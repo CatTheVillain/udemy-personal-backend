@@ -157,12 +157,14 @@ export class IdentityAuthenticationService {
         if (locked === null) return { kind: 'clear_and_unauthorized' };
         const current = await scope.sessions.findCurrentLockedAuthenticated(locked.id, tokenHash);
         if (current === null) return { kind: 'clear_and_unauthorized' };
+        if (current.userId === null) return { kind: 'clear_and_unauthorized' };
         if (csrfToken === undefined || sha256Hex(csrfToken) !== current.csrfTokenHash) {
           return { kind: 'csrf_invalid' };
         }
         return {
           kind: 'accepted',
           context: {
+            userId: current.userId,
             sessionId: current.id,
             tokenHash,
             csrfTokenHash: current.csrfTokenHash,
