@@ -8,6 +8,10 @@ import { LoginThrottleEntity } from '../entities/login-throttle.entity';
 import { RegistrationThrottleEntity } from '../entities/registration-throttle.entity';
 import { SessionEntity } from '../entities/session.entity';
 import { UserEntity } from '../entities/user.entity';
+import { CourseEntity } from '../../../../catalog/infrastructure/persistence/entities/course.entity';
+import { CourseRevisionEntity } from '../../../../catalog/infrastructure/persistence/entities/course-revision.entity';
+import { CourseRevisionLessonEntity } from '../../../../catalog/infrastructure/persistence/entities/course-revision-lesson.entity';
+import { AddCatalogInitialAuthoring1760918400000 } from '../../../../../migrations/1760918400000-add-catalog-initial-authoring';
 import { AddIdentityAccessAdministration1760832000000 } from '../../../../../migrations/1760832000000-add-identity-access-administration';
 import { InitialIdentityPersistence1760194800000 } from '../../../../../migrations/1760194800000-initial-identity-persistence';
 import { AddIdentityPersistenceInvariants1760194800001 } from '../../../../../migrations/1760194800001-add-identity-persistence-invariants';
@@ -46,6 +50,9 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AccessCapabilityEntity,
       AccessChangeEntity,
       AccessCommandReceiptEntity,
+      CourseEntity,
+      CourseRevisionEntity,
+      CourseRevisionLessonEntity,
     ],
     migrations: [
       InitialIdentityPersistence1760194800000,
@@ -54,6 +61,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddIdentityBootstrapRetentionIndex1760356800000,
       AddIdentityThrottleRetentionIndexes1760443200000,
       AddIdentityAccessAdministration1760832000000,
+      AddCatalogInitialAuthoring1760918400000,
     ],
   };
 }

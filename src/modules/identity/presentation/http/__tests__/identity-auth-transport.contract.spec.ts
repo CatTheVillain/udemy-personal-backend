@@ -90,7 +90,7 @@ describe('Identity HTTP transport contracts', () => {
   it('passes an absence-preserving named authenticated input and exposes accepted context', async () => {
     const checkAuthenticatedCsrf = jest.fn(async (): Promise<AuthenticatedSessionCheck> => ({
       kind: 'accepted',
-      context: { sessionId: 'auth', tokenHash: 'token', csrfTokenHash: 'csrf' },
+      context: { userId: 'user', sessionId: 'auth', tokenHash: 'token', csrfTokenHash: 'csrf' },
     }));
     const request = authenticatedIdentityRequest({
       cookie: '__Host-session=opaque',
@@ -106,6 +106,7 @@ describe('Identity HTTP transport contracts', () => {
       origin: undefined,
     });
     expect(request.identityAuthenticated).toEqual({
+      userId: 'user',
       sessionId: 'auth',
       tokenHash: 'token',
       csrfTokenHash: 'csrf',
@@ -115,6 +116,7 @@ describe('Identity HTTP transport contracts', () => {
   it('binds guard-established contexts through the controller decorators', () => {
     const preAuth = { sessionId: 'pre', tokenHash: 'token', csrfTokenHash: 'csrf' };
     const authenticated = {
+      userId: 'user',
       sessionId: 'auth',
       tokenHash: 'token',
       csrfTokenHash: 'csrf',

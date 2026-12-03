@@ -24,5 +24,6 @@ import { PreAuthCsrfGuard } from './guards/pre-auth-csrf.guard';
     },
     { provide: IDENTITY_CLOCK, useClass: SystemIdentityClock },
   ],
+  exports: [AuthenticatedCsrfGuard, IdentityAuthenticationService],
 })
 export class IdentityAuthModule {}

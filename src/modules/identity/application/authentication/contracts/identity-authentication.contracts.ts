@@ -41,6 +41,7 @@ export interface PreAuthContext {
 }
 
 export interface AuthenticatedSessionContext {
+  readonly userId: string;
   readonly sessionId: string;
   readonly tokenHash: string;
   readonly csrfTokenHash: string;

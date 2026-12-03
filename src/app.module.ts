@@ -4,9 +4,15 @@ import { HelloController } from './modules/system/hello/hello.controller';
 import { IdentityDatabaseModule } from './modules/identity/infrastructure/persistence/composition/identity-database.module';
 import { IdentityPersistenceModule } from './modules/identity/infrastructure/persistence/composition/identity-persistence.module';
 import { IdentityAuthModule } from './modules/identity/presentation/http/identity-auth.module';
+import { CatalogAuthoringModule } from './modules/catalog/presentation/http/catalog-authoring.module';
 
 @Module({
-  imports: [IdentityDatabaseModule, IdentityPersistenceModule, IdentityAuthModule],
+  imports: [
+    IdentityDatabaseModule,
+    IdentityPersistenceModule,
+    IdentityAuthModule,
+    CatalogAuthoringModule,
+  ],
   controllers: [HelloController],
 })
 export class AppModule {}
