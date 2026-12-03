@@ -11,7 +11,9 @@ import { UserEntity } from '../entities/user.entity';
 import { CourseEntity } from '../../../../catalog/infrastructure/persistence/entities/course.entity';
 import { CourseRevisionEntity } from '../../../../catalog/infrastructure/persistence/entities/course-revision.entity';
 import { CourseRevisionLessonEntity } from '../../../../catalog/infrastructure/persistence/entities/course-revision-lesson.entity';
+import { CoursePublicationHistoryEntity } from '../../../../catalog/infrastructure/persistence/entities/course-publication-history.entity';
 import { AddCatalogInitialAuthoring1760918400000 } from '../../../../../migrations/1760918400000-add-catalog-initial-authoring';
+import { AddCatalogInitialModerationPublication1761004800000 } from '../../../../../migrations/1761004800000-add-catalog-initial-moderation-publication';
 import { AddIdentityAccessAdministration1760832000000 } from '../../../../../migrations/1760832000000-add-identity-access-administration';
 import { InitialIdentityPersistence1760194800000 } from '../../../../../migrations/1760194800000-initial-identity-persistence';
 import { AddIdentityPersistenceInvariants1760194800001 } from '../../../../../migrations/1760194800001-add-identity-persistence-invariants';
@@ -53,6 +55,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       CourseEntity,
       CourseRevisionEntity,
       CourseRevisionLessonEntity,
+      CoursePublicationHistoryEntity,
     ],
     migrations: [
       InitialIdentityPersistence1760194800000,
@@ -62,6 +65,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddIdentityThrottleRetentionIndexes1760443200000,
       AddIdentityAccessAdministration1760832000000,
       AddCatalogInitialAuthoring1760918400000,
+      AddCatalogInitialModerationPublication1761004800000,
     ],
   };
 }

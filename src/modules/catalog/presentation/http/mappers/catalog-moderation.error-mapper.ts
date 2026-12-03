@@ -1,0 +1,58 @@
+import {
+  ArgumentsHost,
+  BadRequestException,
+  Catch,
+  ExceptionFilter,
+  HttpStatus,
+} from '@nestjs/common';
+
+import {
+  PublishInitialRevisionOutcome,
+  ReviewInitialRevisionOutcome,
+  SubmitInitialRevisionOutcome,
+} from '../../../application/contracts/catalog-authoring.contracts';
+import { PublicProblemException } from '#shared/http/public-problem.exception';
+import { ProblemDetailsFilter } from '#shared/http/problem-details.filter';
+
+type CatalogModerationFailure = Exclude<
+  SubmitInitialRevisionOutcome | ReviewInitialRevisionOutcome | PublishInitialRevisionOutcome,
+  { readonly kind: 'submitted' } | { readonly kind: 'reviewed' } | { readonly kind: 'published' }
+>;
+
+export function throwCatalogModerationFailure(outcome: CatalogModerationFailure): never {
+  switch (outcome.kind) {
+    case 'instructor_required':
+      throw new PublicProblemException(HttpStatus.FORBIDDEN, 'catalog_instructor_required');
+    case 'content_moderator_required':
+      throw new PublicProblemException(HttpStatus.FORBIDDEN, 'catalog_moderator_required');
+    case 'not_owner':
+      throw new PublicProblemException(HttpStatus.FORBIDDEN, 'catalog_not_owner');
+    case 'self_review_forbidden':
+      throw new PublicProblemException(HttpStatus.FORBIDDEN, 'catalog_self_review_forbidden');
+    case 'course_not_found':
+      throw new PublicProblemException(HttpStatus.NOT_FOUND, 'course_not_found');
+    case 'revision_not_found':
+      throw new PublicProblemException(HttpStatus.NOT_FOUND, 'revision_not_found');
+    case 'revision_not_current_draft':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'REVISION_NOT_CURRENT_DRAFT');
+    case 'revision_not_current_submitted':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'REVISION_NOT_CURRENT_SUBMITTED');
+    case 'revision_not_current_accepted':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'REVISION_NOT_CURRENT_ACCEPTED');
+    case 'stale_source':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'STALE_SOURCE');
+    case 'stale_course_version':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'STALE_COURSE_VERSION');
+  }
+}
+
+/** Maps DTO and empty-command validation only for Catalog moderation transport methods. */
+@Catch(BadRequestException)
+export class CatalogModerationValidationFilter implements ExceptionFilter {
+  public catch(_exception: BadRequestException, host: ArgumentsHost): void {
+    new ProblemDetailsFilter().catch(
+      new PublicProblemException(HttpStatus.BAD_REQUEST, 'validation_error'),
+      host,
+    );
+  }
+}

@@ -4,8 +4,14 @@ import { CATALOG_TRANSACTION_PORT, CatalogTransactionPort } from '../interfaces/
 import {
   CreateCourseCommand,
   CreateCourseOutcome,
+  PublishInitialRevisionCommand,
+  PublishInitialRevisionOutcome,
   ReplaceInitialCandidateCommand,
   ReplaceInitialCandidateOutcome,
+  ReviewInitialRevisionCommand,
+  ReviewInitialRevisionOutcome,
+  SubmitInitialRevisionCommand,
+  SubmitInitialRevisionOutcome,
 } from '../contracts/catalog-authoring.contracts';
 
 @Injectable()
@@ -34,6 +40,49 @@ export class CatalogAuthoringService {
           return { kind: 'instructor_required' };
         }
         return scope.authoring.replaceInitial(command);
+      },
+    });
+  }
+
+  public async submit(
+    command: SubmitInitialRevisionCommand,
+  ): Promise<SubmitInitialRevisionOutcome> {
+    return this.transactions.run({
+      execute: async (scope) => {
+        if (!(await scope.instructorAuthorization.hasInstructorRight(command.actorId))) {
+          return { kind: 'instructor_required' };
+        }
+        return scope.authoring.submitInitial(command);
+      },
+    });
+  }
+
+  public async review(
+    command: ReviewInitialRevisionCommand,
+  ): Promise<ReviewInitialRevisionOutcome> {
+    return this.transactions.run({
+      execute: async (scope) => {
+        if (
+          !(await scope.contentModeratorAuthorization.hasContentModeratorRight(command.actorId))
+        ) {
+          return { kind: 'content_moderator_required' };
+        }
+        return scope.authoring.reviewInitial(command);
+      },
+    });
+  }
+
+  public async publish(
+    command: PublishInitialRevisionCommand,
+  ): Promise<PublishInitialRevisionOutcome> {
+    return this.transactions.run({
+      execute: async (scope) => {
+        if (
+          !(await scope.contentModeratorAuthorization.hasContentModeratorRight(command.actorId))
+        ) {
+          return { kind: 'content_moderator_required' };
+        }
+        return scope.authoring.publishInitial(command);
       },
     });
   }

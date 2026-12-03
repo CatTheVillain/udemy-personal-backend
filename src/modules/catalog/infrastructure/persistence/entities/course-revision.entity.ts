@@ -1,6 +1,10 @@
 import { Column, CreateDateColumn, Entity, PrimaryGeneratedColumn } from 'typeorm';
 
-import { CatalogRevisionKind, CatalogRevisionLifecycle } from '../../../domain/catalog.types';
+import {
+  CatalogReviewClassification,
+  CatalogRevisionKind,
+  CatalogRevisionLifecycle,
+} from '../../../domain/catalog.types';
 import { Nullable } from '#shared/types/absence.types';
 
 const SAFE_BIGINT_TRANSFORMER = {
@@ -30,5 +34,21 @@ export class CourseRevisionEntity {
   @Column({ name: 'price_amount', type: 'bigint', transformer: SAFE_BIGINT_TRANSFORMER })
   public priceAmount!: number;
   @Column({ name: 'price_currency', type: 'char', length: 3 }) public priceCurrency!: string;
+  @Column({ name: 'submitted_by_id', type: 'uuid', nullable: true })
+  public submittedById!: Nullable<string>;
+  @Column({ name: 'submitted_at', type: 'timestamptz', nullable: true })
+  public submittedAt!: Nullable<Date>;
+  @Column({ name: 'reviewed_by_id', type: 'uuid', nullable: true })
+  public reviewedById!: Nullable<string>;
+  @Column({ name: 'reviewed_at', type: 'timestamptz', nullable: true })
+  public reviewedAt!: Nullable<Date>;
+  @Column({ name: 'resolved_classification', type: 'varchar', length: 16, nullable: true })
+  public resolvedClassification!: Nullable<CatalogReviewClassification>;
+  @Column({ name: 'review_reason', type: 'varchar', length: 5000, nullable: true })
+  public reviewReason!: Nullable<string>;
+  @Column({ name: 'reviewed_source_revision_id', type: 'uuid', nullable: true })
+  public reviewedSourceRevisionId!: Nullable<string>;
+  @Column({ name: 'reviewed_course_version', type: 'integer', nullable: true })
+  public reviewedCourseVersion!: Nullable<number>;
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' }) public createdAt!: Date;
 }

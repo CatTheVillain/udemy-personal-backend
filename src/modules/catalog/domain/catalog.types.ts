@@ -3,6 +3,8 @@ import type { Nullable } from '#shared/types/absence.types';
 export type CatalogRevisionKind = 'INITIAL';
 export type CatalogRevisionLifecycle =
   'DRAFT' | 'SUBMITTED' | 'ACCEPTED' | 'RETURNED' | 'SUPERSEDED';
+export type CatalogReviewDecision = 'ACCEPT' | 'RETURN';
+export type CatalogReviewClassification = 'MINOR' | 'ADDITIVE' | 'SUBSTANTIAL';
 
 export interface CatalogAuthoredLesson {
   readonly title: string;
@@ -25,4 +27,21 @@ export interface AuthorCourse {
   readonly currentPublishedRevisionId: Nullable<string>;
   readonly courseVersion: number;
   readonly updatedAt: Date;
+}
+
+export interface RevisionLifecycle {
+  readonly courseId: string;
+  readonly revisionId: string;
+  readonly lifecycle: CatalogRevisionLifecycle;
+  readonly courseVersion: number;
+  readonly submittedAt: Nullable<Date>;
+  readonly reviewedAt: Nullable<Date>;
+  readonly resolvedClassification: Nullable<CatalogReviewClassification>;
+}
+
+export interface CoursePublication {
+  readonly courseId: string;
+  readonly publishedRevisionId: string;
+  readonly courseVersion: number;
+  readonly publishedAt: Date;
 }
