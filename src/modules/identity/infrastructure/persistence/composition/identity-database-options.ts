@@ -12,8 +12,10 @@ import { CourseEntity } from '../../../../catalog/infrastructure/persistence/ent
 import { CourseRevisionEntity } from '../../../../catalog/infrastructure/persistence/entities/course-revision.entity';
 import { CourseRevisionLessonEntity } from '../../../../catalog/infrastructure/persistence/entities/course-revision-lesson.entity';
 import { CoursePublicationHistoryEntity } from '../../../../catalog/infrastructure/persistence/entities/course-publication-history.entity';
+import { CoursePublicListingEntity } from '../../../../catalog/infrastructure/persistence/entities/course-public-listing.entity';
 import { AddCatalogInitialAuthoring1760918400000 } from '../../../../../migrations/1760918400000-add-catalog-initial-authoring';
 import { AddCatalogInitialModerationPublication1761004800000 } from '../../../../../migrations/1761004800000-add-catalog-initial-moderation-publication';
+import { AddCatalogInitialPublicListing1761091200000 } from '../../../../../migrations/1761091200000-add-catalog-initial-public-listing';
 import { AddIdentityAccessAdministration1760832000000 } from '../../../../../migrations/1760832000000-add-identity-access-administration';
 import { InitialIdentityPersistence1760194800000 } from '../../../../../migrations/1760194800000-initial-identity-persistence';
 import { AddIdentityPersistenceInvariants1760194800001 } from '../../../../../migrations/1760194800001-add-identity-persistence-invariants';
@@ -56,6 +58,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       CourseRevisionEntity,
       CourseRevisionLessonEntity,
       CoursePublicationHistoryEntity,
+      CoursePublicListingEntity,
     ],
     migrations: [
       InitialIdentityPersistence1760194800000,
@@ -66,6 +69,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddIdentityAccessAdministration1760832000000,
       AddCatalogInitialAuthoring1760918400000,
       AddCatalogInitialModerationPublication1761004800000,
+      AddCatalogInitialPublicListing1761091200000,
     ],
   };
 }

@@ -24,6 +24,7 @@ import {
 } from '../../../domain/catalog.types';
 import { CourseEntity } from '../entities/course.entity';
 import { CoursePublicationHistoryEntity } from '../entities/course-publication-history.entity';
+import { CoursePublicListingEntity } from '../entities/course-public-listing.entity';
 import { CourseRevisionEntity } from '../entities/course-revision.entity';
 import { CourseRevisionLessonEntity } from '../entities/course-revision-lesson.entity';
 import { AuthorCoursePersistenceMapper } from '../mappers/author-course.persistence-mapper';
@@ -178,6 +179,10 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
         courseVersion: persistedCourse.courseVersion,
       }),
     );
+    await this.entityManager.getRepository(CoursePublicListingEntity).insert({
+      courseId: persistedCourse.id,
+      publicationHistoryId: history.id,
+    });
     return {
       kind: 'published',
       publication: CoursePublicationHistoryPersistenceMapper.toDomain(history),
