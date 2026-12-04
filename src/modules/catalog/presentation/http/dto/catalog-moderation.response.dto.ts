@@ -68,3 +68,43 @@ export class PublicationApiResponseDto {
     this.data = data;
   }
 }
+
+export class PublicVisibilityDto {
+  @ApiProperty({ format: 'uuid' }) public readonly courseId: string;
+  @ApiProperty({ type: 'integer', minimum: 0 }) public readonly courseVersion: number;
+  @ApiProperty({ enum: ['LISTED', 'UNLISTED'] }) public readonly listingState: string;
+  @ApiProperty({ enum: ['NONE', 'WHOLE_COURSE', 'AFFECTED_LESSONS'] })
+  public readonly restrictionScope: string;
+  @ApiProperty({
+    enum: [
+      'UNLIST',
+      'RELIST',
+      'RESTRICT_WHOLE_COURSE',
+      'RESTRICT_AFFECTED_LESSONS',
+      'RESTORE_RESTRICTION',
+    ],
+  })
+  public readonly action: string;
+
+  public constructor(
+    courseId: string,
+    courseVersion: number,
+    listingState: string,
+    restrictionScope: string,
+    action: string,
+  ) {
+    this.courseId = courseId;
+    this.courseVersion = courseVersion;
+    this.listingState = listingState;
+    this.restrictionScope = restrictionScope;
+    this.action = action;
+  }
+}
+
+export class PublicVisibilityApiResponseDto {
+  @ApiProperty({ type: () => PublicVisibilityDto }) public readonly data: PublicVisibilityDto;
+
+  public constructor(data: PublicVisibilityDto) {
+    this.data = data;
+  }
+}

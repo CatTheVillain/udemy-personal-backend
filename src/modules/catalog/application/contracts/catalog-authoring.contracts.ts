@@ -5,6 +5,9 @@ import {
   CatalogReviewDecision,
   CoursePublication,
   RevisionLifecycle,
+  CatalogRestrictionReason,
+  CatalogVisibilityAction,
+  PublicVisibility,
 } from '../../domain/catalog.types';
 import type { Nullable } from '#shared/types/absence.types';
 
@@ -41,6 +44,25 @@ export interface PublishInitialRevisionCommand {
   readonly revisionId: string;
   readonly expectedCourseVersion: number;
 }
+
+export interface ChangePublicVisibilityCommand {
+  readonly actorId: string;
+  readonly courseId: string;
+  readonly action: CatalogVisibilityAction;
+  readonly expectedCourseVersion: number;
+  readonly restrictionReason: Nullable<CatalogRestrictionReason>;
+  readonly affectedStableLessonIds: readonly string[];
+}
+
+export type ChangePublicVisibilityOutcome =
+  | { readonly kind: 'visibility_changed'; readonly visibility: PublicVisibility }
+  | { readonly kind: 'content_moderator_required' }
+  | { readonly kind: 'course_not_found' }
+  | { readonly kind: 'stale_course_version' }
+  | { readonly kind: 'visibility_state_unconfirmed' }
+  | { readonly kind: 'visibility_no_state_change' }
+  | { readonly kind: 'visibility_restriction_not_active' }
+  | { readonly kind: 'visibility_affected_lessons_invalid' };
 
 export type CatalogAuthoringOutcome =
   | { readonly kind: 'created'; readonly course: AuthorCourse }

@@ -1,5 +1,7 @@
 import {
   CreateCourseCommand,
+  ChangePublicVisibilityCommand,
+  ChangePublicVisibilityOutcome,
   PublishInitialRevisionCommand,
   ReplaceInitialCandidateCommand,
   PublishInitialRevisionOutcome,
@@ -35,10 +37,15 @@ export interface CatalogAuthoringRepositoryPort {
   publishInitial(command: PublishInitialRevisionCommand): Promise<PublishInitialRevisionOutcome>;
 }
 
+export interface CatalogPublicVisibilityRepositoryPort {
+  change(command: ChangePublicVisibilityCommand): Promise<ChangePublicVisibilityOutcome>;
+}
+
 export interface CatalogTransactionScope {
   readonly instructorAuthorization: InstructorAuthorizationPort;
   readonly contentModeratorAuthorization: ContentModeratorAuthorizationPort;
   readonly authoring: CatalogAuthoringRepositoryPort;
+  readonly publicVisibility: CatalogPublicVisibilityRepositoryPort;
 }
 
 export interface CatalogTransactionWork<Result> {

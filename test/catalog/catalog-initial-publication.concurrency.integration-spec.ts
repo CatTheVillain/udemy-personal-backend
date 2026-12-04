@@ -7,6 +7,8 @@ import request, { Response, Test } from 'supertest';
 import { DataSource, QueryRunner } from 'typeorm';
 
 import { AppModule } from '../../src/app.module';
+import { AddCatalogInitialPublicListing1761091200000 } from '../../src/migrations/1761091200000-add-catalog-initial-public-listing';
+import { AddCatalogPublicVisibility1761177600000 } from '../../src/migrations/1761177600000-add-catalog-public-visibility';
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import { configureApplication } from '../../src/main';
 import {
@@ -148,6 +150,31 @@ describe('Catalog initial publication concurrency', () => {
     }
   });
 
+  it('rolls back first publication when initial marker visibility-state insertion fails', async () => {
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createAcceptedInitial(app, moderator);
+    const removeFault = await installInitialVisibilityStateFailure();
+
+    try {
+      await publish(app, moderator, draft, draft.courseVersion).expect(500);
+      await expectUnpublishedAcceptedState(draft);
+      const states = await observer.query(
+        `SELECT COUNT(*)::integer AS count
+         FROM "${plan.schemaName}".catalog_course_public_visibility_states WHERE course_id = $1`,
+        [draft.courseId],
+      );
+      expect(states).toEqual([{ count: 0 }]);
+      const events = await observer.query(
+        `SELECT COUNT(*)::integer AS count
+         FROM "${plan.schemaName}".catalog_course_public_visibility_events WHERE course_id = $1`,
+        [draft.courseId],
+      );
+      expect(events).toEqual([{ count: 0 }]);
+    } finally {
+      await removeFault();
+    }
+  });
+
   it('does not backfill an initial public listing for a publication created before the migration', async () => {
     const legacyPlan = createIsolatedPostgresPlan(
       createIsolatedPostgresEnvironment(randomBytes(32).toString('hex'), await loopbackPort()),
@@ -211,6 +238,81 @@ describe('Catalog initial publication concurrency', () => {
     }
   });
 
+  it('seeds marker-proven visibility state while leaving pre-marker publications unconfirmed', async () => {
+    const legacyPlan = createIsolatedPostgresPlan(
+      createIsolatedPostgresEnvironment(randomBytes(32).toString('hex'), await loopbackPort()),
+    );
+    const legacyRun = await startIsolatedPostgres(legacyPlan);
+    const originalObserver = activeObserver;
+    const originalPlan = activePlan;
+    let legacyApplication: INestApplication | undefined;
+    let legacyObserver: DataSource | undefined;
+    let verification: DataSource | undefined;
+
+    try {
+      await legacyRun.migrate({ createDataSource: createPrePublicVisibilityDataSource });
+      applyEnvironment(legacyPlan);
+      legacyObserver = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(legacyPlan));
+      await legacyObserver.initialize();
+      activeObserver = legacyObserver;
+      activePlan = legacyPlan;
+      legacyApplication = await createCatalogApplication();
+      const moderator = await createModerator(legacyApplication, legacyObserver, legacyPlan);
+      const markerProven = await createAcceptedInitial(legacyApplication, moderator);
+      const preMarker = await createAcceptedInitial(legacyApplication, moderator);
+      await persistPrePublicVisibilityPublication(
+        legacyObserver,
+        markerProven,
+        moderator.userId,
+        true,
+      );
+      await persistPrePublicVisibilityPublication(
+        legacyObserver,
+        preMarker,
+        moderator.userId,
+        false,
+      );
+      await legacyApplication.close();
+      legacyApplication = undefined;
+      await legacyObserver.destroy();
+      legacyObserver = undefined;
+
+      await legacyRun.migrate({ createDataSource: createIdentityDataSource });
+      verification = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(legacyPlan));
+      await verification.initialize();
+      const states = await verification.query(
+        `SELECT course_id, listing_state, listing_reason, restriction_scope, restriction_reason,
+                source_kind, current_event_id, marker_history_id
+         FROM "${legacyPlan.schemaName}".catalog_course_public_visibility_states
+         ORDER BY course_id`,
+      );
+      expect(states).toEqual([
+        {
+          course_id: markerProven.courseId,
+          listing_state: 'LISTED',
+          listing_reason: 'NONE',
+          restriction_scope: 'NONE',
+          restriction_reason: 'NONE',
+          source_kind: 'INITIAL_MARKER',
+          current_event_id: null,
+          marker_history_id: expect.any(String),
+        },
+      ]);
+    } finally {
+      activeObserver = originalObserver;
+      activePlan = originalPlan;
+      applyEnvironment(originalPlan);
+      const results = await Promise.allSettled([
+        legacyApplication?.close() ?? Promise.resolve(),
+        legacyObserver?.isInitialized ? legacyObserver.destroy() : Promise.resolve(),
+        verification?.isInitialized ? verification.destroy() : Promise.resolve(),
+        legacyRun.cleanup(),
+      ]);
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed?.status === 'rejected') throw failed.reason;
+    }
+  });
+
   it('C5 serializes two publication contenders behind an observed PostgreSQL Course lock', async () => {
     const firstModerator = await createModerator(app, observer, plan);
     const secondModerator = await createModerator(app, observer, plan);
@@ -253,6 +355,143 @@ describe('Catalog initial publication concurrency', () => {
       await locker.destroy();
       await Promise.allSettled([first, second].filter(isResponsePromise));
       await secondApplication.close();
+    }
+  });
+
+  it('serializes distinct moderators behind the Course lock with one event and stale-version loser', async () => {
+    const firstModerator = await createModerator(app, observer, plan);
+    const secondModerator = await createModerator(app, observer, plan);
+    expect(firstModerator.userId).not.toBe(secondModerator.userId);
+    const draft = await createAcceptedInitial(app, firstModerator);
+    await publish(app, firstModerator, draft, draft.courseVersion).expect(200);
+    const expectedCourseVersion = draft.courseVersion + 1;
+    let secondApplication: INestApplication | undefined;
+    let locker: DataSource | undefined;
+    let runner: QueryRunner | undefined;
+    let transactionClosed = false;
+    let first: Promise<Response> | undefined;
+    let second: Promise<Response> | undefined;
+
+    try {
+      secondApplication = await createCatalogApplication();
+      locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
+      await locker.initialize();
+      runner = locker.createQueryRunner();
+      await runner.connect();
+      await runner.startTransaction();
+      const lockerBackendPid = await databaseBackendPid(runner);
+      await runner.query(
+        `SELECT id FROM "${plan.schemaName}".catalog_courses WHERE id = $1 FOR UPDATE`,
+        [draft.courseId],
+      );
+      first = dispatchVisibility(app, firstModerator, draft.courseId, {
+        action: 'UNLIST',
+        expectedCourseVersion,
+      });
+      await waitForObservedCourseLockWaiters(observer, lockerBackendPid, 1);
+      second = dispatchVisibility(secondApplication, secondModerator, draft.courseId, {
+        action: 'UNLIST',
+        expectedCourseVersion,
+      });
+      await waitForObservedCourseLockWaiters(observer, lockerBackendPid, 2);
+      await runner.commitTransaction();
+      transactionClosed = true;
+
+      const responses = await Promise.all([first, second]);
+      expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+      expect(responses.find((response) => response.status === 409)?.body.code).toBe(
+        'STALE_COURSE_VERSION',
+      );
+      const durableState = await observer.query(
+        `SELECT course.course_version, state.listing_state, state.restriction_scope,
+                state.current_event_id, state.marker_history_id
+         FROM "${plan.schemaName}".catalog_courses AS course
+         INNER JOIN "${plan.schemaName}".catalog_course_public_visibility_states AS state
+           ON state.course_id = course.id
+         WHERE course.id = $1`,
+        [draft.courseId],
+      );
+      expect(durableState).toEqual([
+        {
+          course_version: expectedCourseVersion + 1,
+          listing_state: 'UNLISTED',
+          restriction_scope: 'NONE',
+          current_event_id: expect.any(String),
+          marker_history_id: null,
+        },
+      ]);
+      const eventCount = await observer.query(
+        `SELECT COUNT(*)::integer AS count
+         FROM "${plan.schemaName}".catalog_course_public_visibility_events WHERE course_id = $1`,
+        [draft.courseId],
+      );
+      expect(eventCount).toEqual([{ count: 1 }]);
+    } finally {
+      if (runner?.isTransactionActive && !transactionClosed) await runner.rollbackTransaction();
+      if (runner !== undefined && !runner.isReleased) await runner.release();
+      if (locker?.isInitialized) await locker.destroy();
+      await Promise.allSettled([first, second].filter(isResponsePromise));
+      if (secondApplication !== undefined) await secondApplication.close();
+    }
+  });
+
+  it('denies moderation after separate capability revocation while Course state remains unchanged', async () => {
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createAcceptedInitial(app, moderator);
+    await publish(app, moderator, draft, draft.courseVersion).expect(200);
+    const expectedCourseVersion = draft.courseVersion + 1;
+    const locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
+    await locker.initialize();
+    const runner = locker.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    const lockerBackendPid = await databaseBackendPid(runner);
+    let transactionClosed = false;
+    let mutation: Promise<Response> | undefined;
+
+    try {
+      await lockCapability(runner, moderator.userId, 'content_moderator');
+      mutation = dispatchVisibility(app, moderator, draft.courseId, {
+        action: 'UNLIST',
+        expectedCourseVersion,
+      });
+      await waitForObservedCatalogLocks(observer, lockerBackendPid, 1);
+      await revokeCapability(runner, moderator.userId, 'content_moderator');
+      await runner.commitTransaction();
+      transactionClosed = true;
+
+      const response = await mutation;
+      expect(response.status).toBe(403);
+      expect(response.body.code).toBe('catalog_moderator_required');
+      const durableState = await observer.query(
+        `SELECT course.course_version, state.listing_state, state.restriction_scope,
+                state.current_event_id, state.marker_history_id
+         FROM "${plan.schemaName}".catalog_courses AS course
+         INNER JOIN "${plan.schemaName}".catalog_course_public_visibility_states AS state
+           ON state.course_id = course.id
+         WHERE course.id = $1`,
+        [draft.courseId],
+      );
+      expect(durableState).toEqual([
+        {
+          course_version: expectedCourseVersion,
+          listing_state: 'LISTED',
+          restriction_scope: 'NONE',
+          current_event_id: null,
+          marker_history_id: expect.any(String),
+        },
+      ]);
+      const eventCount = await observer.query(
+        `SELECT COUNT(*)::integer AS count
+         FROM "${plan.schemaName}".catalog_course_public_visibility_events WHERE course_id = $1`,
+        [draft.courseId],
+      );
+      expect(eventCount).toEqual([{ count: 0 }]);
+    } finally {
+      if (!transactionClosed) await runner.rollbackTransaction();
+      await runner.release();
+      await locker.destroy();
+      await Promise.allSettled([mutation].filter(isResponsePromise));
     }
   });
 
@@ -495,6 +734,20 @@ async function dispatchPublish(
   return publish(application, moderator, draft, expectedCourseVersion);
 }
 
+async function dispatchVisibility(
+  application: INestApplication,
+  moderator: AuthenticatedActor,
+  courseId: string,
+  input: object,
+): Promise<Response> {
+  return request(application.getHttpServer())
+    .post(`/api/v1/moderation/courses/${courseId}/public-visibility`)
+    .set('Origin', ORIGIN)
+    .set('Cookie', moderator.cookie)
+    .set('X-CSRF-Token', moderator.csrfToken)
+    .send(input);
+}
+
 async function dispatchReview(
   application: INestApplication,
   moderator: AuthenticatedActor,
@@ -616,14 +869,93 @@ async function installInitialPublicListingFailure(): Promise<() => Promise<void>
   };
 }
 
+async function installInitialVisibilityStateFailure(): Promise<() => Promise<void>> {
+  const functionName = 'catalog_test_reject_initial_visibility_state';
+  const triggerName = 'trg_catalog_test_reject_initial_visibility_state';
+  await activeObserver.query(
+    `CREATE FUNCTION "${activePlan.schemaName}".${functionName}()
+     RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       RAISE EXCEPTION 'controlled initial visibility state failure' USING ERRCODE = 'P0001';
+     END $$`,
+  );
+  await activeObserver.query(
+    `CREATE TRIGGER ${triggerName}
+     BEFORE INSERT ON "${activePlan.schemaName}".catalog_course_public_visibility_states
+     FOR EACH ROW EXECUTE FUNCTION "${activePlan.schemaName}".${functionName}()`,
+  );
+  return async (): Promise<void> => {
+    await activeObserver.query(
+      `DROP TRIGGER IF EXISTS ${triggerName}
+       ON "${activePlan.schemaName}".catalog_course_public_visibility_states`,
+    );
+    await activeObserver.query(
+      `DROP FUNCTION IF EXISTS "${activePlan.schemaName}".${functionName}()`,
+    );
+  };
+}
+
 function createPreInitialListingDataSource(options: IsolatedPostgresDatabaseOptions): DataSource {
   const source = createIdentityDataSource(options);
-  if (!Array.isArray(source.options.migrations) || source.options.migrations.length === 0) {
+  if (!Array.isArray(source.options.migrations)) {
     throw new Error('Expected ordered identity migrations.');
+  }
+  const initialListingMigrationIndex = source.options.migrations.indexOf(
+    AddCatalogInitialPublicListing1761091200000,
+  );
+  if (initialListingMigrationIndex < 0) {
+    throw new Error('Expected registered initial public listing migration.');
   }
   return new DataSource({
     ...source.options,
-    migrations: source.options.migrations.slice(0, -1),
+    migrations: source.options.migrations.slice(0, initialListingMigrationIndex),
+  });
+}
+
+function createPrePublicVisibilityDataSource(options: IsolatedPostgresDatabaseOptions): DataSource {
+  const source = createIdentityDataSource(options);
+  if (!Array.isArray(source.options.migrations)) {
+    throw new Error('Expected ordered identity migrations.');
+  }
+  const visibilityMigrationIndex = source.options.migrations.indexOf(
+    AddCatalogPublicVisibility1761177600000,
+  );
+  if (visibilityMigrationIndex < 0) {
+    throw new Error('Expected registered public visibility migration.');
+  }
+  return new DataSource({
+    ...source.options,
+    migrations: source.options.migrations.slice(0, visibilityMigrationIndex),
+  });
+}
+
+async function persistPrePublicVisibilityPublication(
+  source: DataSource,
+  draft: InitialCourseResponse,
+  moderatorId: string,
+  markerProven: boolean,
+): Promise<void> {
+  await source.transaction(async (manager) => {
+    await manager.query(
+      `UPDATE "${activePlan.schemaName}".catalog_courses
+       SET current_published_revision_id = $2, current_initial_candidate_id = NULL,
+           course_version = $3 WHERE id = $1`,
+      [draft.courseId, draft.currentInitialCandidateId, draft.courseVersion + 1],
+    );
+    const history = await manager.query(
+      `INSERT INTO "${activePlan.schemaName}".catalog_course_publication_history
+       (course_id, published_revision_id, previous_published_revision_id, published_by_id, course_version)
+       VALUES ($1, $2, NULL, $3, $4) RETURNING id`,
+      [draft.courseId, draft.currentInitialCandidateId, moderatorId, draft.courseVersion + 1],
+    );
+    const historyId = history[0]?.id;
+    if (markerProven && typeof historyId === 'string') {
+      await manager.query(
+        `INSERT INTO "${activePlan.schemaName}".catalog_course_public_listings
+         (course_id, publication_history_id) VALUES ($1, $2)`,
+        [draft.courseId, historyId],
+      );
+    }
   });
 }
 

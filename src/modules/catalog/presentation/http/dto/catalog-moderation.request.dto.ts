@@ -5,6 +5,8 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsUUID,
+  IsArray,
   Max,
   MaxLength,
   Min,
@@ -41,4 +43,29 @@ export class PublishCourseRevisionDto {
   @Min(0)
   @Max(2147483647)
   public readonly expectedCourseVersion!: number;
+}
+
+export class ChangePublicVisibilityDto {
+  @IsIn([
+    'UNLIST',
+    'RELIST',
+    'RESTRICT_WHOLE_COURSE',
+    'RESTRICT_AFFECTED_LESSONS',
+    'RESTORE_RESTRICTION',
+  ])
+  public readonly action!: string;
+
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  public readonly expectedCourseVersion!: number;
+
+  @IsOptional()
+  @IsIn(['SIGNIFICANT_ERROR', 'DANGEROUS_OR_RIGHTS'])
+  public readonly reason?: Optional<Nullable<string>>;
+
+  @IsOptional()
+  @IsArray()
+  @IsUUID('4', { each: true })
+  public readonly affectedStableLessonIds?: Optional<readonly string[]>;
 }

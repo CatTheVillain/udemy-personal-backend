@@ -17,6 +17,7 @@ import {
 import { ProblemDetailsDto } from '#shared/http/problem-details';
 import {
   PublicationApiResponseDto,
+  PublicVisibilityApiResponseDto,
   RevisionLifecycleApiResponseDto,
 } from '../dto/catalog-moderation.response.dto';
 
@@ -48,6 +49,18 @@ export function ApiPublishCourseRevisionDocumentation(): MethodDecorator {
   );
 }
 
+export function ApiChangePublicVisibilityDocumentation(): MethodDecorator {
+  return applyDecorators(
+    ApiBody({ schema: CHANGE_PUBLIC_VISIBILITY_REQUEST_SCHEMA }),
+    moderationDocumentation(
+      ApiOperation({ summary: 'Change public visibility for a published course' }),
+      ApiOkResponse({ type: PublicVisibilityApiResponseDto }),
+      ApiNotFoundResponse(problem('The requested course was not found.')),
+      ApiConflictResponse(problem('The visibility state or requested transition is not current.')),
+    ),
+  );
+}
+
 const REVIEW_COURSE_REVISION_REQUEST_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -73,6 +86,54 @@ const PUBLISH_COURSE_REVISION_REQUEST_SCHEMA = {
     expectedCourseVersion: { type: 'integer', minimum: 0, maximum: 2147483647 },
   },
 };
+
+const UUID_V4_SCHEMA = {
+  type: 'string',
+  format: 'uuid',
+  description: 'UUID v4 of a stable lesson.',
+  pattern: '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89ABab][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$',
+};
+
+const CHANGE_PUBLIC_VISIBILITY_REQUEST_SCHEMA = {
+  oneOf: [
+    visibilityActionSchema('UNLIST'),
+    visibilityActionSchema('RELIST'),
+    visibilityActionSchema('RESTORE_RESTRICTION'),
+    visibilityActionSchema('RESTRICT_WHOLE_COURSE', ['reason']),
+    visibilityActionSchema('RESTRICT_AFFECTED_LESSONS', ['reason', 'affectedStableLessonIds']),
+  ],
+};
+
+function visibilityActionSchema(
+  action: string,
+  extraRequired: readonly string[] = [],
+): Record<string, unknown> {
+  const restrictionProperties =
+    action === 'RESTRICT_WHOLE_COURSE'
+      ? { reason: { type: 'string', enum: ['SIGNIFICANT_ERROR', 'DANGEROUS_OR_RIGHTS'] } }
+      : action === 'RESTRICT_AFFECTED_LESSONS'
+        ? {
+            reason: { type: 'string', enum: ['SIGNIFICANT_ERROR', 'DANGEROUS_OR_RIGHTS'] },
+            affectedStableLessonIds: {
+              type: 'array',
+              description: 'Lesson ID uniqueness is case-insensitive.',
+              minItems: 1,
+              items: UUID_V4_SCHEMA,
+              uniqueItems: true,
+            },
+          }
+        : {};
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['action', 'expectedCourseVersion', ...extraRequired],
+    properties: {
+      action: { type: 'string', enum: [action] },
+      expectedCourseVersion: { type: 'integer', minimum: 0, maximum: 2147483647 },
+      ...restrictionProperties,
+    },
+  };
+}
 
 function moderationDocumentation(
   operation: MethodDecorator,
