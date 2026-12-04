@@ -8,9 +8,9 @@ export class RevisionLifecycleDto {
   @ApiProperty({ enum: ['DRAFT', 'SUBMITTED', 'ACCEPTED', 'RETURNED', 'SUPERSEDED'] })
   public readonly lifecycle: string;
   @ApiProperty({ minimum: 0 }) public readonly courseVersion: number;
-  @ApiProperty({ format: 'date-time', nullable: true })
+  @ApiProperty({ type: String, format: 'date-time', nullable: true })
   public readonly submittedAt: Nullable<string>;
-  @ApiProperty({ format: 'date-time', nullable: true })
+  @ApiProperty({ type: String, format: 'date-time', nullable: true })
   public readonly reviewedAt: Nullable<string>;
   @ApiProperty({ enum: ['MINOR', 'ADDITIVE', 'SUBSTANTIAL'], nullable: true })
   public readonly resolvedClassification: Nullable<string>;

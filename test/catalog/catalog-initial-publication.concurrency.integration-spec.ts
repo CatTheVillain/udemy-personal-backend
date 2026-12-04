@@ -33,6 +33,13 @@ interface InitialCourseResponse {
 }
 
 interface CatalogLockActivityRow {
+  readonly blocking_pids?: unknown;
+  readonly pid?: unknown;
+  readonly query?: unknown;
+  readonly wait_event_type?: unknown;
+}
+
+interface ObservedLockRow {
   readonly blocked_by_locker?: unknown;
 }
 
@@ -106,8 +113,10 @@ describe('Catalog initial publication concurrency', () => {
   });
 
   it('C5 serializes two publication contenders behind an observed PostgreSQL Course lock', async () => {
-    const moderator = await createModerator(app, observer, plan);
-    const draft = await createAcceptedInitial(app, moderator);
+    const firstModerator = await createModerator(app, observer, plan);
+    const secondModerator = await createModerator(app, observer, plan);
+    expect(firstModerator.userId).not.toBe(secondModerator.userId);
+    const draft = await createAcceptedInitial(app, firstModerator);
     const secondApplication = await createCatalogApplication();
     const locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
     await locker.initialize();
@@ -124,10 +133,10 @@ describe('Catalog initial publication concurrency', () => {
         `SELECT id FROM "${plan.schemaName}".catalog_courses WHERE id = $1 FOR UPDATE`,
         [draft.courseId],
       );
-      first = dispatchPublish(app, moderator, draft, draft.courseVersion);
-      await waitForObservedCatalogLocks(observer, lockerBackendPid, 1);
-      second = dispatchPublish(secondApplication, moderator, draft, draft.courseVersion);
-      await waitForObservedCatalogLocks(observer, lockerBackendPid, 2);
+      first = dispatchPublish(app, firstModerator, draft, draft.courseVersion);
+      await waitForObservedCourseLockWaiters(observer, lockerBackendPid, 1);
+      second = dispatchPublish(secondApplication, secondModerator, draft, draft.courseVersion);
+      await waitForObservedCourseLockWaiters(observer, lockerBackendPid, 2);
       await runner.commitTransaction();
       transactionClosed = true;
 
@@ -136,7 +145,8 @@ describe('Catalog initial publication concurrency', () => {
       expect(responses.find((response) => response.status === 409)?.body.code).toBe(
         'REVISION_NOT_CURRENT_ACCEPTED',
       );
-      await expectPublishedState(draft, moderator.userId);
+      const winningModerator = responses[0]?.status === 200 ? firstModerator : secondModerator;
+      await expectPublishedState(draft, winningModerator.userId);
     } finally {
       if (!transactionClosed) await runner.rollbackTransaction();
       await runner.release();
@@ -148,7 +158,9 @@ describe('Catalog initial publication concurrency', () => {
 
   it('C4 serializes two review contenders behind an observed PostgreSQL Course lock', async () => {
     const owner = await createInstructor(app, observer, plan);
-    const moderator = await createModerator(app, observer, plan);
+    const firstModerator = await createModerator(app, observer, plan);
+    const secondModerator = await createModerator(app, observer, plan);
+    expect(firstModerator.userId).not.toBe(secondModerator.userId);
     const draft = await createInitialCourse(app, owner);
     await submit(app, owner, draft).expect(200);
     const secondApplication = await createCatalogApplication();
@@ -167,16 +179,17 @@ describe('Catalog initial publication concurrency', () => {
         `SELECT id FROM "${plan.schemaName}".catalog_courses WHERE id = $1 FOR UPDATE`,
         [draft.courseId],
       );
-      first = dispatchReview(app, moderator, draft, { decision: 'ACCEPT' });
-      await waitForObservedCatalogLocks(observer, lockerBackendPid, 1);
-      second = dispatchReview(secondApplication, moderator, draft, { decision: 'ACCEPT' });
-      await waitForObservedCatalogLocks(observer, lockerBackendPid, 2);
+      first = dispatchReview(app, firstModerator, draft, { decision: 'ACCEPT' });
+      await waitForObservedCourseLockWaiters(observer, lockerBackendPid, 1);
+      second = dispatchReview(secondApplication, secondModerator, draft, { decision: 'ACCEPT' });
+      await waitForObservedCourseLockWaiters(observer, lockerBackendPid, 2);
       await runner.commitTransaction();
       transactionClosed = true;
 
       const responses = await Promise.all([first, second]);
       expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
-      await expectRevisionLifecycle(draft.currentInitialCandidateId, 'ACCEPTED');
+      const winningModerator = responses[0]?.status === 200 ? firstModerator : secondModerator;
+      await expectReviewedRevision(draft.currentInitialCandidateId, winningModerator.userId);
       await expectUnpublishedAcceptedState(draft);
     } finally {
       if (!transactionClosed) await runner.rollbackTransaction();
@@ -453,6 +466,14 @@ async function expectRevisionLifecycle(revisionId: string, lifecycle: string): P
   expect(rows).toEqual([{ lifecycle }]);
 }
 
+async function expectReviewedRevision(revisionId: string, reviewerId: string): Promise<void> {
+  const rows = await activeObserver.query(
+    `SELECT lifecycle, reviewed_by_id FROM "${activePlan.schemaName}".catalog_course_revisions WHERE id = $1`,
+    [revisionId],
+  );
+  expect(rows).toEqual([{ lifecycle: 'ACCEPTED', reviewed_by_id: reviewerId }]);
+}
+
 async function databaseBackendPid(runner: QueryRunner): Promise<number> {
   const rows = await runner.query('SELECT pg_backend_pid() AS pid');
   const pid = rows[0]?.pid;
@@ -504,13 +525,72 @@ async function waitForObservedCatalogLocks(
     );
     if (
       rows.length >= requiredWaiters &&
-      rows.some((row: CatalogLockActivityRow) => row.blocked_by_locker === true)
+      rows.some((row: ObservedLockRow) => row.blocked_by_locker === true)
     ) {
       return;
     }
     await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 25));
   }
   throw new Error(`Expected ${requiredWaiters} observed PostgreSQL lock waiters.`);
+}
+
+async function waitForObservedCourseLockWaiters(
+  source: DataSource,
+  lockerBackendPid: number,
+  requiredWaiters: number,
+): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const rows: CatalogLockActivityRow[] = await source.query(
+      `SELECT pid, query, wait_event_type, pg_blocking_pids(pid) AS blocking_pids
+       FROM pg_stat_activity
+       WHERE datname = current_database() AND pid <> $1`,
+      [lockerBackendPid],
+    );
+    const courseWaiters = rows.filter(
+      (row) =>
+        row.wait_event_type === 'Lock' &&
+        isCatalogCourseForUpdateQuery(row.query) &&
+        readBlockingPids(row.blocking_pids).length > 0,
+    );
+    if (
+      courseWaiters.length >= requiredWaiters &&
+      courseWaiters.every((row) => hasBlockingPathToLocker(row, rows, lockerBackendPid))
+    ) {
+      return;
+    }
+    await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 25));
+  }
+  throw new Error(`Expected ${requiredWaiters} Course FOR UPDATE waiters chained to the locker.`);
+}
+
+function isCatalogCourseForUpdateQuery(query: unknown): boolean {
+  if (typeof query !== 'string') return false;
+  const normalized = query.replaceAll('"', '').replace(/\s+/g, ' ').toLowerCase();
+  return normalized.includes('catalog_courses') && normalized.includes('for update');
+}
+
+function readBlockingPids(value: unknown): number[] {
+  if (!Array.isArray(value) || !value.every((pid) => typeof pid === 'number')) return [];
+  return value;
+}
+
+function hasBlockingPathToLocker(
+  initialRow: CatalogLockActivityRow,
+  rows: readonly CatalogLockActivityRow[],
+  lockerBackendPid: number,
+): boolean {
+  const pending = [...readBlockingPids(initialRow.blocking_pids)];
+  const visited = new Set<number>();
+  while (pending.length > 0) {
+    const pid = pending.pop();
+    if (pid === undefined || visited.has(pid)) continue;
+    if (pid === lockerBackendPid) return true;
+    visited.add(pid);
+    const blocker = rows.find((row) => row.pid === pid);
+    if (blocker !== undefined) pending.push(...readBlockingPids(blocker.blocking_pids));
+  }
+  return false;
 }
 
 function isResponsePromise(value: Promise<Response> | undefined): value is Promise<Response> {

@@ -154,6 +154,26 @@ describe('Catalog initial moderation HTTP', () => {
         expectedCourseVersion: { type: 'integer', minimum: 0, maximum: 2147483647 },
       },
     });
+
+    const reviewResponseSchema = resolveRequestSchema(
+      document.body,
+      readResponseSchema(readRecord(review, 'post'), '200'),
+    );
+    const lifecycleSchema = resolveRequestSchema(
+      document.body,
+      readRecord(readRecord(reviewResponseSchema, 'properties'), 'data'),
+    );
+    const lifecycleProperties = readRecord(lifecycleSchema, 'properties');
+    expect(lifecycleProperties.submittedAt).toEqual({
+      type: 'string',
+      format: 'date-time',
+      nullable: true,
+    });
+    expect(lifecycleProperties.reviewedAt).toEqual({
+      type: 'string',
+      format: 'date-time',
+      nullable: true,
+    });
   });
 
   it('C4 lets a distinct content_moderator accept a submitted revision and defaults classification', async () => {
@@ -726,6 +746,16 @@ function readRecord(value: unknown, key: string): Record<string, unknown> {
 function readRequestSchema(operation: Record<string, unknown>): Record<string, unknown> {
   const requestBody = readRecord(operation, 'requestBody');
   const content = readRecord(requestBody, 'content');
+  return readRecord(readRecord(content, 'application/json'), 'schema');
+}
+
+function readResponseSchema(
+  operation: Record<string, unknown>,
+  status: string,
+): Record<string, unknown> {
+  const responses = readRecord(operation, 'responses');
+  const response = readRecord(responses, status);
+  const content = readRecord(response, 'content');
   return readRecord(readRecord(content, 'application/json'), 'schema');
 }
 
