@@ -564,20 +564,22 @@ describe('Catalog author reads HTTP', () => {
       [draftPublished.currentPublishedRevisionId],
     );
     const byTitle = await request(app.getHttpServer())
-      .get('/api/v1/courses?search=Malformed')
+      .get('/api/v1/courses?page=1&limit=50&search=Malformed')
       .set('Cookie', instructorA.cookie)
       .expect(200);
     const byState = await request(app.getHttpServer())
-      .get('/api/v1/courses?state=DRAFT')
+      .get('/api/v1/courses?page=1&limit=50&state=DRAFT')
       .set('Cookie', instructorA.cookie)
       .expect(200);
     const invalidIds = [noPointer.courseId, bothPointers.courseId, draftPublished.courseId];
-    expect(byTitle.body.data.map((course: CourseIdentifier) => course.courseId)).not.toEqual(
-      expect.arrayContaining(invalidIds),
-    );
-    expect(byState.body.data.map((course: CourseIdentifier) => course.courseId)).not.toEqual(
-      expect.arrayContaining(invalidIds),
-    );
+    const titleIds = byTitle.body.data.map((course: CourseIdentifier) => course.courseId);
+    const stateIds = byState.body.data.map((course: CourseIdentifier) => course.courseId);
+    expect(titleIds).toHaveLength(byTitle.body.meta.totalItems);
+    expect(stateIds).toHaveLength(byState.body.meta.totalItems);
+    for (const invalidId of invalidIds) {
+      expect(titleIds).not.toContain(invalidId);
+      expect(stateIds).not.toContain(invalidId);
+    }
     await expect(
       observer.query(
         `UPDATE "${plan.schemaName}".catalog_courses
