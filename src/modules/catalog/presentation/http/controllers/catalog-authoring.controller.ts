@@ -6,6 +6,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  UseFilters,
   UseGuards,
 } from '@nestjs/common';
 import { ApiExtraModels, ApiTags } from '@nestjs/swagger';
@@ -17,13 +18,21 @@ import { AuthenticatedCsrfGuard } from '../../../../identity/presentation/http/g
 import { ProblemDetailsDto } from '#shared/http/problem-details';
 import { CreateCourseDto, ReplaceInitialCandidateDto } from '../dto/catalog-authoring.request.dto';
 import { AuthorCourseApiResponseDto, AuthorCourseDto } from '../dto/catalog-authoring.response.dto';
+import { RevisionLifecycleDto } from '../dto/catalog-moderation.response.dto';
 import {
   ApiCreateCourseDocumentation,
   ApiReplaceInitialCandidateDocumentation,
+  ApiSubmitCourseRevisionDocumentation,
 } from '../metadata/catalog-authoring-openapi.metadata';
 import { CatalogAuthoringRequestMapper } from '../mappers/catalog-authoring.request-mapper';
 import { CatalogAuthoringResponseMapper } from '../mappers/catalog-authoring.response-mapper';
 import { throwCatalogAuthoringFailure } from '../mappers/catalog-authoring.error-mapper';
+import {
+  CatalogModerationValidationFilter,
+  throwCatalogModerationFailure,
+} from '../mappers/catalog-moderation.error-mapper';
+import { CatalogModerationRequestMapper } from '../mappers/catalog-moderation.request-mapper';
+import { CatalogModerationResponseMapper } from '../mappers/catalog-moderation.response-mapper';
 
 @ApiTags('catalog')
 @ApiExtraModels(AuthorCourseApiResponseDto, ProblemDetailsDto)
@@ -61,5 +70,23 @@ export class CatalogAuthoringController {
     );
     if (result.kind !== 'replaced') throwCatalogAuthoringFailure(result);
     return CatalogAuthoringResponseMapper.toDto(result.course);
+  }
+
+  @Post(':courseId/revisions/:revisionId/submit')
+  @HttpCode(HttpStatus.OK)
+  @UseFilters(CatalogModerationValidationFilter)
+  @UseGuards(AuthenticatedCsrfGuard)
+  @ApiSubmitCourseRevisionDocumentation()
+  public async submit(
+    @Param('courseId', ParseUUIDPipe) courseId: string,
+    @Param('revisionId', ParseUUIDPipe) revisionId: string,
+    @Body() body: unknown,
+    @CurrentAuthenticatedSession() context: AuthenticatedSessionContext,
+  ): Promise<RevisionLifecycleDto> {
+    const result = await this.authoring.submit(
+      CatalogModerationRequestMapper.toSubmitCommand(context.userId, courseId, revisionId, body),
+    );
+    if (result.kind !== 'submitted') throwCatalogModerationFailure(result);
+    return CatalogModerationResponseMapper.toLifecycleDto(result.revision);
   }
 }

@@ -1,6 +1,7 @@
 import { HttpException, HttpStatus } from '@nestjs/common';
 
 export type PublicProblemCode =
+  | 'validation_error'
   | 'CSRF_INVALID'
   | 'credentials_invalid'
   | 'registration_rate_limited'
@@ -15,10 +16,17 @@ export type PublicProblemCode =
   | 'csrf_bootstrap_busy'
   | 'csrf_bootstrap_capacity_unavailable'
   | 'catalog_instructor_required'
+  | 'catalog_moderator_required'
   | 'catalog_not_owner'
+  | 'catalog_self_review_forbidden'
   | 'course_not_found'
   | 'revision_not_found'
-  | 'INITIAL_CANDIDATE_SUPERSEDED';
+  | 'INITIAL_CANDIDATE_SUPERSEDED'
+  | 'REVISION_NOT_CURRENT_DRAFT'
+  | 'REVISION_NOT_CURRENT_SUBMITTED'
+  | 'REVISION_NOT_CURRENT_ACCEPTED'
+  | 'STALE_SOURCE'
+  | 'STALE_COURSE_VERSION';
 
 export class PublicProblemException extends HttpException {
   public constructor(

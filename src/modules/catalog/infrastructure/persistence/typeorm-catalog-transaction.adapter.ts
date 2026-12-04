@@ -7,6 +7,7 @@ import {
 } from '../../application/interfaces/catalog.ports';
 import { TypeOrmCatalogAuthoringRepository } from './repositories/typeorm-catalog-authoring.repository';
 import { TypeOrmInstructorAuthorizationAdapter } from './repositories/typeorm-instructor-authorization.adapter';
+import { TypeOrmContentModeratorAuthorizationAdapter } from './repositories/typeorm-content-moderator-authorization.adapter';
 
 export class TypeOrmCatalogTransactionAdapter implements CatalogTransactionPort {
   public constructor(private readonly dataSource: DataSource) {}
@@ -20,10 +21,14 @@ export class TypeOrmCatalogTransactionAdapter implements CatalogTransactionPort 
 
 class TypeOrmCatalogTransactionScope implements CatalogTransactionScope {
   public readonly instructorAuthorization: TypeOrmInstructorAuthorizationAdapter;
+  public readonly contentModeratorAuthorization: TypeOrmContentModeratorAuthorizationAdapter;
   public readonly authoring: TypeOrmCatalogAuthoringRepository;
 
   public constructor(entityManager: EntityManager) {
     this.instructorAuthorization = new TypeOrmInstructorAuthorizationAdapter(entityManager);
+    this.contentModeratorAuthorization = new TypeOrmContentModeratorAuthorizationAdapter(
+      entityManager,
+    );
     this.authoring = new TypeOrmCatalogAuthoringRepository(entityManager);
   }
 }

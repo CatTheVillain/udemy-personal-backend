@@ -1,4 +1,12 @@
-import { AuthorCourse, CatalogAuthoredSnapshot } from '../../domain/catalog.types';
+import {
+  AuthorCourse,
+  CatalogAuthoredSnapshot,
+  CatalogReviewClassification,
+  CatalogReviewDecision,
+  CoursePublication,
+  RevisionLifecycle,
+} from '../../domain/catalog.types';
+import type { Nullable } from '#shared/types/absence.types';
 
 export interface CreateCourseCommand {
   readonly actorId: string;
@@ -10,6 +18,28 @@ export interface ReplaceInitialCandidateCommand {
   readonly courseId: string;
   readonly revisionId: string;
   readonly snapshot: CatalogAuthoredSnapshot;
+}
+
+export interface SubmitInitialRevisionCommand {
+  readonly actorId: string;
+  readonly courseId: string;
+  readonly revisionId: string;
+}
+
+export interface ReviewInitialRevisionCommand {
+  readonly actorId: string;
+  readonly courseId: string;
+  readonly revisionId: string;
+  readonly decision: CatalogReviewDecision;
+  readonly resolvedClassification: Nullable<CatalogReviewClassification>;
+  readonly reason: Nullable<string>;
+}
+
+export interface PublishInitialRevisionCommand {
+  readonly actorId: string;
+  readonly courseId: string;
+  readonly revisionId: string;
+  readonly expectedCourseVersion: number;
 }
 
 export type CatalogAuthoringOutcome =
@@ -31,3 +61,30 @@ export type CatalogAuthoringFailure = Exclude<
   CatalogAuthoringOutcome,
   { readonly kind: 'created' } | { readonly kind: 'replaced' }
 >;
+
+export type SubmitInitialRevisionOutcome =
+  | { readonly kind: 'submitted'; readonly revision: RevisionLifecycle }
+  | { readonly kind: 'instructor_required' }
+  | { readonly kind: 'not_owner' }
+  | { readonly kind: 'course_not_found' }
+  | { readonly kind: 'revision_not_found' }
+  | { readonly kind: 'revision_not_current_draft' }
+  | { readonly kind: 'stale_course_version' };
+
+export type ReviewInitialRevisionOutcome =
+  | { readonly kind: 'reviewed'; readonly revision: RevisionLifecycle }
+  | { readonly kind: 'content_moderator_required' }
+  | { readonly kind: 'self_review_forbidden' }
+  | { readonly kind: 'course_not_found' }
+  | { readonly kind: 'revision_not_found' }
+  | { readonly kind: 'revision_not_current_submitted' }
+  | { readonly kind: 'stale_source' }
+  | { readonly kind: 'stale_course_version' };
+
+export type PublishInitialRevisionOutcome =
+  | { readonly kind: 'published'; readonly publication: CoursePublication }
+  | { readonly kind: 'content_moderator_required' }
+  | { readonly kind: 'course_not_found' }
+  | { readonly kind: 'revision_not_found' }
+  | { readonly kind: 'revision_not_current_accepted' }
+  | { readonly kind: 'stale_course_version' };

@@ -1,0 +1,25 @@
+import { CoursePublication, RevisionLifecycle } from '../../../domain/catalog.types';
+import { PublicationDto, RevisionLifecycleDto } from '../dto/catalog-moderation.response.dto';
+
+export class CatalogModerationResponseMapper {
+  public static toLifecycleDto(revision: RevisionLifecycle): RevisionLifecycleDto {
+    return new RevisionLifecycleDto(
+      revision.courseId,
+      revision.revisionId,
+      revision.lifecycle,
+      revision.courseVersion,
+      revision.submittedAt?.toISOString() ?? null,
+      revision.reviewedAt?.toISOString() ?? null,
+      revision.resolvedClassification,
+    );
+  }
+
+  public static toPublicationDto(publication: CoursePublication): PublicationDto {
+    return new PublicationDto(
+      publication.courseId,
+      publication.publishedRevisionId,
+      publication.courseVersion,
+      publication.publishedAt.toISOString(),
+    );
+  }
+}
