@@ -30,7 +30,8 @@ export type PublicProblemCode =
   | 'VISIBILITY_STATE_UNCONFIRMED'
   | 'VISIBILITY_NO_STATE_CHANGE'
   | 'VISIBILITY_RESTRICTION_NOT_ACTIVE'
-  | 'VISIBILITY_AFFECTED_LESSONS_INVALID';
+  | 'VISIBILITY_AFFECTED_LESSONS_INVALID'
+  | 'catalog_not_public';
 
 export class PublicProblemException extends HttpException {
   public constructor(
