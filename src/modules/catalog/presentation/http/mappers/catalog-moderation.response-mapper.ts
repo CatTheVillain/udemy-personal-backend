@@ -1,5 +1,13 @@
-import { CoursePublication, RevisionLifecycle } from '../../../domain/catalog.types';
-import { PublicationDto, RevisionLifecycleDto } from '../dto/catalog-moderation.response.dto';
+import {
+  CoursePublication,
+  PublicVisibility,
+  RevisionLifecycle,
+} from '../../../domain/catalog.types';
+import {
+  PublicationDto,
+  PublicVisibilityDto,
+  RevisionLifecycleDto,
+} from '../dto/catalog-moderation.response.dto';
 
 export class CatalogModerationResponseMapper {
   public static toLifecycleDto(revision: RevisionLifecycle): RevisionLifecycleDto {
@@ -20,6 +28,16 @@ export class CatalogModerationResponseMapper {
       publication.publishedRevisionId,
       publication.courseVersion,
       publication.publishedAt.toISOString(),
+    );
+  }
+
+  public static toPublicVisibilityDto(visibility: PublicVisibility): PublicVisibilityDto {
+    return new PublicVisibilityDto(
+      visibility.courseId,
+      visibility.courseVersion,
+      visibility.listingState,
+      visibility.restrictionScope,
+      visibility.action,
     );
   }
 }

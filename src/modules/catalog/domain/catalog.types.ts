@@ -5,6 +5,24 @@ export type CatalogRevisionLifecycle =
   'DRAFT' | 'SUBMITTED' | 'ACCEPTED' | 'RETURNED' | 'SUPERSEDED';
 export type CatalogReviewDecision = 'ACCEPT' | 'RETURN';
 export type CatalogReviewClassification = 'MINOR' | 'ADDITIVE' | 'SUBSTANTIAL';
+export type CatalogListingState = 'LISTED' | 'UNLISTED';
+export type CatalogListingReason = 'NONE' | 'OUTDATED';
+export type CatalogRestrictionScope = 'NONE' | 'WHOLE_COURSE' | 'AFFECTED_LESSONS';
+export type CatalogRestrictionReason = 'NONE' | 'SIGNIFICANT_ERROR' | 'DANGEROUS_OR_RIGHTS';
+export type CatalogVisibilityAction =
+  | 'UNLIST'
+  | 'RELIST'
+  | 'RESTRICT_WHOLE_COURSE'
+  | 'RESTRICT_AFFECTED_LESSONS'
+  | 'RESTORE_RESTRICTION';
+
+export interface PublicVisibility {
+  readonly courseId: string;
+  readonly courseVersion: number;
+  readonly listingState: CatalogListingState;
+  readonly restrictionScope: CatalogRestrictionScope;
+  readonly action: CatalogVisibilityAction;
+}
 
 export interface CatalogAuthoredLesson {
   readonly title: string;

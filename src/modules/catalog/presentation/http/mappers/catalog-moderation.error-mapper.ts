@@ -8,6 +8,7 @@ import {
 
 import {
   PublishInitialRevisionOutcome,
+  ChangePublicVisibilityOutcome,
   ReviewInitialRevisionOutcome,
   SubmitInitialRevisionOutcome,
 } from '../../../application/contracts/catalog-authoring.contracts';
@@ -15,8 +16,14 @@ import { PublicProblemException } from '#shared/http/public-problem.exception';
 import { ProblemDetailsFilter } from '#shared/http/problem-details.filter';
 
 type CatalogModerationFailure = Exclude<
-  SubmitInitialRevisionOutcome | ReviewInitialRevisionOutcome | PublishInitialRevisionOutcome,
-  { readonly kind: 'submitted' } | { readonly kind: 'reviewed' } | { readonly kind: 'published' }
+  | SubmitInitialRevisionOutcome
+  | ReviewInitialRevisionOutcome
+  | PublishInitialRevisionOutcome
+  | ChangePublicVisibilityOutcome,
+  | { readonly kind: 'submitted' }
+  | { readonly kind: 'reviewed' }
+  | { readonly kind: 'published' }
+  | { readonly kind: 'visibility_changed' }
 >;
 
 export function throwCatalogModerationFailure(outcome: CatalogModerationFailure): never {
@@ -43,6 +50,14 @@ export function throwCatalogModerationFailure(outcome: CatalogModerationFailure)
       throw new PublicProblemException(HttpStatus.CONFLICT, 'STALE_SOURCE');
     case 'stale_course_version':
       throw new PublicProblemException(HttpStatus.CONFLICT, 'STALE_COURSE_VERSION');
+    case 'visibility_state_unconfirmed':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'VISIBILITY_STATE_UNCONFIRMED');
+    case 'visibility_no_state_change':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'VISIBILITY_NO_STATE_CHANGE');
+    case 'visibility_restriction_not_active':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'VISIBILITY_RESTRICTION_NOT_ACTIVE');
+    case 'visibility_affected_lessons_invalid':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'VISIBILITY_AFFECTED_LESSONS_INVALID');
   }
 }
 

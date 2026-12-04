@@ -3,6 +3,8 @@ import { Inject, Injectable } from '@nestjs/common';
 import { CATALOG_TRANSACTION_PORT, CatalogTransactionPort } from '../interfaces/catalog.ports';
 import {
   CreateCourseCommand,
+  ChangePublicVisibilityCommand,
+  ChangePublicVisibilityOutcome,
   CreateCourseOutcome,
   PublishInitialRevisionCommand,
   PublishInitialRevisionOutcome,
@@ -83,6 +85,21 @@ export class CatalogAuthoringService {
           return { kind: 'content_moderator_required' };
         }
         return scope.authoring.publishInitial(command);
+      },
+    });
+  }
+
+  public async changePublicVisibility(
+    command: ChangePublicVisibilityCommand,
+  ): Promise<ChangePublicVisibilityOutcome> {
+    return this.transactions.run({
+      execute: async (scope) => {
+        if (
+          !(await scope.contentModeratorAuthorization.hasContentModeratorRight(command.actorId))
+        ) {
+          return { kind: 'content_moderator_required' };
+        }
+        return scope.publicVisibility.change(command);
       },
     });
   }

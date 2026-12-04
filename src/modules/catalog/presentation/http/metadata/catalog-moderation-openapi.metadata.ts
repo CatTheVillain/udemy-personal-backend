@@ -17,6 +17,7 @@ import {
 import { ProblemDetailsDto } from '#shared/http/problem-details';
 import {
   PublicationApiResponseDto,
+  PublicVisibilityApiResponseDto,
   RevisionLifecycleApiResponseDto,
 } from '../dto/catalog-moderation.response.dto';
 
@@ -48,6 +49,18 @@ export function ApiPublishCourseRevisionDocumentation(): MethodDecorator {
   );
 }
 
+export function ApiChangePublicVisibilityDocumentation(): MethodDecorator {
+  return applyDecorators(
+    ApiBody({ schema: CHANGE_PUBLIC_VISIBILITY_REQUEST_SCHEMA }),
+    moderationDocumentation(
+      ApiOperation({ summary: 'Change public visibility for a published course' }),
+      ApiOkResponse({ type: PublicVisibilityApiResponseDto }),
+      ApiNotFoundResponse(problem('The requested course was not found.')),
+      ApiConflictResponse(problem('The visibility state or requested transition is not current.')),
+    ),
+  );
+}
+
 const REVIEW_COURSE_REVISION_REQUEST_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -73,6 +86,46 @@ const PUBLISH_COURSE_REVISION_REQUEST_SCHEMA = {
     expectedCourseVersion: { type: 'integer', minimum: 0, maximum: 2147483647 },
   },
 };
+
+const CHANGE_PUBLIC_VISIBILITY_REQUEST_SCHEMA = {
+  oneOf: [
+    visibilityActionSchema('UNLIST'),
+    visibilityActionSchema('RELIST'),
+    visibilityActionSchema('RESTORE_RESTRICTION'),
+    visibilityActionSchema('RESTRICT_WHOLE_COURSE', ['reason']),
+    visibilityActionSchema('RESTRICT_AFFECTED_LESSONS', ['reason', 'affectedStableLessonIds']),
+  ],
+  discriminator: { propertyName: 'action' },
+};
+
+function visibilityActionSchema(
+  action: string,
+  extraRequired: readonly string[] = [],
+): Record<string, unknown> {
+  const restrictionProperties =
+    action === 'RESTRICT_WHOLE_COURSE'
+      ? { reason: { type: 'string', enum: ['SIGNIFICANT_ERROR', 'DANGEROUS_OR_RIGHTS'] } }
+      : action === 'RESTRICT_AFFECTED_LESSONS'
+        ? {
+            reason: { type: 'string', enum: ['SIGNIFICANT_ERROR', 'DANGEROUS_OR_RIGHTS'] },
+            affectedStableLessonIds: {
+              type: 'array',
+              items: { type: 'string', format: 'uuid' },
+              uniqueItems: true,
+            },
+          }
+        : {};
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['action', 'expectedCourseVersion', ...extraRequired],
+    properties: {
+      action: { type: 'string', enum: [action] },
+      expectedCourseVersion: { type: 'integer', minimum: 0, maximum: 2147483647 },
+      ...restrictionProperties,
+    },
+  };
+}
 
 function moderationDocumentation(
   operation: MethodDecorator,

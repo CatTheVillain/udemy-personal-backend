@@ -1,12 +1,19 @@
 import {
   PublishInitialRevisionCommand,
+  ChangePublicVisibilityCommand,
   ReviewInitialRevisionCommand,
   SubmitInitialRevisionCommand,
 } from '../../../application/contracts/catalog-authoring.contracts';
-import { CatalogReviewClassification, CatalogReviewDecision } from '../../../domain/catalog.types';
+import {
+  CatalogReviewClassification,
+  CatalogReviewDecision,
+  CatalogRestrictionReason,
+  CatalogVisibilityAction,
+} from '../../../domain/catalog.types';
 import type { Nullable, Optional } from '#shared/types/absence.types';
 import {
   PublishCourseRevisionDto,
+  ChangePublicVisibilityDto,
   ReviewCourseRevisionDto,
 } from '../dto/catalog-moderation.request.dto';
 
@@ -54,6 +61,23 @@ export class CatalogModerationRequestMapper {
     return { actorId, courseId, revisionId, expectedCourseVersion: body.expectedCourseVersion };
   }
 
+  public static toChangeVisibilityCommand(
+    actorId: string,
+    courseId: string,
+    body: ChangePublicVisibilityDto,
+  ): ChangePublicVisibilityCommand {
+    const action = toVisibilityAction(body.action);
+    assertVisibilityPayloadShape(action, body);
+    return {
+      actorId,
+      courseId,
+      action,
+      expectedCourseVersion: body.expectedCourseVersion,
+      restrictionReason: toRestrictionReason(body.reason ?? null),
+      affectedStableLessonIds: normalizeStableLessonIds(body.affectedStableLessonIds),
+    };
+  }
+
   private static resolveClassification(
     value: Optional<Nullable<string>>,
   ): CatalogReviewClassification {
@@ -61,6 +85,59 @@ export class CatalogModerationRequestMapper {
       ? value
       : 'SUBSTANTIAL';
   }
+}
+
+function assertVisibilityPayloadShape(
+  action: CatalogVisibilityAction,
+  body: ChangePublicVisibilityDto,
+): void {
+  const reasonSupplied = body.reason !== undefined;
+  const affectedStableLessonIdsSupplied = body.affectedStableLessonIds !== undefined;
+  if (affectedStableLessonIdsSupplied && !Array.isArray(body.affectedStableLessonIds)) {
+    throw new BadRequestException('Visibility affected lesson identities must be an array.');
+  }
+  switch (action) {
+    case 'RESTRICT_WHOLE_COURSE':
+      if (body.reason === undefined || body.reason === null || affectedStableLessonIdsSupplied) {
+        throw new BadRequestException('Visibility action payload has incompatible fields.');
+      }
+      return;
+    case 'RESTRICT_AFFECTED_LESSONS':
+      if (body.reason === undefined || body.reason === null || !affectedStableLessonIdsSupplied) {
+        throw new BadRequestException('Visibility action payload has incompatible fields.');
+      }
+      return;
+    case 'UNLIST':
+    case 'RELIST':
+    case 'RESTORE_RESTRICTION':
+      if (reasonSupplied || affectedStableLessonIdsSupplied) {
+        throw new BadRequestException('Visibility action payload has incompatible fields.');
+      }
+      return;
+  }
+}
+
+function normalizeStableLessonIds(value: Optional<readonly string[]>): readonly string[] {
+  return value === undefined ? [] : value.map((stableLessonId) => stableLessonId.toLowerCase());
+}
+
+function toVisibilityAction(value: string): CatalogVisibilityAction {
+  switch (value) {
+    case 'UNLIST':
+    case 'RELIST':
+    case 'RESTRICT_WHOLE_COURSE':
+    case 'RESTRICT_AFFECTED_LESSONS':
+    case 'RESTORE_RESTRICTION':
+      return value;
+    default:
+      throw new BadRequestException('Unknown visibility action.');
+  }
+}
+
+function toRestrictionReason(value: Nullable<string>): Nullable<CatalogRestrictionReason> {
+  if (value === null) return null;
+  if (value === 'SIGNIFICANT_ERROR' || value === 'DANGEROUS_OR_RIGHTS') return value;
+  throw new BadRequestException('Unknown visibility restriction reason.');
 }
 
 function isReviewClassification(value: string): value is CatalogReviewClassification {

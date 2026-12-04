@@ -18,6 +18,7 @@ import { AuthenticatedCsrfGuard } from '../../../../identity/presentation/http/g
 import { ProblemDetailsDto } from '#shared/http/problem-details';
 import {
   PublishCourseRevisionDto,
+  ChangePublicVisibilityDto,
   ReviewCourseRevisionDto,
 } from '../dto/catalog-moderation.request.dto';
 import {
@@ -25,6 +26,8 @@ import {
   PublicationDto,
   RevisionLifecycleApiResponseDto,
   RevisionLifecycleDto,
+  PublicVisibilityApiResponseDto,
+  PublicVisibilityDto,
 } from '../dto/catalog-moderation.response.dto';
 import {
   CatalogModerationValidationFilter,
@@ -35,6 +38,7 @@ import { CatalogModerationResponseMapper } from '../mappers/catalog-moderation.r
 import {
   ApiPublishCourseRevisionDocumentation,
   ApiReviewCourseRevisionDocumentation,
+  ApiChangePublicVisibilityDocumentation,
 } from '../metadata/catalog-moderation-openapi.metadata';
 
 @ApiTags('catalog-moderation')
@@ -44,6 +48,8 @@ import {
   ProblemDetailsDto,
   RevisionLifecycleApiResponseDto,
   RevisionLifecycleDto,
+  PublicVisibilityApiResponseDto,
+  PublicVisibilityDto,
 )
 @Controller('moderation/courses')
 export class CatalogModerationController {
@@ -83,5 +89,22 @@ export class CatalogModerationController {
     );
     if (result.kind !== 'published') throwCatalogModerationFailure(result);
     return CatalogModerationResponseMapper.toPublicationDto(result.publication);
+  }
+
+  @Post(':courseId/public-visibility')
+  @HttpCode(HttpStatus.OK)
+  @UseFilters(CatalogModerationValidationFilter)
+  @UseGuards(AuthenticatedCsrfGuard)
+  @ApiChangePublicVisibilityDocumentation()
+  public async changePublicVisibility(
+    @Param('courseId', ParseUUIDPipe) courseId: string,
+    @Body() body: ChangePublicVisibilityDto,
+    @CurrentAuthenticatedSession() context: AuthenticatedSessionContext,
+  ): Promise<PublicVisibilityDto> {
+    const result = await this.authoring.changePublicVisibility(
+      CatalogModerationRequestMapper.toChangeVisibilityCommand(context.userId, courseId, body),
+    );
+    if (result.kind !== 'visibility_changed') throwCatalogModerationFailure(result);
+    return CatalogModerationResponseMapper.toPublicVisibilityDto(result.visibility);
   }
 }

@@ -32,10 +32,33 @@ interface InitialCourseResponse {
   readonly currentInitialCandidateId: string;
 }
 
+interface PublicVisibilityRequest {
+  readonly action: PublicVisibilityAction;
+  readonly expectedCourseVersion: number;
+  readonly reason?: 'SIGNIFICANT_ERROR' | 'DANGEROUS_OR_RIGHTS';
+  readonly affectedStableLessonIds?: readonly string[];
+}
+
 type Capability = 'content_moderator' | 'instructor';
+
+type PublicVisibilityAction =
+  | 'UNLIST'
+  | 'RELIST'
+  | 'RESTRICT_WHOLE_COURSE'
+  | 'RESTRICT_AFFECTED_LESSONS'
+  | 'RESTORE_RESTRICTION';
+
+type PublicListingState = 'LISTED' | 'UNLISTED';
+type PublicRestrictionScope = 'NONE' | 'WHOLE_COURSE' | 'AFFECTED_LESSONS';
+type PublicListingReason = 'NONE' | 'OUTDATED';
+type PublicRestrictionReason = 'NONE' | 'SIGNIFICANT_ERROR' | 'DANGEROUS_OR_RIGHTS';
 
 interface ObservedLockRow {
   readonly blocked_by_locker?: unknown;
+}
+
+interface PublishedStableLessonRow {
+  readonly stable_lesson_id: string;
 }
 
 let activeObserver: DataSource;
@@ -174,6 +197,534 @@ describe('Catalog initial moderation HTTP', () => {
       format: 'date-time',
       nullable: true,
     });
+  });
+
+  it('lets an active content_moderator unlist a marker-proven published Course', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createInitialCourse(app, instructor);
+    await submit(app, instructor, draft).expect(200);
+    await review(app, moderator, draft, { decision: 'ACCEPT' }).expect(200);
+    await request(app.getHttpServer())
+      .post(
+        `/api/v1/moderation/courses/${draft.courseId}/revisions/${draft.currentInitialCandidateId}/publish`,
+      )
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ expectedCourseVersion: draft.courseVersion })
+      .expect(200);
+
+    const response = await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${draft.courseId}/public-visibility`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ action: 'UNLIST', expectedCourseVersion: draft.courseVersion + 1 })
+      .expect(200);
+
+    expect(response.body).toEqual({
+      data: {
+        courseId: draft.courseId,
+        courseVersion: draft.courseVersion + 2,
+        listingState: 'UNLISTED',
+        restrictionScope: 'NONE',
+        action: 'UNLIST',
+      },
+    });
+    await expectPublicVisibilityState(draft.courseId, {
+      courseVersion: draft.courseVersion + 2,
+      listingState: 'UNLISTED',
+      listingReason: 'OUTDATED',
+      restrictionScope: 'NONE',
+      restrictionReason: 'NONE',
+      sourceKind: 'MODERATION_EVENT',
+    });
+  });
+
+  it('denies an authenticated administrator without content_moderator before visibility mutation', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const administrator = await createAuthenticatedUser(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+
+    const response = await moderateVisibility(app, administrator, draft.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion: draft.courseVersion + 1,
+    }).expect(403);
+
+    expect(response.body.code).toBe('catalog_moderator_required');
+    await expectPublicVisibilityEventCount(draft.courseId, 0);
+    await expectCourseVersion(draft.courseId, draft.courseVersion + 1);
+  });
+
+  it('returns safe 404 for a missing Course and 409 for a legacy unconfirmed publication', async () => {
+    const moderator = await createModerator(app, observer, plan);
+    const missing = await moderateVisibility(
+      app,
+      moderator,
+      '00000000-0000-4000-8000-000000000001',
+      {
+        action: 'UNLIST',
+        expectedCourseVersion: 0,
+      },
+    ).expect(404);
+    expect(missing.headers['content-type']).toMatch(/^application\/problem\+json/);
+    expect(missing.body.code).toBe('course_not_found');
+
+    const instructor = await createInstructor(app, observer, plan);
+    const draft = await createInitialCourse(app, instructor);
+    await submit(app, instructor, draft).expect(200);
+    await review(app, moderator, draft, { decision: 'ACCEPT' }).expect(200);
+    await persistUnconfirmedPublication(draft, moderator.userId);
+    const unconfirmed = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion: draft.courseVersion + 1,
+    }).expect(409);
+    expect(unconfirmed.headers['content-type']).toMatch(/^application\/problem\+json/);
+    expect(unconfirmed.body.code).toBe('VISIBILITY_STATE_UNCONFIRMED');
+  });
+
+  it('applies the approved visibility transition matrix using exact public projection', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+    const stableLessonId = await readCurrentPublishedStableLessonId(draft.courseId);
+    let expectedCourseVersion = draft.courseVersion + 1;
+
+    await expectVisibilitySuccess(
+      await moderateVisibility(app, moderator, draft.courseId, {
+        action: 'RESTRICT_AFFECTED_LESSONS',
+        expectedCourseVersion,
+        reason: 'SIGNIFICANT_ERROR',
+        affectedStableLessonIds: [stableLessonId],
+      }).expect(200),
+      draft.courseId,
+      ++expectedCourseVersion,
+      'LISTED',
+      'AFFECTED_LESSONS',
+      'RESTRICT_AFFECTED_LESSONS',
+    );
+    await expectVisibilitySuccess(
+      await moderateVisibility(app, moderator, draft.courseId, {
+        action: 'RESTORE_RESTRICTION',
+        expectedCourseVersion,
+      }).expect(200),
+      draft.courseId,
+      ++expectedCourseVersion,
+      'LISTED',
+      'NONE',
+      'RESTORE_RESTRICTION',
+    );
+    await expectVisibilitySuccess(
+      await moderateVisibility(app, moderator, draft.courseId, {
+        action: 'RESTRICT_WHOLE_COURSE',
+        expectedCourseVersion,
+        reason: 'DANGEROUS_OR_RIGHTS',
+      }).expect(200),
+      draft.courseId,
+      ++expectedCourseVersion,
+      'LISTED',
+      'WHOLE_COURSE',
+      'RESTRICT_WHOLE_COURSE',
+    );
+    await expectVisibilitySuccess(
+      await moderateVisibility(app, moderator, draft.courseId, {
+        action: 'UNLIST',
+        expectedCourseVersion,
+      }).expect(200),
+      draft.courseId,
+      ++expectedCourseVersion,
+      'UNLISTED',
+      'WHOLE_COURSE',
+      'UNLIST',
+    );
+    await expectVisibilitySuccess(
+      await moderateVisibility(app, moderator, draft.courseId, {
+        action: 'RELIST',
+        expectedCourseVersion,
+      }).expect(200),
+      draft.courseId,
+      ++expectedCourseVersion,
+      'LISTED',
+      'WHOLE_COURSE',
+      'RELIST',
+    );
+    await expectPublicVisibilityEventCount(draft.courseId, 5);
+  });
+
+  it('gives stale Course version precedence over a newly created no-op', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+    const expectedCourseVersion = draft.courseVersion + 1;
+
+    await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion,
+    }).expect(200);
+
+    const stale = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion,
+    }).expect(409);
+    expect(stale.body.code).toBe('STALE_COURSE_VERSION');
+    await expectPublicVisibilityEventCount(draft.courseId, 1);
+    await expectCourseVersion(draft.courseId, expectedCourseVersion + 1);
+
+    const noOp = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion: expectedCourseVersion + 1,
+    }).expect(409);
+    expect(noOp.body.code).toBe('VISIBILITY_NO_STATE_CHANGE');
+    await expectPublicVisibilityEventCount(draft.courseId, 1);
+    await expectCourseVersion(draft.courseId, expectedCourseVersion + 1);
+  });
+
+  it('rejects malformed and invalid affected-lesson requests before durable visibility mutation', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+    const expectedCourseVersion = draft.courseVersion + 1;
+    const stableLessonId = await readCurrentPublishedStableLessonId(draft.courseId);
+
+    const malformed = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion,
+      reason: 'SIGNIFICANT_ERROR',
+    }).expect(400);
+    expect(malformed.body.code).toBe('validation_error');
+
+    const duplicate = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_AFFECTED_LESSONS',
+      expectedCourseVersion,
+      reason: 'SIGNIFICANT_ERROR',
+      affectedStableLessonIds: [stableLessonId, stableLessonId],
+    }).expect(409);
+    expect(duplicate.body.code).toBe('VISIBILITY_AFFECTED_LESSONS_INVALID');
+    await expectPublicVisibilityEventCount(draft.courseId, 0);
+    await expectCourseVersion(draft.courseId, expectedCourseVersion);
+  });
+
+  it('distinguishes action-payload shape errors from an empty affected set', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+    const expectedCourseVersion = draft.courseVersion + 1;
+
+    const incompatible = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion,
+      affectedStableLessonIds: [],
+    }).expect(400);
+    expect(incompatible.body.code).toBe('validation_error');
+
+    const missingReason = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_WHOLE_COURSE',
+      expectedCourseVersion,
+    }).expect(400);
+    expect(missingReason.body.code).toBe('validation_error');
+
+    const nullAffected = await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${draft.courseId}/public-visibility`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({
+        action: 'RESTRICT_AFFECTED_LESSONS',
+        expectedCourseVersion,
+        reason: 'SIGNIFICANT_ERROR',
+        affectedStableLessonIds: null,
+      })
+      .expect(400);
+    expect(nullAffected.body.code).toBe('validation_error');
+
+    const emptySet = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_AFFECTED_LESSONS',
+      expectedCourseVersion,
+      reason: 'SIGNIFICANT_ERROR',
+      affectedStableLessonIds: [],
+    }).expect(409);
+    expect(emptySet.body.code).toBe('VISIBILITY_AFFECTED_LESSONS_INVALID');
+    await expectPublicVisibilityEventCount(draft.courseId, 0);
+  });
+
+  it('accepts uppercase stable UUID spelling but rejects case-equivalent affected duplicates', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+    const stableLessonId = await readCurrentPublishedStableLessonId(draft.courseId);
+    const uppercaseStableLessonId = stableLessonId.toUpperCase();
+    const expectedCourseVersion = draft.courseVersion + 1;
+
+    await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_AFFECTED_LESSONS',
+      expectedCourseVersion,
+      reason: 'SIGNIFICANT_ERROR',
+      affectedStableLessonIds: [uppercaseStableLessonId],
+    }).expect(200);
+
+    const duplicate = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_AFFECTED_LESSONS',
+      expectedCourseVersion: expectedCourseVersion + 1,
+      reason: 'SIGNIFICANT_ERROR',
+      affectedStableLessonIds: [stableLessonId, uppercaseStableLessonId],
+    }).expect(409);
+    expect(duplicate.body.code).toBe('VISIBILITY_AFFECTED_LESSONS_INVALID');
+    await expectPublicVisibilityEventCount(draft.courseId, 1);
+  });
+
+  it('records a reason-only restriction change while rejecting the exact repeated state', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+    const firstVersion = draft.courseVersion + 1;
+
+    await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_WHOLE_COURSE',
+      expectedCourseVersion: firstVersion,
+      reason: 'SIGNIFICANT_ERROR',
+    }).expect(200);
+    const changedReason = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_WHOLE_COURSE',
+      expectedCourseVersion: firstVersion + 1,
+      reason: 'DANGEROUS_OR_RIGHTS',
+    }).expect(200);
+    expect(changedReason.body.data).toEqual({
+      courseId: draft.courseId,
+      courseVersion: firstVersion + 2,
+      listingState: 'LISTED',
+      restrictionScope: 'WHOLE_COURSE',
+      action: 'RESTRICT_WHOLE_COURSE',
+    });
+    const repeated = await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_WHOLE_COURSE',
+      expectedCourseVersion: firstVersion + 2,
+      reason: 'DANGEROUS_OR_RIGHTS',
+    }).expect(409);
+    expect(repeated.body.code).toBe('VISIBILITY_NO_STATE_CHANGE');
+    await expectPublicVisibilityEventCount(draft.courseId, 2);
+  });
+
+  it('database guards make the immutable event and affected-member snapshot non-editable', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+    const stableLessonId = await readCurrentPublishedStableLessonId(draft.courseId);
+
+    await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_AFFECTED_LESSONS',
+      expectedCourseVersion: draft.courseVersion + 1,
+      reason: 'SIGNIFICANT_ERROR',
+      affectedStableLessonIds: [stableLessonId],
+    }).expect(200);
+
+    const eventRows = await observer.query(
+      `SELECT id FROM "${plan.schemaName}".catalog_course_public_visibility_events WHERE course_id = $1`,
+      [draft.courseId],
+    );
+    const eventId = eventRows[0]?.id;
+    if (typeof eventId !== 'string')
+      throw new Error('Expected immutable visibility event identifier.');
+    await expect(
+      observer.query(
+        `UPDATE "${plan.schemaName}".catalog_course_public_visibility_events
+         SET action = 'UNLIST' WHERE id = $1`,
+        [eventId],
+      ),
+    ).rejects.toMatchObject({ code: 'P0001' });
+    await expect(
+      observer.query(
+        `DELETE FROM "${plan.schemaName}".catalog_course_public_visibility_event_affected_lessons
+         WHERE event_id = $1`,
+        [eventId],
+      ),
+    ).rejects.toMatchObject({ code: 'P0001' });
+    const members = await observer.query(
+      `SELECT stable_lesson_id FROM "${plan.schemaName}".catalog_course_public_visibility_event_affected_lessons
+       WHERE event_id = $1`,
+      [eventId],
+    );
+    expect(members).toEqual([{ stable_lesson_id: stableLessonId }]);
+    await expect(
+      observer.query(
+        `DELETE FROM "${plan.schemaName}".catalog_course_public_listings WHERE course_id = $1`,
+        [draft.courseId],
+      ),
+    ).rejects.toMatchObject({ code: 'P0001' });
+  });
+
+  it('rejects a committed visibility event whose declared affected snapshot is incomplete', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+    let failure: unknown;
+
+    try {
+      await observer.transaction(async (manager) => {
+        await manager.query(
+          `INSERT INTO "${plan.schemaName}".catalog_course_public_visibility_events (
+             course_id, actor_id, action,
+             before_listing_state, before_listing_reason, before_restriction_scope, before_restriction_reason,
+             after_listing_state, after_listing_reason, after_restriction_scope, after_restriction_reason,
+             expected_course_version, resulting_course_version, affected_lesson_count, restriction_reason
+           ) VALUES (
+             $1, $2, 'RESTRICT_AFFECTED_LESSONS',
+             'LISTED', 'NONE', 'NONE', 'NONE',
+             'LISTED', 'NONE', 'AFFECTED_LESSONS', 'SIGNIFICANT_ERROR',
+             $3, $4, 1, 'SIGNIFICANT_ERROR'
+           )`,
+          [draft.courseId, moderator.userId, draft.courseVersion + 1, draft.courseVersion + 2],
+        );
+      });
+    } catch (error: unknown) {
+      failure = error;
+    }
+
+    expect(failure).toMatchObject({
+      code: '23514',
+      message: expect.stringContaining('catalog visibility event snapshot is incomplete'),
+    });
+    await expectPublicVisibilityEventCount(draft.courseId, 0);
+  });
+
+  it('commits a complete multi-lesson affected snapshot through the public moderation route', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitialWithTwoLessons(app, instructor, moderator);
+    const stableLessonIds = await readCurrentPublishedStableLessonIds(draft.courseId);
+    expect(stableLessonIds).toHaveLength(2);
+
+    await moderateVisibility(app, moderator, draft.courseId, {
+      action: 'RESTRICT_AFFECTED_LESSONS',
+      expectedCourseVersion: draft.courseVersion + 1,
+      reason: 'SIGNIFICANT_ERROR',
+      affectedStableLessonIds: stableLessonIds,
+    }).expect(200);
+
+    const members = await observer.query(
+      `SELECT member.stable_lesson_id
+       FROM "${plan.schemaName}".catalog_course_public_visibility_event_affected_lessons AS member
+       INNER JOIN "${plan.schemaName}".catalog_course_public_visibility_events AS event
+         ON event.id = member.event_id
+       WHERE event.course_id = $1
+       ORDER BY member.stable_lesson_id`,
+      [draft.courseId],
+    );
+    expect(members.map((member: PublishedStableLessonRow) => member.stable_lesson_id)).toEqual(
+      [...stableLessonIds].sort(),
+    );
+  });
+
+  it('rolls back event, members, state, and Course version when the final state write fails', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createPublishedInitial(app, instructor, moderator);
+    const stableLessonId = await readCurrentPublishedStableLessonId(draft.courseId);
+    const removeFault = await installVisibilityStateUpdateFailure();
+
+    try {
+      await moderateVisibility(app, moderator, draft.courseId, {
+        action: 'RESTRICT_AFFECTED_LESSONS',
+        expectedCourseVersion: draft.courseVersion + 1,
+        reason: 'SIGNIFICANT_ERROR',
+        affectedStableLessonIds: [stableLessonId],
+      }).expect(500);
+      await expectCourseVersion(draft.courseId, draft.courseVersion + 1);
+      await expectPublicVisibilityState(draft.courseId, {
+        courseVersion: draft.courseVersion + 1,
+        listingState: 'LISTED',
+        listingReason: 'NONE',
+        restrictionScope: 'NONE',
+        restrictionReason: 'NONE',
+        sourceKind: 'INITIAL_MARKER',
+      });
+      await expectPublicVisibilityEventCount(draft.courseId, 0);
+      const members = await observer.query(
+        `SELECT COUNT(*)::integer AS count
+         FROM "${plan.schemaName}".catalog_course_public_visibility_event_affected_lessons AS member
+         INNER JOIN "${plan.schemaName}".catalog_course_public_visibility_events AS event
+           ON event.id = member.event_id
+         WHERE event.course_id = $1`,
+        [draft.courseId],
+      );
+      expect(members).toEqual([{ count: 0 }]);
+    } finally {
+      await removeFault();
+    }
+  });
+
+  it('documents the closed visibility request, safe 200 envelope, and public failures', async () => {
+    const document = await request(app.getHttpServer()).get('/api/v1/docs-json').expect(200);
+    const paths = readRecord(document.body, 'paths');
+    const visibility = readRecord(paths, '/api/v1/moderation/courses/{courseId}/public-visibility');
+    const operation = readRecord(visibility, 'post');
+    const requestSchema = readRequestSchema(operation);
+    const visibilitySchema = resolveRequestSchema(document.body, requestSchema);
+    expect(visibilitySchema).toMatchObject({ discriminator: { propertyName: 'action' } });
+    const actionSchemas = readRecordArray(visibilitySchema, 'oneOf');
+    const schemaFacts = actionSchemas.map((schema) => {
+      const properties = readRecord(schema, 'properties');
+      const action = readStringArray(readRecord(properties, 'action'), 'enum')[0];
+      if (action === undefined)
+        throw new Error('Expected exactly one visibility action per schema.');
+      return {
+        action,
+        propertyNames: Object.keys(properties).sort(),
+        required: [...readStringArray(schema, 'required')].sort(),
+      };
+    });
+    expect(schemaFacts).toEqual(
+      expect.arrayContaining([
+        {
+          action: 'UNLIST',
+          propertyNames: ['action', 'expectedCourseVersion'],
+          required: ['action', 'expectedCourseVersion'],
+        },
+        {
+          action: 'RELIST',
+          propertyNames: ['action', 'expectedCourseVersion'],
+          required: ['action', 'expectedCourseVersion'],
+        },
+        {
+          action: 'RESTORE_RESTRICTION',
+          propertyNames: ['action', 'expectedCourseVersion'],
+          required: ['action', 'expectedCourseVersion'],
+        },
+        {
+          action: 'RESTRICT_WHOLE_COURSE',
+          propertyNames: ['action', 'expectedCourseVersion', 'reason'],
+          required: ['action', 'expectedCourseVersion', 'reason'],
+        },
+        {
+          action: 'RESTRICT_AFFECTED_LESSONS',
+          propertyNames: ['action', 'affectedStableLessonIds', 'expectedCourseVersion', 'reason'],
+          required: ['action', 'affectedStableLessonIds', 'expectedCourseVersion', 'reason'],
+        },
+      ]),
+    );
+    const responseSchema = resolveRequestSchema(
+      document.body,
+      readResponseSchema(operation, '200'),
+    );
+    const dataSchema = resolveRequestSchema(
+      document.body,
+      readRecord(readRecord(responseSchema, 'properties'), 'data'),
+    );
+    const responseProperties = readRecord(dataSchema, 'properties');
+    expect(Object.keys(responseProperties).sort()).toEqual([
+      'action',
+      'courseId',
+      'courseVersion',
+      'listingState',
+      'restrictionScope',
+    ]);
+    expect(readRecord(responseProperties, 'courseVersion')).toEqual({
+      type: 'integer',
+      minimum: 0,
+    });
+    const responses = readRecord(operation, 'responses');
+    expect(Object.keys(responses)).toEqual(expect.arrayContaining(['400', '403', '404', '409']));
   });
 
   it('C4 lets a distinct content_moderator accept a submitted revision and defaults classification', async () => {
@@ -545,6 +1096,224 @@ async function createInitialCourse(
   return data;
 }
 
+async function createPublishedInitial(
+  application: INestApplication,
+  instructor: AuthenticatedActor,
+  moderator: AuthenticatedActor,
+): Promise<InitialCourseResponse> {
+  const draft = await createInitialCourse(application, instructor);
+  await submit(application, instructor, draft).expect(200);
+  await review(application, moderator, draft, { decision: 'ACCEPT' }).expect(200);
+  await request(application.getHttpServer())
+    .post(
+      `/api/v1/moderation/courses/${draft.courseId}/revisions/${draft.currentInitialCandidateId}/publish`,
+    )
+    .set('Origin', ORIGIN)
+    .set('Cookie', moderator.cookie)
+    .set('X-CSRF-Token', moderator.csrfToken)
+    .send({ expectedCourseVersion: draft.courseVersion })
+    .expect(200);
+  return draft;
+}
+
+async function createPublishedInitialWithTwoLessons(
+  application: INestApplication,
+  instructor: AuthenticatedActor,
+  moderator: AuthenticatedActor,
+): Promise<InitialCourseResponse> {
+  const response = await request(application.getHttpServer())
+    .post('/api/v1/courses')
+    .set('Origin', ORIGIN)
+    .set('Cookie', instructor.cookie)
+    .set('X-CSRF-Token', instructor.csrfToken)
+    .send({
+      title: 'Two-lesson visibility snapshot',
+      description: null,
+      price: { amount: 0, currency: 'USD' },
+      lessons: [
+        { title: 'First lesson', order: 0, contentProvenanceId: null },
+        { title: 'Second lesson', order: 1, contentProvenanceId: null },
+      ],
+    })
+    .expect(201);
+  const data = response.body?.data;
+  if (
+    typeof data?.courseId !== 'string' ||
+    typeof data?.courseVersion !== 'number' ||
+    typeof data?.currentInitialCandidateId !== 'string'
+  ) {
+    throw new Error('Expected initial Catalog response identifiers.');
+  }
+  const draft: InitialCourseResponse = data;
+  await submit(application, instructor, draft).expect(200);
+  await review(application, moderator, draft, { decision: 'ACCEPT' }).expect(200);
+  await request(application.getHttpServer())
+    .post(
+      `/api/v1/moderation/courses/${draft.courseId}/revisions/${draft.currentInitialCandidateId}/publish`,
+    )
+    .set('Origin', ORIGIN)
+    .set('Cookie', moderator.cookie)
+    .set('X-CSRF-Token', moderator.csrfToken)
+    .send({ expectedCourseVersion: draft.courseVersion })
+    .expect(200);
+  return draft;
+}
+
+async function persistUnconfirmedPublication(
+  draft: InitialCourseResponse,
+  moderatorId: string,
+): Promise<void> {
+  await activeObserver.transaction(async (manager) => {
+    await manager.query(
+      `UPDATE "${activePlan.schemaName}".catalog_courses
+       SET current_published_revision_id = $2, current_initial_candidate_id = NULL,
+           course_version = $3 WHERE id = $1`,
+      [draft.courseId, draft.currentInitialCandidateId, draft.courseVersion + 1],
+    );
+    await manager.query(
+      `INSERT INTO "${activePlan.schemaName}".catalog_course_publication_history
+       (course_id, published_revision_id, previous_published_revision_id, published_by_id, course_version)
+       VALUES ($1, $2, NULL, $3, $4)`,
+      [draft.courseId, draft.currentInitialCandidateId, moderatorId, draft.courseVersion + 1],
+    );
+  });
+}
+
+function moderateVisibility(
+  application: INestApplication,
+  moderator: AuthenticatedActor,
+  courseId: string,
+  input: PublicVisibilityRequest,
+): Test {
+  return request(application.getHttpServer())
+    .post(`/api/v1/moderation/courses/${courseId}/public-visibility`)
+    .set('Origin', ORIGIN)
+    .set('Cookie', moderator.cookie)
+    .set('X-CSRF-Token', moderator.csrfToken)
+    .send(input);
+}
+
+async function readCurrentPublishedStableLessonId(courseId: string): Promise<string> {
+  const stableLessonIds = await readCurrentPublishedStableLessonIds(courseId);
+  const stableLessonId = stableLessonIds[0];
+  if (stableLessonId === undefined) throw new Error('Expected published stable lesson identifier.');
+  return stableLessonId;
+}
+
+async function readCurrentPublishedStableLessonIds(courseId: string): Promise<readonly string[]> {
+  const rows = await activeObserver.query(
+    `SELECT lesson.stable_lesson_id
+     FROM "${activePlan.schemaName}".catalog_course_revision_lessons AS lesson
+     INNER JOIN "${activePlan.schemaName}".catalog_courses AS course
+       ON course.current_published_revision_id = lesson.course_revision_id
+     WHERE course.id = $1
+     ORDER BY lesson.stable_lesson_id`,
+    [courseId],
+  );
+  if (!rows.every(isPublishedStableLessonRow)) {
+    throw new Error('Expected published stable lesson identifiers.');
+  }
+  return rows.map((row: PublishedStableLessonRow) => row.stable_lesson_id);
+}
+
+function isPublishedStableLessonRow(row: unknown): row is PublishedStableLessonRow {
+  return (
+    typeof row === 'object' &&
+    row !== null &&
+    'stable_lesson_id' in row &&
+    typeof row.stable_lesson_id === 'string'
+  );
+}
+
+async function expectCourseVersion(courseId: string, expectedCourseVersion: number): Promise<void> {
+  const rows = await activeObserver.query(
+    `SELECT course_version FROM "${activePlan.schemaName}".catalog_courses WHERE id = $1`,
+    [courseId],
+  );
+  expect(rows).toEqual([{ course_version: expectedCourseVersion }]);
+}
+
+async function expectPublicVisibilityEventCount(courseId: string, count: number): Promise<void> {
+  const rows = await activeObserver.query(
+    `SELECT COUNT(*)::integer AS count
+     FROM "${activePlan.schemaName}".catalog_course_public_visibility_events WHERE course_id = $1`,
+    [courseId],
+  );
+  expect(rows).toEqual([{ count }]);
+}
+
+interface ExpectedPublicVisibilityState {
+  readonly courseVersion: number;
+  readonly listingState: PublicListingState;
+  readonly listingReason: PublicListingReason;
+  readonly restrictionScope: PublicRestrictionScope;
+  readonly restrictionReason: PublicRestrictionReason;
+  readonly sourceKind: 'INITIAL_MARKER' | 'MODERATION_EVENT';
+}
+
+async function expectPublicVisibilityState(
+  courseId: string,
+  expected: ExpectedPublicVisibilityState,
+): Promise<void> {
+  const rows = await activeObserver.query(
+    `SELECT course_version, listing_state, listing_reason, restriction_scope, restriction_reason,
+            source_kind, current_event_id, marker_history_id
+     FROM "${activePlan.schemaName}".catalog_course_public_visibility_states WHERE course_id = $1`,
+    [courseId],
+  );
+  expect(rows).toEqual([
+    {
+      course_version: expected.courseVersion,
+      listing_state: expected.listingState,
+      listing_reason: expected.listingReason,
+      restriction_scope: expected.restrictionScope,
+      restriction_reason: expected.restrictionReason,
+      source_kind: expected.sourceKind,
+      current_event_id: expected.sourceKind === 'MODERATION_EVENT' ? expect.any(String) : null,
+      marker_history_id: expected.sourceKind === 'INITIAL_MARKER' ? expect.any(String) : null,
+    },
+  ]);
+}
+
+async function expectVisibilitySuccess(
+  response: Response,
+  courseId: string,
+  courseVersion: number,
+  listingState: PublicListingState,
+  restrictionScope: PublicRestrictionScope,
+  action: PublicVisibilityAction,
+): Promise<void> {
+  expect(response.body).toEqual({
+    data: { courseId, courseVersion, listingState, restrictionScope, action },
+  });
+}
+
+async function installVisibilityStateUpdateFailure(): Promise<() => Promise<void>> {
+  const functionName = 'catalog_test_reject_visibility_state_update';
+  const triggerName = 'trg_catalog_test_reject_visibility_state_update';
+  await activeObserver.query(
+    `CREATE FUNCTION "${activePlan.schemaName}".${functionName}()
+     RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       RAISE EXCEPTION 'controlled visibility state update failure' USING ERRCODE = 'P0001';
+     END $$`,
+  );
+  await activeObserver.query(
+    `CREATE TRIGGER ${triggerName}
+     BEFORE UPDATE ON "${activePlan.schemaName}".catalog_course_public_visibility_states
+     FOR EACH ROW EXECUTE FUNCTION "${activePlan.schemaName}".${functionName}()`,
+  );
+  return async (): Promise<void> => {
+    await activeObserver.query(
+      `DROP TRIGGER IF EXISTS ${triggerName}
+       ON "${activePlan.schemaName}".catalog_course_public_visibility_states`,
+    );
+    await activeObserver.query(
+      `DROP FUNCTION IF EXISTS "${activePlan.schemaName}".${functionName}()`,
+    );
+  };
+}
+
 function submit(
   application: INestApplication,
   instructor: AuthenticatedActor,
@@ -741,6 +1510,25 @@ function readRecord(value: unknown, key: string): Record<string, unknown> {
     throw new Error(`Expected object value for ${key}.`);
   }
   return result as Record<string, unknown>;
+}
+
+function readRecordArray(
+  value: Record<string, unknown>,
+  key: string,
+): readonly Record<string, unknown>[] {
+  const result = value[key];
+  if (!Array.isArray(result) || result.some((item) => typeof item !== 'object' || item === null)) {
+    throw new Error(`Expected record array at ${key}.`);
+  }
+  return result as readonly Record<string, unknown>[];
+}
+
+function readStringArray(value: Record<string, unknown>, key: string): readonly string[] {
+  const result = value[key];
+  if (!Array.isArray(result) || !result.every((item) => typeof item === 'string')) {
+    throw new Error(`Expected string array at ${key}.`);
+  }
+  return result;
 }
 
 function readRequestSchema(operation: Record<string, unknown>): Record<string, unknown> {
