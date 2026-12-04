@@ -723,7 +723,11 @@ describe('Catalog initial moderation HTTP', () => {
       'affectedStableLessonIds',
     );
     const affectedLessonItems = readRecord(affectedLessons, 'items');
-    expect(affectedLessons).toMatchObject({ minItems: 1, uniqueItems: true });
+    expect(affectedLessons).toMatchObject({
+      minItems: 1,
+      uniqueItems: true,
+      description: expect.stringContaining('case-insensitive'),
+    });
     expect(affectedLessonItems).toMatchObject({
       type: 'string',
       format: 'uuid',
