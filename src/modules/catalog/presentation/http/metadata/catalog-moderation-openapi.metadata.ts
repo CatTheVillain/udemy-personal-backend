@@ -87,6 +87,13 @@ const PUBLISH_COURSE_REVISION_REQUEST_SCHEMA = {
   },
 };
 
+const UUID_V4_SCHEMA = {
+  type: 'string',
+  format: 'uuid',
+  description: 'UUID v4 of a stable lesson.',
+  pattern: '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89ABab][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$',
+};
+
 const CHANGE_PUBLIC_VISIBILITY_REQUEST_SCHEMA = {
   oneOf: [
     visibilityActionSchema('UNLIST'),
@@ -95,7 +102,6 @@ const CHANGE_PUBLIC_VISIBILITY_REQUEST_SCHEMA = {
     visibilityActionSchema('RESTRICT_WHOLE_COURSE', ['reason']),
     visibilityActionSchema('RESTRICT_AFFECTED_LESSONS', ['reason', 'affectedStableLessonIds']),
   ],
-  discriminator: { propertyName: 'action' },
 };
 
 function visibilityActionSchema(
@@ -110,7 +116,7 @@ function visibilityActionSchema(
             reason: { type: 'string', enum: ['SIGNIFICANT_ERROR', 'DANGEROUS_OR_RIGHTS'] },
             affectedStableLessonIds: {
               type: 'array',
-              items: { type: 'string', format: 'uuid' },
+              items: UUID_V4_SCHEMA,
               uniqueItems: true,
             },
           }

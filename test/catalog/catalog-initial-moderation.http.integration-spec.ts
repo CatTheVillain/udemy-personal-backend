@@ -39,7 +39,7 @@ interface PublicVisibilityRequest {
   readonly affectedStableLessonIds?: readonly string[];
 }
 
-type Capability = 'content_moderator' | 'instructor';
+type Capability = 'administrator' | 'content_moderator' | 'instructor';
 
 type PublicVisibilityAction =
   | 'UNLIST'
@@ -245,7 +245,7 @@ describe('Catalog initial moderation HTTP', () => {
   it('denies an authenticated administrator without content_moderator before visibility mutation', async () => {
     const instructor = await createInstructor(app, observer, plan);
     const moderator = await createModerator(app, observer, plan);
-    const administrator = await createAuthenticatedUser(app, observer, plan);
+    const administrator = await createAdministrator(app, observer, plan);
     const draft = await createPublishedInitial(app, instructor, moderator);
 
     const response = await moderateVisibility(app, administrator, draft.courseId, {
@@ -661,15 +661,17 @@ describe('Catalog initial moderation HTTP', () => {
     const operation = readRecord(visibility, 'post');
     const requestSchema = readRequestSchema(operation);
     const visibilitySchema = resolveRequestSchema(document.body, requestSchema);
-    expect(visibilitySchema).toMatchObject({ discriminator: { propertyName: 'action' } });
+    expect(visibilitySchema).not.toHaveProperty('discriminator');
     const actionSchemas = readRecordArray(visibilitySchema, 'oneOf');
+    expect(actionSchemas).toHaveLength(5);
     const schemaFacts = actionSchemas.map((schema) => {
       const properties = readRecord(schema, 'properties');
-      const action = readStringArray(readRecord(properties, 'action'), 'enum')[0];
-      if (action === undefined)
+      const actionValues = readStringArray(readRecord(properties, 'action'), 'enum');
+      if (actionValues.length !== 1)
         throw new Error('Expected exactly one visibility action per schema.');
       return {
-        action,
+        action: actionValues[0],
+        additionalProperties: schema.additionalProperties,
         propertyNames: Object.keys(properties).sort(),
         required: [...readStringArray(schema, 'required')].sort(),
       };
@@ -678,31 +680,62 @@ describe('Catalog initial moderation HTTP', () => {
       expect.arrayContaining([
         {
           action: 'UNLIST',
+          additionalProperties: false,
           propertyNames: ['action', 'expectedCourseVersion'],
           required: ['action', 'expectedCourseVersion'],
         },
         {
           action: 'RELIST',
+          additionalProperties: false,
           propertyNames: ['action', 'expectedCourseVersion'],
           required: ['action', 'expectedCourseVersion'],
         },
         {
           action: 'RESTORE_RESTRICTION',
+          additionalProperties: false,
           propertyNames: ['action', 'expectedCourseVersion'],
           required: ['action', 'expectedCourseVersion'],
         },
         {
           action: 'RESTRICT_WHOLE_COURSE',
+          additionalProperties: false,
           propertyNames: ['action', 'expectedCourseVersion', 'reason'],
           required: ['action', 'expectedCourseVersion', 'reason'],
         },
         {
           action: 'RESTRICT_AFFECTED_LESSONS',
+          additionalProperties: false,
           propertyNames: ['action', 'affectedStableLessonIds', 'expectedCourseVersion', 'reason'],
           required: ['action', 'affectedStableLessonIds', 'expectedCourseVersion', 'reason'],
         },
       ]),
     );
+    expect(new Set(schemaFacts.map((fact) => fact.action)).size).toBe(5);
+    const affectedLessons = readRecord(
+      readRecord(
+        actionSchemas.find(
+          (schema) =>
+            readStringArray(readRecord(readRecord(schema, 'properties'), 'action'), 'enum')[0] ===
+            'RESTRICT_AFFECTED_LESSONS',
+        ) ?? {},
+        'properties',
+      ),
+      'affectedStableLessonIds',
+    );
+    const affectedLessonItems = readRecord(affectedLessons, 'items');
+    expect(affectedLessonItems).toMatchObject({
+      type: 'string',
+      format: 'uuid',
+      description: expect.stringContaining('UUID v4'),
+    });
+    const uuidV4Pattern = affectedLessonItems.pattern;
+    if (typeof uuidV4Pattern !== 'string')
+      throw new Error('Expected a UUIDv4 documentation pattern.');
+    const documentedUuidV4 = new RegExp(uuidV4Pattern);
+    expect(documentedUuidV4.test('550e8400-e29b-41d4-a716-446655440000')).toBe(true);
+    expect(documentedUuidV4.test('550E8400-E29B-41D4-A716-446655440000')).toBe(true);
+    expect(documentedUuidV4.test('550e8400-e29b-11d4-a716-446655440000')).toBe(false);
+    expect(documentedUuidV4.test('not-a-uuid')).toBe(false);
     const responseSchema = resolveRequestSchema(
       document.body,
       readResponseSchema(operation, '200'),
@@ -1014,6 +1047,16 @@ async function createModerator(
 ): Promise<AuthenticatedActor> {
   const actor = await createAuthenticatedUser(application, source, currentPlan);
   await grantCapability(source, currentPlan, actor.userId, 'content_moderator');
+  return { ...actor, csrfToken: await activeCsrf(application, actor.cookie) };
+}
+
+async function createAdministrator(
+  application: INestApplication,
+  source: DataSource,
+  currentPlan: IsolatedPostgresPlan,
+): Promise<AuthenticatedActor> {
+  const actor = await createAuthenticatedUser(application, source, currentPlan);
+  await grantCapability(source, currentPlan, actor.userId, 'administrator');
   return { ...actor, csrfToken: await activeCsrf(application, actor.cookie) };
 }
 

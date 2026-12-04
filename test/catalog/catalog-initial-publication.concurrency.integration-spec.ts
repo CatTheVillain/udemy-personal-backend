@@ -7,6 +7,7 @@ import request, { Response, Test } from 'supertest';
 import { DataSource, QueryRunner } from 'typeorm';
 
 import { AppModule } from '../../src/app.module';
+import { AddCatalogInitialPublicListing1761091200000 } from '../../src/migrations/1761091200000-add-catalog-initial-public-listing';
 import { AddCatalogPublicVisibility1761177600000 } from '../../src/migrations/1761177600000-add-catalog-public-visibility';
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import { configureApplication } from '../../src/main';
@@ -364,18 +365,21 @@ describe('Catalog initial publication concurrency', () => {
     const draft = await createAcceptedInitial(app, firstModerator);
     await publish(app, firstModerator, draft, draft.courseVersion).expect(200);
     const expectedCourseVersion = draft.courseVersion + 1;
-    const secondApplication = await createCatalogApplication();
-    const locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
-    await locker.initialize();
-    const runner = locker.createQueryRunner();
-    await runner.connect();
-    await runner.startTransaction();
-    const lockerBackendPid = await databaseBackendPid(runner);
+    let secondApplication: INestApplication | undefined;
+    let locker: DataSource | undefined;
+    let runner: QueryRunner | undefined;
     let transactionClosed = false;
     let first: Promise<Response> | undefined;
     let second: Promise<Response> | undefined;
 
     try {
+      secondApplication = await createCatalogApplication();
+      locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
+      await locker.initialize();
+      runner = locker.createQueryRunner();
+      await runner.connect();
+      await runner.startTransaction();
+      const lockerBackendPid = await databaseBackendPid(runner);
       await runner.query(
         `SELECT id FROM "${plan.schemaName}".catalog_courses WHERE id = $1 FOR UPDATE`,
         [draft.courseId],
@@ -423,11 +427,11 @@ describe('Catalog initial publication concurrency', () => {
       );
       expect(eventCount).toEqual([{ count: 1 }]);
     } finally {
-      if (!transactionClosed) await runner.rollbackTransaction();
-      await runner.release();
-      await locker.destroy();
+      if (runner?.isTransactionActive && !transactionClosed) await runner.rollbackTransaction();
+      if (runner !== undefined && !runner.isReleased) await runner.release();
+      if (locker?.isInitialized) await locker.destroy();
       await Promise.allSettled([first, second].filter(isResponsePromise));
-      await secondApplication.close();
+      if (secondApplication !== undefined) await secondApplication.close();
     }
   });
 
@@ -893,12 +897,18 @@ async function installInitialVisibilityStateFailure(): Promise<() => Promise<voi
 
 function createPreInitialListingDataSource(options: IsolatedPostgresDatabaseOptions): DataSource {
   const source = createIdentityDataSource(options);
-  if (!Array.isArray(source.options.migrations) || source.options.migrations.length === 0) {
+  if (!Array.isArray(source.options.migrations)) {
     throw new Error('Expected ordered identity migrations.');
+  }
+  const initialListingMigrationIndex = source.options.migrations.indexOf(
+    AddCatalogInitialPublicListing1761091200000,
+  );
+  if (initialListingMigrationIndex < 0) {
+    throw new Error('Expected registered initial public listing migration.');
   }
   return new DataSource({
     ...source.options,
-    migrations: source.options.migrations.slice(0, -1),
+    migrations: source.options.migrations.slice(0, initialListingMigrationIndex),
   });
 }
 
