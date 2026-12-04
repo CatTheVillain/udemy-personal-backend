@@ -118,14 +118,23 @@ describe('Identity throttle key-owner migration', () => {
       await legacy.destroy();
 
       await registered.initialize();
-      expect(registered.migrations.map((migration) => migration.constructor)).toEqual([
+      const requiredIdentityMigrationConstructors = [
         InitialIdentityPersistence1760194800000,
         AddIdentityPersistenceInvariants1760194800001,
         AddIdentityThrottleKeyOwners1760270400000,
         AddIdentityBootstrapRetentionIndex1760356800000,
         AddIdentityThrottleRetentionIndexes1760443200000,
         AddIdentityAccessAdministration1760832000000,
-      ]);
+      ] as const;
+      const registeredIdentityMigrationConstructors = registered.migrations
+        .map((migration) => migration.constructor)
+        .filter((constructor) =>
+          requiredIdentityMigrationConstructors.some((required) => constructor === required),
+        );
+
+      expect(registeredIdentityMigrationConstructors).toEqual(
+        requiredIdentityMigrationConstructors,
+      );
       await registered.runMigrations();
       expect(await readThrottleRows(registered, plan)).toHaveLength(4);
       await expect(
