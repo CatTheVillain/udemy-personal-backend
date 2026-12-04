@@ -116,6 +116,7 @@ function visibilityActionSchema(
             reason: { type: 'string', enum: ['SIGNIFICANT_ERROR', 'DANGEROUS_OR_RIGHTS'] },
             affectedStableLessonIds: {
               type: 'array',
+              minItems: 1,
               items: UUID_V4_SCHEMA,
               uniqueItems: true,
             },

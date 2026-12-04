@@ -723,6 +723,7 @@ describe('Catalog initial moderation HTTP', () => {
       'affectedStableLessonIds',
     );
     const affectedLessonItems = readRecord(affectedLessons, 'items');
+    expect(affectedLessons).toMatchObject({ minItems: 1, uniqueItems: true });
     expect(affectedLessonItems).toMatchObject({
       type: 'string',
       format: 'uuid',
