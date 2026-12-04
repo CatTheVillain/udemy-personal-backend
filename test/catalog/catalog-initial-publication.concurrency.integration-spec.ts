@@ -13,6 +13,7 @@ import {
   createIsolatedPostgresDatabaseOptions,
   createIsolatedPostgresEnvironment,
   createIsolatedPostgresPlan,
+  IsolatedPostgresDatabaseOptions,
   IsolatedPostgresPlan,
   startIsolatedPostgres,
 } from '../support/isolated-postgres-harness';
@@ -100,6 +101,7 @@ describe('Catalog initial publication concurrency', () => {
       }),
     );
     await expectPublishedState(draft, moderator.userId);
+    await expectInitialPublicListing(draft);
   });
 
   it('C5 rejects a stale expected course version without changing pointer, lifecycle, or history', async () => {
@@ -110,6 +112,103 @@ describe('Catalog initial publication concurrency', () => {
 
     expect(response.body.code).toBe('STALE_COURSE_VERSION');
     await expectUnpublishedAcceptedState(draft);
+  });
+
+  it('rejects an initial public listing that binds a course to another course history', async () => {
+    const moderator = await createModerator(app, observer, plan);
+    const target = await createAcceptedInitial(app, moderator);
+    const source = await createAcceptedInitial(app, moderator);
+    await publish(app, moderator, source, source.courseVersion).expect(200);
+
+    const foreignHistoryId = await readPublicationHistoryId(source);
+    await expect(
+      observer.query(
+        `INSERT INTO "${plan.schemaName}".catalog_course_public_listings (course_id, publication_history_id)
+         VALUES ($1, $2)`,
+        [target.courseId, foreignHistoryId],
+      ),
+    ).rejects.toMatchObject({ code: '23503' });
+
+    await expectInitialPublicListing(source);
+    await expectNoInitialPublicListing(target.courseId);
+  });
+
+  it('rolls back first publication when the initial listing write fails', async () => {
+    const moderator = await createModerator(app, observer, plan);
+    const draft = await createAcceptedInitial(app, moderator);
+    const removeFault = await installInitialPublicListingFailure();
+
+    try {
+      const response = await publish(app, moderator, draft, draft.courseVersion);
+
+      expect(response.status).toBe(500);
+      await expectUnpublishedAcceptedState(draft);
+    } finally {
+      await removeFault();
+    }
+  });
+
+  it('does not backfill an initial public listing for a publication created before the migration', async () => {
+    const legacyPlan = createIsolatedPostgresPlan(
+      createIsolatedPostgresEnvironment(randomBytes(32).toString('hex'), await loopbackPort()),
+    );
+    const legacyRun = await startIsolatedPostgres(legacyPlan);
+    const originalObserver = activeObserver;
+    const originalPlan = activePlan;
+    let legacyApplication: INestApplication | undefined;
+    let legacyObserver: DataSource | undefined;
+    let verification: DataSource | undefined;
+
+    try {
+      await legacyRun.migrate({ createDataSource: createPreInitialListingDataSource });
+      applyEnvironment(legacyPlan);
+      legacyObserver = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(legacyPlan));
+      await legacyObserver.initialize();
+      activeObserver = legacyObserver;
+      activePlan = legacyPlan;
+      legacyApplication = await createCatalogApplication();
+      const moderator = await createModerator(legacyApplication, legacyObserver, legacyPlan);
+      const draft = await createAcceptedInitial(legacyApplication, moderator);
+      await persistPreInitialListingPublication(legacyObserver, draft, moderator.userId);
+      await legacyApplication.close();
+      legacyApplication = undefined;
+      await legacyObserver.destroy();
+      legacyObserver = undefined;
+
+      await legacyRun.migrate({ createDataSource: createIdentityDataSource });
+      verification = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(legacyPlan));
+      await verification.initialize();
+      const history = await verification.query(
+        `SELECT published_revision_id, published_by_id, course_version
+         FROM "${legacyPlan.schemaName}".catalog_course_publication_history WHERE course_id = $1`,
+        [draft.courseId],
+      );
+      expect(history).toEqual([
+        {
+          published_revision_id: draft.currentInitialCandidateId,
+          published_by_id: moderator.userId,
+          course_version: draft.courseVersion + 1,
+        },
+      ]);
+      const listings = await verification.query(
+        `SELECT COUNT(*)::integer AS count
+         FROM "${legacyPlan.schemaName}".catalog_course_public_listings WHERE course_id = $1`,
+        [draft.courseId],
+      );
+      expect(listings).toEqual([{ count: 0 }]);
+    } finally {
+      activeObserver = originalObserver;
+      activePlan = originalPlan;
+      applyEnvironment(originalPlan);
+      const results = await Promise.allSettled([
+        legacyApplication?.close() ?? Promise.resolve(),
+        legacyObserver?.isInitialized ? legacyObserver.destroy() : Promise.resolve(),
+        verification?.isInitialized ? verification.destroy() : Promise.resolve(),
+        legacyRun.cleanup(),
+      ]);
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed?.status === 'rejected') throw failed.reason;
+    }
   });
 
   it('C5 serializes two publication contenders behind an observed PostgreSQL Course lock', async () => {
@@ -147,6 +246,7 @@ describe('Catalog initial publication concurrency', () => {
       );
       const winningModerator = responses[0]?.status === 200 ? firstModerator : secondModerator;
       await expectPublishedState(draft, winningModerator.userId);
+      await expectInitialPublicListing(draft);
     } finally {
       if (!transactionClosed) await runner.rollbackTransaction();
       await runner.release();
@@ -456,6 +556,96 @@ async function expectUnpublishedAcceptedState(draft: InitialCourseResponse): Pro
     [draft.courseId],
   );
   expect(history).toEqual([{ count: 0 }]);
+  await expectNoInitialPublicListing(draft.courseId);
+}
+
+async function expectInitialPublicListing(draft: InitialCourseResponse): Promise<void> {
+  const historyId = await readPublicationHistoryId(draft);
+  const listings = await activeObserver.query(
+    `SELECT course_id, publication_history_id
+     FROM "${activePlan.schemaName}".catalog_course_public_listings WHERE course_id = $1`,
+    [draft.courseId],
+  );
+  expect(listings).toEqual([{ course_id: draft.courseId, publication_history_id: historyId }]);
+}
+
+async function expectNoInitialPublicListing(courseId: string): Promise<void> {
+  const listings = await activeObserver.query(
+    `SELECT COUNT(*)::integer AS count
+     FROM "${activePlan.schemaName}".catalog_course_public_listings WHERE course_id = $1`,
+    [courseId],
+  );
+  expect(listings).toEqual([{ count: 0 }]);
+}
+
+async function readPublicationHistoryId(draft: InitialCourseResponse): Promise<string> {
+  const history = await activeObserver.query(
+    `SELECT id FROM "${activePlan.schemaName}".catalog_course_publication_history WHERE course_id = $1`,
+    [draft.courseId],
+  );
+  if (history.length !== 1)
+    throw new Error('Expected exactly one initial publication history row.');
+  const historyId = history[0]?.id;
+  if (typeof historyId !== 'string')
+    throw new Error('Expected initial publication history identifier.');
+  return historyId;
+}
+
+async function installInitialPublicListingFailure(): Promise<() => Promise<void>> {
+  const functionName = 'catalog_test_reject_initial_public_listing';
+  const triggerName = 'trg_catalog_test_reject_initial_public_listing';
+  await activeObserver.query(
+    `CREATE FUNCTION "${activePlan.schemaName}".${functionName}()
+     RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       RAISE EXCEPTION 'controlled initial public listing failure' USING ERRCODE = 'P0001';
+     END $$`,
+  );
+  await activeObserver.query(
+    `CREATE TRIGGER ${triggerName}
+     BEFORE INSERT ON "${activePlan.schemaName}".catalog_course_public_listings
+     FOR EACH ROW EXECUTE FUNCTION "${activePlan.schemaName}".${functionName}()`,
+  );
+  return async (): Promise<void> => {
+    await activeObserver.query(
+      `DROP TRIGGER IF EXISTS ${triggerName} ON "${activePlan.schemaName}".catalog_course_public_listings`,
+    );
+    await activeObserver.query(
+      `DROP FUNCTION IF EXISTS "${activePlan.schemaName}".${functionName}()`,
+    );
+  };
+}
+
+function createPreInitialListingDataSource(options: IsolatedPostgresDatabaseOptions): DataSource {
+  const source = createIdentityDataSource(options);
+  if (!Array.isArray(source.options.migrations) || source.options.migrations.length === 0) {
+    throw new Error('Expected ordered identity migrations.');
+  }
+  return new DataSource({
+    ...source.options,
+    migrations: source.options.migrations.slice(0, -1),
+  });
+}
+
+async function persistPreInitialListingPublication(
+  source: DataSource,
+  draft: InitialCourseResponse,
+  moderatorId: string,
+): Promise<void> {
+  await source.transaction(async (manager) => {
+    await manager.query(
+      `UPDATE "${activePlan.schemaName}".catalog_courses
+       SET current_published_revision_id = $2, current_initial_candidate_id = NULL,
+           course_version = $3 WHERE id = $1`,
+      [draft.courseId, draft.currentInitialCandidateId, draft.courseVersion + 1],
+    );
+    await manager.query(
+      `INSERT INTO "${activePlan.schemaName}".catalog_course_publication_history
+       (course_id, published_revision_id, previous_published_revision_id, published_by_id, course_version)
+       VALUES ($1, $2, NULL, $3, $4)`,
+      [draft.courseId, draft.currentInitialCandidateId, moderatorId, draft.courseVersion + 1],
+    );
+  });
 }
 
 async function expectRevisionLifecycle(revisionId: string, lifecycle: string): Promise<void> {
