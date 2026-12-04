@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 
 import { CatalogAuthoringService } from '../../application/services/catalog-authoring.service';
 import { CatalogPublicReadService } from '../../application/services/catalog-public-read.service';
+import { CatalogAuthorReadService } from '../../application/services/catalog-author-read.service';
 import { CATALOG_TRANSACTION_PORT } from '../../application/interfaces/catalog.ports';
 import { CATALOG_PUBLIC_READ_PORT } from '../../application/interfaces/catalog-public-read.port';
 import { IdentityAuthModule } from '../../../identity/presentation/http/identity-auth.module';
@@ -11,13 +12,20 @@ import { TypeOrmPublicCatalogRepository } from '../../infrastructure/persistence
 import { CatalogAuthoringController } from './controllers/catalog-authoring.controller';
 import { CatalogModerationController } from './controllers/catalog-moderation.controller';
 import { CatalogPublicController } from './controllers/catalog-public.controller';
+import { CatalogAuthorReadController } from './controllers/catalog-author-read.controller';
 
 @Module({
   imports: [IdentityAuthModule],
-  controllers: [CatalogAuthoringController, CatalogModerationController, CatalogPublicController],
+  controllers: [
+    CatalogAuthoringController,
+    CatalogModerationController,
+    CatalogPublicController,
+    CatalogAuthorReadController,
+  ],
   providers: [
     CatalogAuthoringService,
     CatalogPublicReadService,
+    CatalogAuthorReadService,
     {
       provide: CATALOG_TRANSACTION_PORT,
       useFactory: (dataSource: DataSource): TypeOrmCatalogTransactionAdapter =>

@@ -12,4 +12,5 @@ export interface IdentityHttpRequest extends Request {
 /** Request state established only after the authenticated CSRF guard succeeds. */
 export interface AuthenticatedIdentityHttpRequest extends IdentityHttpRequest {
   identityAuthenticated?: AuthenticatedSessionContext;
+  authenticatedReadUserId?: string;
 }

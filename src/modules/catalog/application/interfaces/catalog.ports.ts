@@ -11,6 +11,7 @@ import {
   SubmitInitialRevisionOutcome,
 } from '../contracts/catalog-authoring.contracts';
 import { AuthorCourse } from '../../domain/catalog.types';
+import { CatalogAuthorReadPort } from './catalog-author-read.port';
 
 export const CATALOG_TRANSACTION_PORT = Symbol('CatalogTransactionPort');
 
@@ -48,10 +49,24 @@ export interface CatalogTransactionScope {
   readonly publicVisibility: CatalogPublicVisibilityRepositoryPort;
 }
 
+export interface CatalogReadInstructorAuthorizationPort {
+  hasCurrentInstructorRight(actorId: string): Promise<boolean>;
+}
+
+export interface CatalogReadTransactionScope {
+  readonly authorReads: CatalogAuthorReadPort;
+  readonly instructorAuthorization: CatalogReadInstructorAuthorizationPort;
+}
+
+export interface CatalogReadTransactionWork<Result> {
+  execute(scope: CatalogReadTransactionScope): Promise<Result>;
+}
+
 export interface CatalogTransactionWork<Result> {
   execute(scope: CatalogTransactionScope): Promise<Result>;
 }
 
 export interface CatalogTransactionPort {
   run<Result>(work: CatalogTransactionWork<Result>): Promise<Result>;
+  runRead<Result>(work: CatalogReadTransactionWork<Result>): Promise<Result>;
 }

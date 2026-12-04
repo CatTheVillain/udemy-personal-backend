@@ -4,11 +4,11 @@ import { Nullable } from '#shared/types/absence.types';
 export class AuthorCourseDto {
   @ApiProperty({ format: 'uuid' }) public readonly courseId: string;
   @ApiProperty({ format: 'uuid' }) public readonly ownerId: string;
-  @ApiProperty({ format: 'uuid', nullable: true })
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
   public readonly currentInitialCandidateId: Nullable<string>;
-  @ApiProperty({ format: 'uuid', nullable: true })
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
   public readonly currentPublishedRevisionId: Nullable<string>;
-  @ApiProperty({ minimum: 0 }) public readonly courseVersion: number;
+  @ApiProperty({ type: 'integer', minimum: 0 }) public readonly courseVersion: number;
   @ApiProperty({ format: 'date-time' }) public readonly updatedAt: string;
 
   public constructor(
