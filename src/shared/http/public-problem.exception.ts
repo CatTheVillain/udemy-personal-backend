@@ -2,6 +2,7 @@ import { HttpException, HttpStatus } from '@nestjs/common';
 
 export type PublicProblemCode =
   | 'validation_error'
+  | 'authentication_required'
   | 'CSRF_INVALID'
   | 'credentials_invalid'
   | 'registration_rate_limited'

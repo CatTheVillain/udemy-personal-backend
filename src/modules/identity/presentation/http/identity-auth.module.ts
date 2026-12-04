@@ -8,6 +8,7 @@ import { ScryptPasswordHasher } from '../../application/credentials/services/pas
 import { IdentityPersistenceModule } from '../../infrastructure/persistence/composition/identity-persistence.module';
 import { IdentityAuthController } from './controllers/identity-auth.controller';
 import { AuthenticatedCsrfGuard } from './guards/authenticated-csrf.guard';
+import { AuthenticatedReadGuard } from './guards/authenticated-read.guard';
 import { PreAuthCsrfGuard } from './guards/pre-auth-csrf.guard';
 
 @Module({
@@ -16,6 +17,7 @@ import { PreAuthCsrfGuard } from './guards/pre-auth-csrf.guard';
   providers: [
     IdentityAuthenticationService,
     AuthenticatedCsrfGuard,
+    AuthenticatedReadGuard,
     PreAuthCsrfGuard,
     ScryptPasswordHasher,
     {
@@ -24,6 +26,6 @@ import { PreAuthCsrfGuard } from './guards/pre-auth-csrf.guard';
     },
     { provide: IDENTITY_CLOCK, useClass: SystemIdentityClock },
   ],
-  exports: [AuthenticatedCsrfGuard, IdentityAuthenticationService],
+  exports: [AuthenticatedCsrfGuard, AuthenticatedReadGuard, IdentityAuthenticationService],
 })
 export class IdentityAuthModule {}
