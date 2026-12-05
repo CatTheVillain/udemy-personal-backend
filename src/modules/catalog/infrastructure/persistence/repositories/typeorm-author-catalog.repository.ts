@@ -92,7 +92,7 @@ export class TypeOrmAuthorCatalogRepository implements CatalogAuthorReadPort {
          OR (course.current_initial_candidate_id IS NULL
              AND course.current_published_revision_id IS NOT NULL
              AND revision.id = course.current_published_revision_id
-             AND revision.kind = 'INITIAL'
+             AND revision.kind IN ('INITIAL','MINOR','ADDITIVE','SUBSTANTIAL')
              AND revision.lifecycle = 'ACCEPTED'))`,
     );
     if (query.search !== undefined) {

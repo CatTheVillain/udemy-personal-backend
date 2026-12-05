@@ -11,6 +11,7 @@ import {
   ChangePublicVisibilityOutcome,
   ReviewInitialRevisionOutcome,
   SubmitInitialRevisionOutcome,
+  RollbackMinorCorrectionOutcome,
 } from '../../../application/contracts/catalog-authoring.contracts';
 import { PublicProblemException } from '#shared/http/public-problem.exception';
 import { ProblemDetailsFilter } from '#shared/http/problem-details.filter';
@@ -19,11 +20,13 @@ type CatalogModerationFailure = Exclude<
   | SubmitInitialRevisionOutcome
   | ReviewInitialRevisionOutcome
   | PublishInitialRevisionOutcome
-  | ChangePublicVisibilityOutcome,
+  | ChangePublicVisibilityOutcome
+  | RollbackMinorCorrectionOutcome,
   | { readonly kind: 'submitted' }
   | { readonly kind: 'reviewed' }
   | { readonly kind: 'published' }
   | { readonly kind: 'visibility_changed' }
+  | { readonly kind: 'rolled_back' }
 >;
 
 export function throwCatalogModerationFailure(outcome: CatalogModerationFailure): never {
@@ -48,6 +51,8 @@ export function throwCatalogModerationFailure(outcome: CatalogModerationFailure)
       throw new PublicProblemException(HttpStatus.CONFLICT, 'REVISION_NOT_CURRENT_ACCEPTED');
     case 'stale_source':
       throw new PublicProblemException(HttpStatus.CONFLICT, 'STALE_SOURCE');
+    case 'rollback_source_mismatch':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'ROLLBACK_SOURCE_MISMATCH');
     case 'stale_course_version':
       throw new PublicProblemException(HttpStatus.CONFLICT, 'STALE_COURSE_VERSION');
     case 'visibility_state_unconfirmed':

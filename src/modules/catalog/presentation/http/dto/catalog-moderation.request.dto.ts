@@ -45,6 +45,18 @@ export class PublishCourseRevisionDto {
   public readonly expectedCourseVersion!: number;
 }
 
+export class RollbackMinorCorrectionDto {
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  public readonly expectedCourseVersion!: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(5000)
+  public readonly reason?: Optional<Nullable<string>>;
+}
+
 export class ChangePublicVisibilityDto {
   @IsIn([
     'UNLIST',

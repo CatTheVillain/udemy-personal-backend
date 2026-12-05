@@ -10,6 +10,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  IsUUID,
   Matches,
   Max,
   MaxLength,
@@ -47,6 +48,12 @@ export class LessonSnapshotDto {
   public readonly contentProvenanceId?: Optional<Nullable<string>>;
 }
 
+export class LaterLessonSnapshotDto extends LessonSnapshotDto {
+  @IsOptional()
+  @IsUUID('4')
+  public readonly stableLessonId?: Optional<string>;
+}
+
 export class CourseAuthoredSnapshotDto {
   @IsString()
   @IsNotEmpty()
@@ -77,3 +84,33 @@ export class CourseAuthoredSnapshotDto {
 export class CreateCourseDto extends CourseAuthoredSnapshotDto {}
 
 export class ReplaceInitialCandidateDto extends CourseAuthoredSnapshotDto {}
+
+export class RequestLaterRevisionDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  public readonly title!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(5000)
+  public readonly description?: Optional<Nullable<string>>;
+
+  @IsDefined()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => PriceSnapshotDto)
+  public readonly price!: PriceSnapshotDto;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(200)
+  @ArrayUnique((lesson: Nullable<LaterLessonSnapshotDto>) => lesson?.order)
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => LaterLessonSnapshotDto)
+  public readonly lessons!: readonly LaterLessonSnapshotDto[];
+
+  @IsUUID('4')
+  public readonly basePublishedRevisionId!: string;
+}

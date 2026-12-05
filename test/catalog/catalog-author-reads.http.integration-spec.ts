@@ -374,6 +374,78 @@ describe('Catalog author reads HTTP', () => {
     );
   });
 
+  it('keeps a later published revision searchable and private to its current instructor', async () => {
+    const published = await createPublishedCourse(
+      app,
+      instructorA,
+      moderator,
+      'Initial owner reader title',
+    );
+    const stableRows = await observer.query(
+      `SELECT lesson.stable_lesson_id
+       FROM "${plan.schemaName}".catalog_course_revision_lessons lesson
+       WHERE lesson.course_revision_id = $1 ORDER BY lesson.lesson_order`,
+      [published.currentPublishedRevisionId],
+    );
+    const stableLessonId = stableRows[0]?.stable_lesson_id;
+    expect(typeof stableLessonId).toBe('string');
+    const requested = await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructorA.cookie)
+      .set('X-CSRF-Token', instructorA.csrfToken)
+      .send({
+        basePublishedRevisionId: published.currentPublishedRevisionId,
+        title: 'Later private owner title',
+        description: null,
+        price: { amount: 0, currency: 'USD' },
+        lessons: [
+          {
+            stableLessonId,
+            title: 'Owner lesson',
+            order: 0,
+            contentProvenanceId: null,
+          },
+        ],
+      })
+      .expect(201);
+    const revisionId = requested.body.data?.revisionId;
+    expect(typeof revisionId).toBe('string');
+    await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions/${revisionId}/submit`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructorA.cookie)
+      .set('X-CSRF-Token', instructorA.csrfToken)
+      .send({})
+      .expect(200);
+    await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${published.courseId}/revisions/${revisionId}/review`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ decision: 'ACCEPT', resolvedClassification: 'MINOR', reason: null })
+      .expect(200);
+    await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${published.courseId}/revisions/${revisionId}/publish`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ expectedCourseVersion: published.courseVersion })
+      .expect(200);
+    const owner = await request(app.getHttpServer())
+      .get('/api/v1/courses?search=Later+private+owner+title&state=ACCEPTED')
+      .set('Cookie', instructorA.cookie)
+      .expect(200);
+    expect(owner.body.data.map((row: CourseIdentifier) => row.courseId)).toContain(
+      published.courseId,
+    );
+    await request(app.getHttpServer())
+      .get(`/api/v1/courses/${published.courseId}`)
+      .set('Cookie', instructorB.cookie)
+      .expect(403)
+      .expect((response) => expect(response.body.code).toBe('catalog_not_owner'));
+  });
+
   it('does not mutate durable Catalog rows when serving authenticated private reads', async () => {
     const before = await catalogRowCounts(observer, plan);
     await request(app.getHttpServer())

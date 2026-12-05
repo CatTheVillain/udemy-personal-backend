@@ -1,6 +1,8 @@
-import type { Nullable } from '#shared/types/absence.types';
+import type { Nullable, Optional } from '#shared/types/absence.types';
 
-export type CatalogRevisionKind = 'INITIAL';
+/** Publicly classified revision kinds. `PENDING_LATER` is persistence-only. */
+export type CatalogRevisionKind = 'INITIAL' | 'MINOR' | 'ADDITIVE' | 'SUBSTANTIAL';
+export type CatalogRevisionPersistenceKind = CatalogRevisionKind | 'PENDING_LATER';
 export type CatalogRevisionLifecycle =
   'DRAFT' | 'SUBMITTED' | 'ACCEPTED' | 'RETURNED' | 'SUPERSEDED';
 export type CatalogReviewDecision = 'ACCEPT' | 'RETURN';
@@ -30,12 +32,21 @@ export interface CatalogAuthoredLesson {
   readonly contentProvenanceId: Nullable<string>;
 }
 
+/** Stable identity is supplied only for an existing lesson in a later snapshot. */
+export interface CatalogLaterAuthoredLesson extends CatalogAuthoredLesson {
+  readonly stableLessonId: Optional<string>;
+}
+
 export interface CatalogAuthoredSnapshot {
   readonly title: string;
   readonly description: Nullable<string>;
   readonly priceAmount: number;
   readonly priceCurrency: string;
   readonly lessons: readonly CatalogAuthoredLesson[];
+}
+
+export interface CatalogLaterAuthoredSnapshot extends Omit<CatalogAuthoredSnapshot, 'lessons'> {
+  readonly lessons: readonly CatalogLaterAuthoredLesson[];
 }
 
 export interface AuthorCourse {
@@ -63,3 +74,5 @@ export interface CoursePublication {
   readonly courseVersion: number;
   readonly publishedAt: Date;
 }
+
+export interface RollbackPublication extends CoursePublication {}

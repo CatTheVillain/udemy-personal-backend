@@ -69,6 +69,34 @@ export class PublicationApiResponseDto {
   }
 }
 
+/** Public rollback result deliberately omits the moderator, reason and prior correction. */
+export class RollbackDto {
+  @ApiProperty({ format: 'uuid' }) public readonly courseId: string;
+  @ApiProperty({ format: 'uuid' }) public readonly restoredRevisionId: string;
+  @ApiProperty({ minimum: 1 }) public readonly courseVersion: number;
+  @ApiProperty({ format: 'date-time' }) public readonly rolledBackAt: string;
+
+  public constructor(
+    courseId: string,
+    restoredRevisionId: string,
+    courseVersion: number,
+    rolledBackAt: string,
+  ) {
+    this.courseId = courseId;
+    this.restoredRevisionId = restoredRevisionId;
+    this.courseVersion = courseVersion;
+    this.rolledBackAt = rolledBackAt;
+  }
+}
+
+export class RollbackApiResponseDto {
+  @ApiProperty({ type: () => RollbackDto }) public readonly data: RollbackDto;
+
+  public constructor(data: RollbackDto) {
+    this.data = data;
+  }
+}
+
 export class PublicVisibilityDto {
   @ApiProperty({ format: 'uuid' }) public readonly courseId: string;
   @ApiProperty({ type: 'integer', minimum: 0 }) public readonly courseVersion: number;

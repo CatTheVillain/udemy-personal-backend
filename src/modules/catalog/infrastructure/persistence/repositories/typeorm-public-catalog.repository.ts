@@ -94,18 +94,34 @@ export class TypeOrmPublicCatalogRepository implements CatalogPublicReadPort {
     const affected = this.table('catalog_course_public_visibility_event_affected_lessons');
     const lessons = this.table('catalog_course_revision_lessons');
     const seals = this.table('catalog_course_revision_membership_seals');
+    const histories = this.table('catalog_course_publication_history');
+    const revisions = this.table('catalog_course_revisions');
+    const events = this.table('catalog_course_public_visibility_events');
     const visibilityProvenance = `(
       (visibility.source_kind = 'INITIAL_MARKER'
-        AND visibility.marker_history_id = history.id
+        AND visibility.marker_history_id IS NOT NULL
         AND visibility.current_event_id IS NULL
         AND visibility.restriction_scope = 'NONE'
         AND visibility.restriction_reason = 'NONE'
-        AND history.course_version = course.course_version)
+        AND EXISTS (
+          SELECT 1 FROM ${histories} marker
+          WHERE marker.id = visibility.marker_history_id
+            AND marker.course_id = course.id
+            AND marker.id = listing.publication_history_id
+            AND marker.transition_kind = 'FIRST_PUBLICATION'
+            AND marker.previous_published_revision_id IS NULL
+            AND marker.course_version <= visibility.course_version
+            AND NOT EXISTS (
+              SELECT 1 FROM ${events} marker_event WHERE marker_event.course_id = course.id
+            )
+        ))
       OR
       (visibility.source_kind = 'MODERATION_EVENT'
         AND visibility.marker_history_id IS NULL
         AND event.id IS NOT NULL
-        AND event.resulting_course_version = visibility.course_version
+        AND event.resulting_course_version <= visibility.course_version
+        AND event.resulting_course_version <= course.course_version
+        AND event.expected_course_version = event.resulting_course_version - 1
         AND event.after_listing_state = visibility.listing_state
         AND event.after_listing_reason = visibility.listing_reason
         AND event.after_restriction_scope = visibility.restriction_scope
@@ -114,11 +130,23 @@ export class TypeOrmPublicCatalogRepository implements CatalogPublicReadPort {
         AND NOT EXISTS (
           SELECT 1
           FROM ${affected} unknown_affected
-          LEFT JOIN ${lessons} member
-            ON member.course_revision_id = revision.id
-           AND member.stable_lesson_id = unknown_affected.stable_lesson_id
-          WHERE unknown_affected.event_id = event.id
-            AND member.stable_lesson_id IS NULL
+          WHERE NOT EXISTS (
+            SELECT 1 FROM ${lessons} known_member
+            INNER JOIN ${revisions} known_revision
+              ON known_revision.id = known_member.course_revision_id
+             AND known_revision.course_id = course.id
+            INNER JOIN ${seals} known_seal
+              ON known_seal.course_revision_id = known_revision.id
+            WHERE known_member.stable_lesson_id = unknown_affected.stable_lesson_id
+          )
+            AND unknown_affected.event_id = event.id
+        )
+        AND event.id = (
+          SELECT latest_event.id
+          FROM ${events} latest_event
+          WHERE latest_event.course_id = course.id
+          ORDER BY latest_event.resulting_course_version DESC
+          LIMIT 1
         )
       )
     )`;
@@ -128,18 +156,21 @@ export class TypeOrmPublicCatalogRepository implements CatalogPublicReadPort {
       .innerJoin(
         'catalog_courses',
         'course',
-        'course.id = history.course_id AND course.current_published_revision_id = history.published_revision_id',
+        `course.id = history.course_id
+         AND course.current_published_revision_id = history.published_revision_id
+         AND history.course_version <= course.course_version
+         AND history.course_version = (
+           SELECT max(current_selection.course_version)
+           FROM ${histories} current_selection
+           WHERE current_selection.course_id = course.id
+         )`,
       )
       .innerJoin(
         'catalog_course_revisions',
         'revision',
-        "revision.id = history.published_revision_id AND revision.course_id = course.id AND revision.kind = 'INITIAL' AND revision.lifecycle = 'ACCEPTED'",
+        "revision.id = history.published_revision_id AND revision.course_id = course.id AND revision.kind IN ('INITIAL','MINOR','ADDITIVE','SUBSTANTIAL') AND revision.lifecycle = 'ACCEPTED'",
       )
-      .innerJoin(
-        'catalog_course_public_listings',
-        'listing',
-        'listing.course_id = course.id AND listing.publication_history_id = history.id',
-      )
+      .innerJoin('catalog_course_public_listings', 'listing', 'listing.course_id = course.id')
       .innerJoin(
         'catalog_course_public_visibility_states',
         'visibility',

@@ -3,6 +3,7 @@ import {
   ChangePublicVisibilityCommand,
   ReviewInitialRevisionCommand,
   SubmitInitialRevisionCommand,
+  RollbackMinorCorrectionCommand,
 } from '../../../application/contracts/catalog-authoring.contracts';
 import {
   CatalogReviewClassification,
@@ -15,6 +16,7 @@ import {
   PublishCourseRevisionDto,
   ChangePublicVisibilityDto,
   ReviewCourseRevisionDto,
+  RollbackMinorCorrectionDto,
 } from '../dto/catalog-moderation.request.dto';
 
 const REVIEW_CLASSIFICATIONS: readonly CatalogReviewClassification[] = [
@@ -59,6 +61,21 @@ export class CatalogModerationRequestMapper {
     body: PublishCourseRevisionDto,
   ): PublishInitialRevisionCommand {
     return { actorId, courseId, revisionId, expectedCourseVersion: body.expectedCourseVersion };
+  }
+
+  public static toRollbackCommand(
+    actorId: string,
+    courseId: string,
+    revisionId: string,
+    body: RollbackMinorCorrectionDto,
+  ): RollbackMinorCorrectionCommand {
+    return {
+      actorId,
+      courseId,
+      revisionId,
+      expectedCourseVersion: body.expectedCourseVersion,
+      reason: body.reason ?? null,
+    };
   }
 
   public static toChangeVisibilityCommand(

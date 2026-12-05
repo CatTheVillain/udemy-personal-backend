@@ -9,6 +9,16 @@ import {
   ReviewInitialRevisionOutcome,
   SubmitInitialRevisionCommand,
   SubmitInitialRevisionOutcome,
+  RequestLaterRevisionCommand,
+  RequestLaterRevisionOutcome,
+  SubmitLaterRevisionCommand,
+  SubmitLaterRevisionOutcome,
+  ReviewLaterRevisionCommand,
+  ReviewLaterRevisionOutcome,
+  PublishLaterRevisionCommand,
+  PublishLaterRevisionOutcome,
+  RollbackMinorCorrectionCommand,
+  RollbackMinorCorrectionOutcome,
 } from '../contracts/catalog-authoring.contracts';
 import { AuthorCourse } from '../../domain/catalog.types';
 import { CatalogAuthorReadPort } from './catalog-author-read.port';
@@ -36,6 +46,11 @@ export interface CatalogAuthoringRepositoryPort {
   submitInitial(command: SubmitInitialRevisionCommand): Promise<SubmitInitialRevisionOutcome>;
   reviewInitial(command: ReviewInitialRevisionCommand): Promise<ReviewInitialRevisionOutcome>;
   publishInitial(command: PublishInitialRevisionCommand): Promise<PublishInitialRevisionOutcome>;
+  requestLater(command: RequestLaterRevisionCommand): Promise<RequestLaterRevisionOutcome>;
+  submitLater(command: SubmitLaterRevisionCommand): Promise<SubmitLaterRevisionOutcome>;
+  reviewLater(command: ReviewLaterRevisionCommand): Promise<ReviewLaterRevisionOutcome>;
+  publishLater(command: PublishLaterRevisionCommand): Promise<PublishLaterRevisionOutcome>;
+  rollbackMinor(command: RollbackMinorCorrectionCommand): Promise<RollbackMinorCorrectionOutcome>;
 }
 
 export interface CatalogPublicVisibilityRepositoryPort {

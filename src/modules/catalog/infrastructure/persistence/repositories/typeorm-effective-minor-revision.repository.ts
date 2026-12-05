@@ -1,0 +1,100 @@
+import { DataSource } from 'typeorm';
+
+import {
+  EffectiveMinorRevision,
+  EffectiveMinorRevisionQuery,
+} from '../../../application/contracts/catalog-effective-minor.contracts';
+import { EffectiveMinorRevisionPort } from '../../../application/interfaces/catalog-effective-minor.port';
+import type { Optional } from '#shared/types/absence.types';
+
+/** Reads the current authoritative selection only, so rolled-back branches cannot leak. */
+export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRevisionPort {
+  public constructor(private readonly dataSource: DataSource) {}
+
+  public async resolve(query: EffectiveMinorRevisionQuery): Promise<EffectiveMinorRevision> {
+    const options = this.dataSource.options;
+    const schema = options.type === 'postgres' ? options.schema : undefined;
+    if (typeof schema !== 'string')
+      throw new Error('Catalog revisions require a PostgreSQL schema.');
+    const courses = `"${schema}".catalog_courses`;
+    const revisions = `"${schema}".catalog_course_revisions`;
+    const histories = `"${schema}".catalog_course_publication_history`;
+    const rows = await this.dataSource.query(
+      `WITH RECURSIVE current_selection AS (
+         SELECT course.id AS course_id
+         FROM ${courses} course
+         JOIN ${revisions} revision ON revision.id = $2 AND revision.course_id = course.id
+         WHERE course.current_published_revision_id = $2
+           AND revision.lifecycle = 'ACCEPTED'
+           AND revision.kind IN ('INITIAL','MINOR','ADDITIVE','SUBSTANTIAL')
+           AND EXISTS (
+             SELECT 1 FROM ${histories} selection
+             WHERE selection.course_id = course.id
+               AND selection.published_revision_id = revision.id
+               AND selection.course_version = (
+                 SELECT max(latest.course_version) FROM ${histories} latest
+                 WHERE latest.course_id = course.id
+               )
+               AND selection.course_version <= course.course_version
+           )
+       ), active_lineage AS (
+         SELECT revision.id, revision.course_id, revision.source_revision_id,
+                revision.kind, revision.lifecycle, 0 AS depth, ARRAY[revision.id]::uuid[] AS ancestry
+         FROM ${revisions} revision
+         WHERE revision.id = $2
+         UNION ALL
+         SELECT parent.id, parent.course_id, parent.source_revision_id,
+                parent.kind, parent.lifecycle, active_lineage.depth + 1,
+                active_lineage.ancestry || parent.id
+         FROM ${revisions} parent
+         JOIN active_lineage ON parent.id = active_lineage.source_revision_id
+         WHERE NOT parent.id = ANY(active_lineage.ancestry)
+       )
+       , acquired_node AS (
+         SELECT depth FROM active_lineage WHERE id = $1
+       ), barrier AS (
+         SELECT max(node.depth) AS depth
+         FROM active_lineage node, acquired_node
+         WHERE node.depth < acquired_node.depth
+           AND node.kind IN ('ADDITIVE','SUBSTANTIAL')
+       ), minor_candidate AS (
+       SELECT candidate.id, candidate.kind
+       FROM active_lineage candidate
+       JOIN current_selection selection ON selection.course_id = candidate.course_id
+       CROSS JOIN acquired_node
+       CROSS JOIN barrier
+       WHERE candidate.kind = 'MINOR'
+         AND candidate.lifecycle = 'ACCEPTED'
+         AND candidate.depth < acquired_node.depth
+         AND candidate.depth > COALESCE(barrier.depth, -1)
+       ORDER BY candidate.depth ASC
+       LIMIT 1
+       ), resolved AS (
+         SELECT candidate.id, candidate.kind, 0 AS priority
+         FROM minor_candidate candidate
+         UNION ALL
+         SELECT acquired.id, acquired.kind, 1 AS priority
+         FROM ${revisions} acquired
+         JOIN current_selection selection ON selection.course_id = acquired.course_id
+         WHERE acquired.id = $1
+       )
+       SELECT selection.course_id AS "selectedCourseId",
+              resolved.id AS "effectiveRevisionId",
+              resolved.kind AS "effectiveKind"
+       FROM current_selection selection
+       LEFT JOIN LATERAL (
+         SELECT id, kind FROM resolved ORDER BY priority ASC LIMIT 1
+       ) resolved ON TRUE`,
+      [query.acquiredRevisionId, query.currentPublishedRevisionId],
+    );
+    if (rows.length !== 1) throw new Error('Catalog current selection is unavailable.');
+    const row = rows[0] as Optional<{ effectiveRevisionId?: unknown; effectiveKind?: unknown }>;
+    const kind = row?.effectiveKind;
+    if (kind === 'INITIAL' || kind === 'MINOR' || kind === 'ADDITIVE' || kind === 'SUBSTANTIAL') {
+      if (typeof row?.effectiveRevisionId !== 'string')
+        throw new Error('Acquired Catalog revision is unavailable.');
+      return { effectiveRevisionId: row.effectiveRevisionId, kind };
+    }
+    throw new Error('Acquired Catalog revision is unavailable.');
+  }
+}
