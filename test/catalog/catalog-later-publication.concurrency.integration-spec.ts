@@ -46,6 +46,20 @@ interface LockRow {
 interface HistoryTransitionRow {
   readonly transition_kind: string;
 }
+interface VisibilityStateRow {
+  readonly course_version: number;
+  readonly listing_state: string;
+  readonly restriction_scope: string;
+  readonly current_event_id: string | null;
+}
+interface RequestTicket {
+  readonly promise: Promise<Response>;
+  error: unknown;
+}
+interface FailureProbe {
+  readonly cleanup: () => Promise<void>;
+  readonly readHits: () => Promise<number>;
+}
 type CatalogCapability = 'instructor' | 'content_moderator';
 type ReviewClassification = 'MINOR' | 'ADDITIVE' | 'SUBSTANTIAL';
 
@@ -60,13 +74,19 @@ describe('Catalog later publication concurrency', () => {
       createIsolatedPostgresEnvironment(randomBytes(32).toString('hex'), await loopbackPort()),
     );
     activePlan = plan;
-    const run = await startIsolatedPostgres(plan);
-    cleanup = (): Promise<void> => run.cleanup();
-    await run.migrate({ createDataSource: createIdentityDataSource });
-    applyEnvironment(plan);
-    observer = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
-    await observer.initialize();
-    activeObserver = observer;
+    try {
+      const run = await startIsolatedPostgres(plan);
+      cleanup = (): Promise<void> => run.cleanup();
+      await run.migrate({ createDataSource: createIdentityDataSource });
+      applyEnvironment(plan);
+      observer = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
+      await observer.initialize();
+      activeObserver = observer;
+    } catch (error) {
+      const cleanupError = await destroyObserverThenContainer(observer, cleanup);
+      if (cleanupError !== undefined) throw cleanupError;
+      throw error;
+    }
   });
 
   beforeEach(async () => {
@@ -76,8 +96,8 @@ describe('Catalog later publication concurrency', () => {
     await app?.close();
   });
   afterAll(async () => {
-    await observer?.destroy();
-    await cleanup?.();
+    const cleanupError = await destroyObserverThenContainer(observer, cleanup);
+    if (cleanupError !== undefined) throw cleanupError;
   });
 
   it('serializes L4 and R2 behind an observed Course lock and retains one durable order', async () => {
@@ -88,28 +108,31 @@ describe('Catalog later publication concurrency', () => {
     const firstMinor = await acceptLater(app, instructor, firstModerator, initial, 'MINOR');
     const publishedMinor = await publish(app, firstModerator, firstMinor);
     const nextDraft = await acceptLater(app, instructor, firstModerator, publishedMinor, 'MINOR');
-    const other = await createApplication();
-    const locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
-    await locker.initialize();
-    const runner = locker.createQueryRunner();
-    await runner.connect();
-    await runner.startTransaction();
-    let first: Promise<Response> | undefined;
-    let second: Promise<Response> | undefined;
+    let other: INestApplication | undefined;
+    let locker: DataSource | undefined;
+    let runner: QueryRunner | undefined;
+    let first: RequestTicket | undefined;
+    let second: RequestTicket | undefined;
     let released = false;
     try {
+      other = await createApplication();
+      locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
+      await locker.initialize();
+      runner = locker.createQueryRunner();
+      await runner.connect();
+      await runner.startTransaction();
       const pid = await backendPid(runner);
       await runner.query(
         `SELECT id FROM "${plan.schemaName}".catalog_courses WHERE id = $1 FOR UPDATE`,
         [initial.courseId],
       );
-      first = dispatchPublish(app, secondModerator, nextDraft).then((response) => response);
-      await waitForCourseWaiters(observer, pid, 1);
-      second = dispatchRollback(other, firstModerator, publishedMinor).then((response) => response);
-      await waitForCourseWaiters(observer, pid, 2);
+      first = startRequest(dispatchPublish(app, secondModerator, nextDraft));
+      await waitForCourseWaiters(observer, pid, 1, [first]);
+      second = startRequest(dispatchRollback(other, firstModerator, publishedMinor));
+      await waitForCourseWaiters(observer, pid, 2, [first, second]);
       await runner.commitTransaction();
       released = true;
-      const responses = await Promise.all([first, second]);
+      const responses = await Promise.all([first.promise, second.promise]);
       expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
       const state = await observer.query(
         `SELECT current_published_revision_id, course_version FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
@@ -131,11 +154,7 @@ describe('Catalog later publication concurrency', () => {
         'LATER_PUBLICATION',
       ]);
     } finally {
-      if (!released && runner.isTransactionActive) await runner.rollbackTransaction();
-      await runner.release();
-      await locker.destroy();
-      await other.close();
-      await Promise.allSettled([first, second].filter(isResponsePromise));
+      await releaseRaceResources(runner, locker, other, released, [first, second]);
     }
   });
 
@@ -145,33 +164,41 @@ describe('Catalog later publication concurrency', () => {
     const secondModerator = await createActor(app, 'content_moderator');
     const initial = await publishInitial(app, instructor, firstModerator);
     const draft = await acceptLater(app, instructor, firstModerator, initial, 'MINOR');
-    const other = await createApplication();
-    const locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
-    await locker.initialize();
-    const runner = locker.createQueryRunner();
-    await runner.connect();
-    await runner.startTransaction();
-    let publication: Promise<Response> | undefined;
-    let visibility: Promise<Response> | undefined;
+    let other: INestApplication | undefined;
+    let locker: DataSource | undefined;
+    let runner: QueryRunner | undefined;
+    let publication: RequestTicket | undefined;
+    let visibility: RequestTicket | undefined;
     let released = false;
     try {
+      other = await createApplication();
+      locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
+      await locker.initialize();
+      runner = locker.createQueryRunner();
+      await runner.connect();
+      await runner.startTransaction();
       const pid = await backendPid(runner);
       await runner.query(
         `SELECT id FROM "${plan.schemaName}".catalog_courses WHERE id = $1 FOR UPDATE`,
         [initial.courseId],
       );
-      publication = dispatchPublish(app, firstModerator, draft).then((response) => response);
-      await waitForCourseWaiters(observer, pid, 1);
-      visibility = dispatchVisibility(
-        other,
-        secondModerator,
-        initial.courseId,
-        initial.courseVersion,
-      ).then((response) => response);
-      await waitForCourseWaiters(observer, pid, 2);
+      const beforeRaceVisibility = await observer.query(
+        `SELECT course_version, listing_state, restriction_scope, current_event_id FROM "${plan.schemaName}".catalog_course_public_visibility_states WHERE course_id = $1`,
+        [initial.courseId],
+      );
+      const beforeRaceEvents = await observer.query(
+        `SELECT id, resulting_course_version, action FROM "${plan.schemaName}".catalog_course_public_visibility_events WHERE course_id = $1 ORDER BY resulting_course_version`,
+        [initial.courseId],
+      );
+      publication = startRequest(dispatchPublish(app, firstModerator, draft));
+      await waitForCourseWaiters(observer, pid, 1, [publication]);
+      visibility = startRequest(
+        dispatchVisibility(other, secondModerator, initial.courseId, initial.courseVersion),
+      );
+      await waitForCourseWaiters(observer, pid, 2, [publication, visibility]);
       await runner.commitTransaction();
       released = true;
-      const responses = await Promise.all([publication, visibility]);
+      const responses = await Promise.all([publication.promise, visibility.promise]);
       expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
       const course = await observer.query(
         `SELECT current_published_revision_id, course_version FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
@@ -183,14 +210,25 @@ describe('Catalog later publication concurrency', () => {
           course_version: draft.courseVersion + 1,
         },
       ]);
+      const afterRaceVisibility = await observer.query(
+        `SELECT course_version, listing_state, restriction_scope, current_event_id FROM "${plan.schemaName}".catalog_course_public_visibility_states WHERE course_id = $1`,
+        [initial.courseId],
+      );
+      const afterRaceEvents = await observer.query(
+        `SELECT id, resulting_course_version, action FROM "${plan.schemaName}".catalog_course_public_visibility_events WHERE course_id = $1 ORDER BY resulting_course_version`,
+        [initial.courseId],
+      );
+      expect(afterRaceEvents).toEqual(beforeRaceEvents);
+      expect(afterRaceVisibility).toEqual(
+        beforeRaceVisibility.map((row: VisibilityStateRow) => ({
+          ...row,
+          course_version: draft.courseVersion + 1,
+        })),
+      );
     } finally {
-      if (!released && runner.isTransactionActive) await runner.rollbackTransaction();
-      await runner.release();
-      await locker.destroy();
-      await other.close();
-      await Promise.allSettled([publication, visibility].filter(isResponsePromise));
+      await releaseRaceResources(runner, locker, other, released, [publication, visibility]);
     }
-    const removeFailure = await installCarryFailure();
+    const failureProbe = await installCarryFailure();
     try {
       const before = await observer.query(
         `SELECT current_published_revision_id, course_version FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
@@ -222,7 +260,12 @@ describe('Catalog later publication concurrency', () => {
         },
         'MINOR',
       );
-      await dispatchPublish(app, firstModerator, failingDraft).expect(500);
+      await dispatchPublish(app, firstModerator, failingDraft)
+        .expect(500)
+        .expect(({ body }) =>
+          expect(JSON.stringify(body)).not.toContain('controlled later carry failure'),
+        );
+      await expect(failureProbe.readHits()).resolves.toBe(1);
       const after = await observer.query(
         `SELECT current_published_revision_id, course_version FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
         [initial.courseId],
@@ -241,7 +284,7 @@ describe('Catalog later publication concurrency', () => {
         ),
       ).resolves.toEqual(beforeVisibility);
     } finally {
-      await removeFailure();
+      await failureProbe.cleanup();
     }
   });
 });
@@ -442,9 +485,11 @@ async function waitForCourseWaiters(
   source: DataSource,
   lockerPid: number,
   required: number,
+  tickets: readonly RequestTicket[],
 ): Promise<void> {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
+    throwRequestFailure(tickets);
     const rows: readonly LockRow[] = await source.query(
       `SELECT pid, query, wait_event_type, pg_blocking_pids(pid) AS blocking_pids FROM pg_stat_activity WHERE datname = current_database() AND pid <> $1`,
       [lockerPid],
@@ -472,24 +517,112 @@ function hasPath(pid: number, rows: readonly LockRow[], lockerPid: number): bool
   }
   return false;
 }
-async function installCarryFailure(): Promise<() => Promise<void>> {
+async function installCarryFailure(): Promise<FailureProbe> {
   const fn = 'catalog_test_later_carry_failure';
   const trigger = 'trg_catalog_test_later_carry_failure';
+  const sequence = 'catalog_test_later_carry_failure_hits';
+  await activeObserver.query(`CREATE SEQUENCE "${activePlan.schemaName}".${sequence}`);
   await activeObserver.query(
-    `CREATE FUNCTION "${activePlan.schemaName}".${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'controlled later carry failure' USING ERRCODE = 'P0001'; END $$`,
+    `CREATE FUNCTION "${activePlan.schemaName}".${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('${activePlan.schemaName}.${sequence}'::regclass); RAISE EXCEPTION 'controlled later carry failure' USING ERRCODE = 'P0001'; END $$`,
   );
   await activeObserver.query(
     `CREATE TRIGGER ${trigger} BEFORE UPDATE ON "${activePlan.schemaName}".catalog_course_public_visibility_states FOR EACH ROW EXECUTE FUNCTION "${activePlan.schemaName}".${fn}()`,
   );
-  return async () => {
-    await activeObserver.query(
-      `DROP TRIGGER IF EXISTS ${trigger} ON "${activePlan.schemaName}".catalog_course_public_visibility_states`,
-    );
-    await activeObserver.query(`DROP FUNCTION IF EXISTS "${activePlan.schemaName}".${fn}()`);
+  return {
+    readHits: async () => {
+      const rows = await activeObserver.query(
+        `SELECT last_value AS value FROM "${activePlan.schemaName}".${sequence}`,
+      );
+      const value = rows[0]?.value;
+      if (typeof value !== 'string' && typeof value !== 'number')
+        throw new Error('Expected trigger hit.');
+      return Number(value);
+    },
+    cleanup: async () => {
+      await activeObserver.query(
+        `DROP TRIGGER IF EXISTS ${trigger} ON "${activePlan.schemaName}".catalog_course_public_visibility_states`,
+      );
+      await activeObserver.query(`DROP FUNCTION IF EXISTS "${activePlan.schemaName}".${fn}()`);
+      await activeObserver.query(`DROP SEQUENCE IF EXISTS "${activePlan.schemaName}".${sequence}`);
+    },
   };
 }
-function isResponsePromise(value: Promise<Response> | undefined): value is Promise<Response> {
-  return value !== undefined;
+function startRequest(requestPromise: Promise<Response>): RequestTicket {
+  const ticket: RequestTicket = {
+    promise: requestPromise,
+    error: undefined,
+  };
+  void requestPromise.catch((error: unknown) => {
+    ticket.error = error;
+  });
+  return ticket;
+}
+function throwRequestFailure(tickets: readonly RequestTicket[]): void {
+  const failed = tickets.find((ticket) => ticket.error !== undefined);
+  if (failed !== undefined) throw failed.error;
+}
+async function releaseRaceResources(
+  runner: QueryRunner | undefined,
+  locker: DataSource | undefined,
+  other: INestApplication | undefined,
+  released: boolean,
+  tickets: readonly (RequestTicket | undefined)[],
+): Promise<void> {
+  const requests = tickets.filter((ticket): ticket is RequestTicket => ticket !== undefined);
+  let firstError: unknown;
+  if (!released && runner?.isTransactionActive) {
+    try {
+      await runner.rollbackTransaction();
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (runner !== undefined) {
+    try {
+      await runner.release();
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (locker?.isInitialized) {
+    try {
+      await locker.destroy();
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  const drained = await Promise.allSettled(requests.map((ticket) => ticket.promise));
+  const rejected = drained.find((result) => result.status === 'rejected');
+  if (rejected?.status === 'rejected') firstError ??= rejected.reason;
+  if (other !== undefined) {
+    try {
+      await other.close();
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (firstError !== undefined) throw firstError;
+}
+async function destroyObserverThenContainer(
+  observer: DataSource | undefined,
+  cleanup: (() => Promise<void>) | undefined,
+): Promise<unknown> {
+  let firstError: unknown;
+  if (observer?.isInitialized) {
+    try {
+      await observer.destroy();
+    } catch (error) {
+      firstError = error;
+    }
+  }
+  if (cleanup !== undefined) {
+    try {
+      await cleanup();
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  return firstError;
 }
 async function loopbackPort(): Promise<number> {
   return new Promise((resolvePort, reject) => {

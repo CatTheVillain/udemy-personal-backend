@@ -15,6 +15,8 @@ import {
   Max,
   MaxLength,
   Min,
+  NotContains,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import type { Nullable, Optional } from '#shared/types/absence.types';
@@ -35,6 +37,7 @@ export class LessonSnapshotDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(200)
+  @NotContains('\u0000')
   public readonly title!: string;
 
   @IsInt()
@@ -45,11 +48,12 @@ export class LessonSnapshotDto {
   @IsOptional()
   @IsString()
   @MaxLength(512)
+  @NotContains('\u0000')
   public readonly contentProvenanceId?: Optional<Nullable<string>>;
 }
 
 export class LaterLessonSnapshotDto extends LessonSnapshotDto {
-  @IsOptional()
+  @ValidateIf((_object: object, value: unknown) => value !== undefined)
   @IsUUID('4')
   public readonly stableLessonId?: Optional<string>;
 }
@@ -89,11 +93,13 @@ export class RequestLaterRevisionDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(200)
+  @NotContains('\u0000')
   public readonly title!: string;
 
   @IsOptional()
   @IsString()
   @MaxLength(5000)
+  @NotContains('\u0000')
   public readonly description?: Optional<Nullable<string>>;
 
   @IsDefined()

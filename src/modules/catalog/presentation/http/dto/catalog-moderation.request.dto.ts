@@ -10,6 +10,7 @@ import {
   Max,
   MaxLength,
   Min,
+  NotContains,
 } from 'class-validator';
 import type { Nullable, Optional } from '#shared/types/absence.types';
 
@@ -35,6 +36,7 @@ export class ReviewCourseRevisionDto {
   @IsOptional()
   @IsString()
   @MaxLength(5000)
+  @NotContains('\u0000')
   public readonly reason?: Optional<Nullable<string>>;
 }
 
@@ -54,6 +56,7 @@ export class RollbackMinorCorrectionDto {
   @IsOptional()
   @IsString()
   @MaxLength(5000)
+  @NotContains('\u0000')
   public readonly reason?: Optional<Nullable<string>>;
 }
 

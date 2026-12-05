@@ -7,6 +7,7 @@ import request, { Response, Test } from 'supertest';
 import { DataSource, QueryRunner } from 'typeorm';
 
 import { AppModule } from '../../src/app.module';
+import { CatalogAuthoringService } from '../../src/modules/catalog/application/services/catalog-authoring.service';
 import { AcquiredRevisionMinorResolver } from '../../src/modules/catalog/application/services/acquired-revision-minor-resolver';
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import { TypeOrmEffectiveMinorRevisionRepository } from '../../src/modules/catalog/infrastructure/persistence/repositories/typeorm-effective-minor-revision.repository';
@@ -496,6 +497,187 @@ describe('Catalog later revisions HTTP', () => {
     expect(await countCourseRevisions(observer, plan, published.courseId)).toBe(before);
   });
 
+  it('defaults omitted ACCEPT classification to SUBSTANTIAL while retaining RETURN and rejecting null stable identity', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const published = await createPublishedInitial(app, instructor, moderator);
+    const rejectedNull = await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({
+        basePublishedRevisionId: published.publishedRevisionId,
+        title: 'Null identity must not mean omission',
+        description: null,
+        price: { amount: 0, currency: 'USD' },
+        lessons: [
+          {
+            stableLessonId: null,
+            title: 'Invalid null identity',
+            order: 0,
+            contentProvenanceId: null,
+          },
+        ],
+      })
+      .expect(400);
+    expect(rejectedNull.body.code).toBe('validation_error');
+
+    const acceptedId = readRevisionId(await requestLaterRevision(app, instructor, published));
+    await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions/${acceptedId}/submit`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({})
+      .expect(200);
+    const defaulted = await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${published.courseId}/revisions/${acceptedId}/review`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ decision: 'ACCEPT', reason: null })
+      .expect(200);
+    expect(defaulted.body.data).toMatchObject({
+      lifecycle: 'ACCEPTED',
+      resolvedClassification: 'SUBSTANTIAL',
+    });
+    expect(
+      await observer.query(
+        `SELECT kind, resolved_classification FROM "${plan.schemaName}".catalog_course_revisions WHERE id = $1`,
+        [acceptedId],
+      ),
+    ).toEqual([{ kind: 'SUBSTANTIAL', resolved_classification: 'SUBSTANTIAL' }]);
+
+    const returnedId = readRevisionId(await requestLaterRevision(app, instructor, published));
+    await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions/${returnedId}/submit`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({})
+      .expect(200);
+    const returned = await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${published.courseId}/revisions/${returnedId}/review`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ decision: 'RETURN', reason: 'Needs ordinary correction' })
+      .expect(200);
+    expect(returned.body.data).toMatchObject({
+      lifecycle: 'RETURNED',
+      resolvedClassification: null,
+    });
+  });
+
+  it('application reviewLater normalizes nullable ACCEPT classification to the persisted SUBSTANTIAL default', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const published = await createPublishedInitial(app, instructor, moderator);
+    const revisionId = readRevisionId(await requestLaterRevision(app, instructor, published));
+    await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions/${revisionId}/submit`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({})
+      .expect(200);
+
+    const reviewed = await app.get(CatalogAuthoringService).reviewLater({
+      actorId: moderator.userId,
+      courseId: published.courseId,
+      revisionId,
+      decision: 'ACCEPT',
+      resolvedClassification: null,
+      reason: null,
+    });
+    expect(reviewed).toMatchObject({
+      kind: 'reviewed',
+      revision: { lifecycle: 'ACCEPTED', resolvedClassification: 'SUBSTANTIAL' },
+    });
+    expect(
+      await observer.query(
+        `SELECT kind, resolved_classification FROM "${plan.schemaName}".catalog_course_revisions WHERE id = $1`,
+        [revisionId],
+      ),
+    ).toEqual([{ kind: 'SUBSTANTIAL', resolved_classification: 'SUBSTANTIAL' }]);
+  });
+
+  it('validates PostgreSQL-unrepresentable L1 and R2 text before persistence while accepting null, omission and newlines', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const published = await createPublishedInitial(app, instructor, moderator);
+    const beforeL1 = await countCourseRevisions(observer, plan, published.courseId);
+    const invalidL1 = await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({
+        basePublishedRevisionId: published.publishedRevisionId,
+        title: 'Rejected NUL text',
+        description: 'not postgres-safe\u0000text',
+        price: { amount: 0, currency: 'USD' },
+        lessons: [{ title: 'Lesson', order: 0, contentProvenanceId: null }],
+      })
+      .expect(400);
+    expect(invalidL1.body.code).toBe('validation_error');
+    expect(await countCourseRevisions(observer, plan, published.courseId)).toBe(beforeL1);
+
+    const validLater = await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({
+        basePublishedRevisionId: published.publishedRevisionId,
+        title: 'Newline is valid',
+        description: 'first line\nsecond line',
+        price: { amount: 0, currency: 'USD' },
+        lessons: [{ title: 'Lesson', order: 0, contentProvenanceId: null }],
+      })
+      .expect(201);
+    const revisionId = readRevisionId(validLater);
+    await submitAndAcceptMinor(app, instructor, moderator, published.courseId, revisionId);
+    const publication = await publishLater(
+      app,
+      moderator,
+      published.courseId,
+      revisionId,
+      published.courseVersion,
+    );
+    const publishedVersion = readCourseVersion(publication);
+    const beforeR2 = await observer.query(
+      `SELECT current_published_revision_id, course_version FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
+      [published.courseId],
+    );
+    const invalidR2 = await request(app.getHttpServer())
+      .post(
+        `/api/v1/moderation/courses/${published.courseId}/minor-corrections/${revisionId}/rollback`,
+      )
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ expectedCourseVersion: publishedVersion, reason: 'not postgres-safe\u0000text' })
+      .expect(400);
+    expect(invalidR2.body.code).toBe('validation_error');
+    expect(
+      await observer.query(
+        `SELECT current_published_revision_id, course_version FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
+        [published.courseId],
+      ),
+    ).toEqual(beforeR2);
+    await request(app.getHttpServer())
+      .post(
+        `/api/v1/moderation/courses/${published.courseId}/minor-corrections/${revisionId}/rollback`,
+      )
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ expectedCourseVersion: publishedVersion, reason: 'first line\nsecond line' })
+      .expect(200);
+  });
+
   it('L2 rejects P4 version drift without changing the later draft', async () => {
     const instructor = await createInstructor(app, observer, plan);
     const moderator = await createModerator(app, observer, plan);
@@ -945,17 +1127,20 @@ describe('Catalog later revisions HTTP', () => {
     const initial = await createPublishedInitial(app, instructor, firstModerator);
     const revisionId = readRevisionId(await requestLaterRevision(app, instructor, initial));
     await submitAndAccept(app, instructor, firstModerator, initial.courseId, revisionId, 'MINOR');
-    const otherApplication = await createCatalogApplication();
-    const locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
-    await locker.initialize();
-    const runner = locker.createQueryRunner();
-    await runner.connect();
-    await runner.startTransaction();
-    const lockerPid = await databaseBackendPid(runner);
+    let otherApplication: INestApplication | undefined;
+    let locker: DataSource | undefined;
+    let runner: QueryRunner | undefined;
     let first: Promise<Response> | undefined;
     let second: Promise<Response> | undefined;
-    let committed = false;
+    let transactionClosed = false;
     try {
+      otherApplication = await createCatalogApplication();
+      locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
+      await locker.initialize();
+      runner = locker.createQueryRunner();
+      await runner.connect();
+      await runner.startTransaction();
+      const lockerPid = await databaseBackendPid(runner);
       await lockCourse(runner, plan.schemaName, initial.courseId);
       first = dispatchLaterPublication(
         app,
@@ -963,7 +1148,8 @@ describe('Catalog later revisions HTTP', () => {
         initial.courseId,
         revisionId,
         initial.courseVersion,
-      ).then((response) => response);
+      );
+      void first.catch(() => undefined);
       await waitForCourseLockWaiters(observer, lockerPid, 1);
       second = dispatchLaterPublication(
         otherApplication,
@@ -971,10 +1157,11 @@ describe('Catalog later revisions HTTP', () => {
         initial.courseId,
         revisionId,
         initial.courseVersion,
-      ).then((response) => response);
+      );
+      void second.catch(() => undefined);
       await waitForCourseLockWaiters(observer, lockerPid, 2);
       await runner.commitTransaction();
-      committed = true;
+      transactionClosed = true;
       const responses = await Promise.all([first, second]);
       expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
       const final = await observer.query(
@@ -985,11 +1172,27 @@ describe('Catalog later revisions HTTP', () => {
         { current_published_revision_id: revisionId, course_version: initial.courseVersion + 1 },
       ]);
     } finally {
-      if (!committed && runner.isTransactionActive) await runner.rollbackTransaction();
-      await runner.release();
-      await locker.destroy();
-      await otherApplication.close();
-      await Promise.allSettled([first, second].filter(isResponsePromise));
+      let cleanupFailure: unknown;
+      const attemptCleanup = async (operation: () => Promise<void>): Promise<void> => {
+        try {
+          await operation();
+        } catch (error) {
+          if (cleanupFailure === undefined) cleanupFailure = error;
+        }
+      };
+      if (runner?.isTransactionActive && !transactionClosed) {
+        await attemptCleanup(async () => runner?.rollbackTransaction());
+      }
+      if (runner !== undefined && !runner.isReleased) {
+        await attemptCleanup(async () => runner?.release());
+      }
+      if (locker?.isInitialized) await attemptCleanup(async () => locker?.destroy());
+      await attemptCleanup(async () => {
+        await Promise.allSettled([first, second].filter(isResponsePromise));
+      });
+      if (otherApplication !== undefined)
+        await attemptCleanup(async () => otherApplication?.close());
+      if (cleanupFailure !== undefined) throw cleanupFailure;
     }
   });
 });

@@ -56,8 +56,12 @@ export function ApiRequestLaterRevisionDocumentation(): MethodDecorator {
     authoringDocumentation(
       ApiOperation({ summary: 'Request a source-bound immutable later course revision' }),
       ApiCreatedResponse({ type: RevisionLifecycleApiResponseDto }),
-      ApiNotFoundResponse(problem('The course or selected published source was not found.')),
-      ApiConflictResponse(problem('The selected published source is no longer current.')),
+      ApiNotFoundResponse(problem('The course was not found.')),
+      ApiConflictResponse(
+        problem(
+          'The selected published source is no longer current or a retained lesson identity is unavailable.',
+        ),
+      ),
     ),
   );
 }
