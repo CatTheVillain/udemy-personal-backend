@@ -22,6 +22,8 @@ import {
 
 const ORIGIN = 'http://localhost:4200';
 const PASSWORD = 'literal valid password';
+const NUL_FREE_PATTERN = '^[^\\u0000]*$';
+const REQUEST_DEADLINE_MS = 15_000;
 
 interface AuthenticatedActor {
   readonly cookie: string;
@@ -57,9 +59,12 @@ interface PostgreSqlActivityRow {
 interface OpenApiSchema {
   readonly $ref?: string;
   readonly type?: string;
+  readonly nullable?: boolean;
+  readonly pattern?: string;
   readonly additionalProperties?: boolean;
   readonly required?: readonly string[];
-  readonly properties?: Record<string, unknown>;
+  readonly properties?: Record<string, OpenApiSchema>;
+  readonly items?: OpenApiSchema;
 }
 
 interface OpenApiResponse {
@@ -860,10 +865,13 @@ describe('Catalog later revisions HTTP', () => {
     const later = paths['/api/v1/courses/{courseId}/revisions']?.post;
     const publish =
       paths['/api/v1/moderation/courses/{courseId}/revisions/{revisionId}/publish']?.post;
+    const review =
+      paths['/api/v1/moderation/courses/{courseId}/revisions/{revisionId}/review']?.post;
     const rollback =
       paths['/api/v1/moderation/courses/{courseId}/minor-corrections/{revisionId}/rollback']?.post;
     expect(later).toBeDefined();
     expect(publish).toBeDefined();
+    expect(review).toBeDefined();
     expect(rollback).toBeDefined();
     expect(later?.responses?.['400']?.content?.['application/problem+json']).toBeDefined();
     expect(publish?.requestBody?.content?.['application/json']?.schema).toEqual({
@@ -874,7 +882,7 @@ describe('Catalog later revisions HTTP', () => {
         expectedCourseVersion: { type: 'integer', minimum: 0, maximum: 2147483647 },
       },
     });
-    expect(rollback?.requestBody?.content?.['application/json']?.schema).toEqual({
+    expect(rollback?.requestBody?.content?.['application/json']?.schema).toMatchObject({
       type: 'object',
       additionalProperties: false,
       required: ['expectedCourseVersion'],
@@ -898,6 +906,20 @@ describe('Catalog later revisions HTTP', () => {
         },
       },
     });
+    const laterProperties = laterSchema?.properties;
+    const lessonProperties = laterProperties?.lessons?.items?.properties;
+    assertNulFreeOpenApiString(laterProperties?.title, false);
+    assertNulFreeOpenApiString(laterProperties?.description, true);
+    assertNulFreeOpenApiString(lessonProperties?.title, false);
+    assertNulFreeOpenApiString(lessonProperties?.contentProvenanceId, true);
+    assertNulFreeOpenApiString(
+      review?.requestBody?.content?.['application/json']?.schema?.properties?.reason,
+      true,
+    );
+    assertNulFreeOpenApiString(
+      rollback?.requestBody?.content?.['application/json']?.schema?.properties?.reason,
+      true,
+    );
   });
 
   it('rejects foreign and stale later requests without adding a revision or moving the pointer', async () => {
@@ -1133,6 +1155,7 @@ describe('Catalog later revisions HTTP', () => {
     let first: Promise<Response> | undefined;
     let second: Promise<Response> | undefined;
     let transactionClosed = false;
+    let bodyFailure: unknown;
     try {
       otherApplication = await createCatalogApplication();
       locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
@@ -1171,6 +1194,9 @@ describe('Catalog later revisions HTTP', () => {
       expect(final).toEqual([
         { current_published_revision_id: revisionId, course_version: initial.courseVersion + 1 },
       ]);
+    } catch (error) {
+      bodyFailure = error;
+      throw error;
     } finally {
       let cleanupFailure: unknown;
       const attemptCleanup = async (operation: () => Promise<void>): Promise<void> => {
@@ -1192,7 +1218,16 @@ describe('Catalog later revisions HTTP', () => {
       });
       if (otherApplication !== undefined)
         await attemptCleanup(async () => otherApplication?.close());
-      if (cleanupFailure !== undefined) throw cleanupFailure;
+      if (cleanupFailure !== undefined) {
+        if (bodyFailure !== undefined) {
+          throw new AggregateError(
+            [bodyFailure, cleanupFailure],
+            'Later-publication race body and cleanup both failed.',
+            { cause: bodyFailure },
+          );
+        }
+        throw cleanupFailure;
+      }
     }
   });
 });
@@ -1249,6 +1284,15 @@ async function waitForCourseLockWaiters(
 
 function isResponsePromise(value: Promise<Response> | undefined): value is Promise<Response> {
   return value !== undefined;
+}
+
+function assertNulFreeOpenApiString(schema: OpenApiSchema | undefined, nullable: boolean): void {
+  expect(schema?.type).toBe('string');
+  expect(schema?.nullable ?? false).toBe(nullable);
+  expect(typeof schema?.pattern).toBe('string');
+  const pattern = new RegExp(schema?.pattern ?? NUL_FREE_PATTERN);
+  expect(pattern.test('first line\nsecond line')).toBe(true);
+  expect(pattern.test('not postgres-safe\u0000text')).toBe(false);
 }
 
 async function requestLaterRevision(
@@ -1365,7 +1409,8 @@ function dispatchLaterPublication(
     .set('Origin', ORIGIN)
     .set('Cookie', moderator.cookie)
     .set('X-CSRF-Token', moderator.csrfToken)
-    .send({ expectedCourseVersion });
+    .send({ expectedCourseVersion })
+    .timeout({ deadline: REQUEST_DEADLINE_MS });
 }
 
 async function changeVisibility(

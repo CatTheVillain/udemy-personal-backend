@@ -87,7 +87,7 @@ const REVIEW_COURSE_REVISION_REQUEST_SCHEMA = {
       description:
         'Known labels are MINOR, ADDITIVE, and SUBSTANTIAL; another string resolves to SUBSTANTIAL for ACCEPT.',
     },
-    reason: { type: 'string', nullable: true, maxLength: 5000 },
+    reason: { type: 'string', nullable: true, maxLength: 5000, pattern: '^[^\u0000]*$' },
   },
 };
 
@@ -106,7 +106,7 @@ const ROLLBACK_MINOR_CORRECTION_REQUEST_SCHEMA = {
   required: ['expectedCourseVersion'],
   properties: {
     expectedCourseVersion: { type: 'integer', minimum: 0, maximum: 2147483647 },
-    reason: { type: 'string', nullable: true, maxLength: 5000 },
+    reason: { type: 'string', nullable: true, maxLength: 5000, pattern: '^[^\u0000]*$' },
   },
 };
 

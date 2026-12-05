@@ -19,6 +19,7 @@ import {
 
 const ORIGIN = 'http://localhost:4200';
 const PASSWORD = 'literal valid password';
+const REQUEST_DEADLINE_MS = 15_000;
 let activeObserver: DataSource;
 let activePlan: IsolatedPostgresPlan;
 
@@ -58,7 +59,12 @@ interface RequestTicket {
 }
 interface FailureProbe {
   readonly cleanup: () => Promise<void>;
-  readonly readHits: () => Promise<number>;
+  readonly readSequence: () => Promise<SequenceState>;
+}
+interface SequenceState {
+  readonly count: number;
+  readonly isCalled: boolean;
+  readonly lastValue: number;
 }
 type CatalogCapability = 'instructor' | 'content_moderator';
 type ReviewClassification = 'MINOR' | 'ADDITIVE' | 'SUBSTANTIAL';
@@ -114,6 +120,8 @@ describe('Catalog later publication concurrency', () => {
     let first: RequestTicket | undefined;
     let second: RequestTicket | undefined;
     let released = false;
+    let primaryError: unknown;
+    let cleanupError: unknown;
     try {
       other = await createApplication();
       locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
@@ -153,9 +161,12 @@ describe('Catalog later publication concurrency', () => {
         'LATER_PUBLICATION',
         'LATER_PUBLICATION',
       ]);
+    } catch (error) {
+      primaryError = error;
     } finally {
-      await releaseRaceResources(runner, locker, other, released, [first, second]);
+      cleanupError = await releaseRaceResources(runner, locker, other, released, [first, second]);
     }
+    throwCombinedErrors(primaryError, cleanupError, 'L4/R2 race and cleanup both failed.');
   });
 
   it('serializes L4 and P4 and rolls back a late visibility carry failure without partial publication', async () => {
@@ -170,6 +181,8 @@ describe('Catalog later publication concurrency', () => {
     let publication: RequestTicket | undefined;
     let visibility: RequestTicket | undefined;
     let released = false;
+    let primaryError: unknown;
+    let cleanupError: unknown;
     try {
       other = await createApplication();
       locker = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
@@ -225,11 +238,24 @@ describe('Catalog later publication concurrency', () => {
           course_version: draft.courseVersion + 1,
         })),
       );
+    } catch (error) {
+      primaryError = error;
     } finally {
-      await releaseRaceResources(runner, locker, other, released, [publication, visibility]);
+      cleanupError = await releaseRaceResources(runner, locker, other, released, [
+        publication,
+        visibility,
+      ]);
     }
+    throwCombinedErrors(primaryError, cleanupError, 'L4/P4 race and cleanup both failed.');
     const failureProbe = await installCarryFailure();
+    let failurePrimaryError: unknown;
+    let failureCleanupError: unknown;
     try {
+      await expect(failureProbe.readSequence()).resolves.toEqual({
+        count: 0,
+        isCalled: false,
+        lastValue: 1,
+      });
       const before = await observer.query(
         `SELECT current_published_revision_id, course_version FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
         [initial.courseId],
@@ -265,7 +291,11 @@ describe('Catalog later publication concurrency', () => {
         .expect(({ body }) =>
           expect(JSON.stringify(body)).not.toContain('controlled later carry failure'),
         );
-      await expect(failureProbe.readHits()).resolves.toBe(1);
+      await expect(failureProbe.readSequence()).resolves.toEqual({
+        count: 1,
+        isCalled: true,
+        lastValue: 1,
+      });
       const after = await observer.query(
         `SELECT current_published_revision_id, course_version FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
         [initial.courseId],
@@ -283,9 +313,20 @@ describe('Catalog later publication concurrency', () => {
           [initial.courseId],
         ),
       ).resolves.toEqual(beforeVisibility);
+    } catch (error) {
+      failurePrimaryError = error;
     } finally {
-      await failureProbe.cleanup();
+      try {
+        await failureProbe.cleanup();
+      } catch (error) {
+        failureCleanupError = error;
+      }
     }
+    throwCombinedErrors(
+      failurePrimaryError,
+      failureCleanupError,
+      'Late trigger assertion and cleanup both failed.',
+    );
   });
 });
 
@@ -405,14 +446,18 @@ function dispatchPublish(application: INestApplication, moderator: Actor, draft:
     application,
     moderator,
     `/api/v1/moderation/courses/${draft.courseId}/revisions/${draft.revisionId}/publish`,
-  ).send({ expectedCourseVersion: draft.courseVersion });
+  )
+    .send({ expectedCourseVersion: draft.courseVersion })
+    .timeout({ deadline: REQUEST_DEADLINE_MS });
 }
 function dispatchRollback(application: INestApplication, moderator: Actor, course: Course) {
   return post(
     application,
     moderator,
     `/api/v1/moderation/courses/${course.courseId}/minor-corrections/${course.publishedRevisionId}/rollback`,
-  ).send({ expectedCourseVersion: course.courseVersion, reason: null });
+  )
+    .send({ expectedCourseVersion: course.courseVersion, reason: null })
+    .timeout({ deadline: REQUEST_DEADLINE_MS });
 }
 function dispatchVisibility(
   application: INestApplication,
@@ -420,11 +465,9 @@ function dispatchVisibility(
   courseId: string,
   expectedCourseVersion: number,
 ) {
-  return post(
-    application,
-    moderator,
-    `/api/v1/moderation/courses/${courseId}/public-visibility`,
-  ).send({ action: 'UNLIST', expectedCourseVersion });
+  return post(application, moderator, `/api/v1/moderation/courses/${courseId}/public-visibility`)
+    .send({ action: 'UNLIST', expectedCourseVersion })
+    .timeout({ deadline: REQUEST_DEADLINE_MS });
 }
 function post(application: INestApplication, actor: Actor, path: string) {
   return request(application.getHttpServer())
@@ -529,14 +572,20 @@ async function installCarryFailure(): Promise<FailureProbe> {
     `CREATE TRIGGER ${trigger} BEFORE UPDATE ON "${activePlan.schemaName}".catalog_course_public_visibility_states FOR EACH ROW EXECUTE FUNCTION "${activePlan.schemaName}".${fn}()`,
   );
   return {
-    readHits: async () => {
+    readSequence: async () => {
       const rows = await activeObserver.query(
-        `SELECT last_value AS value FROM "${activePlan.schemaName}".${sequence}`,
+        `SELECT last_value AS value, is_called AS "isCalled" FROM "${activePlan.schemaName}".${sequence}`,
       );
       const value = rows[0]?.value;
+      const isCalled = rows[0]?.isCalled;
       if (typeof value !== 'string' && typeof value !== 'number')
         throw new Error('Expected trigger hit.');
-      return Number(value);
+      if (typeof isCalled !== 'boolean') throw new Error('Expected sequence call state.');
+      return {
+        count: isCalled ? Number(value) : 0,
+        isCalled,
+        lastValue: Number(value),
+      };
     },
     cleanup: async () => {
       await activeObserver.query(
@@ -546,6 +595,13 @@ async function installCarryFailure(): Promise<FailureProbe> {
       await activeObserver.query(`DROP SEQUENCE IF EXISTS "${activePlan.schemaName}".${sequence}`);
     },
   };
+}
+function throwCombinedErrors(primaryError: unknown, cleanupError: unknown, message: string): void {
+  if (primaryError !== undefined && cleanupError !== undefined) {
+    throw new AggregateError([primaryError, cleanupError], message, { cause: primaryError });
+  }
+  if (primaryError !== undefined) throw primaryError;
+  if (cleanupError !== undefined) throw cleanupError;
 }
 function startRequest(requestPromise: Promise<Response>): RequestTicket {
   const ticket: RequestTicket = {
@@ -567,7 +623,7 @@ async function releaseRaceResources(
   other: INestApplication | undefined,
   released: boolean,
   tickets: readonly (RequestTicket | undefined)[],
-): Promise<void> {
+): Promise<unknown> {
   const requests = tickets.filter((ticket): ticket is RequestTicket => ticket !== undefined);
   let firstError: unknown;
   if (!released && runner?.isTransactionActive) {
@@ -601,7 +657,7 @@ async function releaseRaceResources(
       firstError ??= error;
     }
   }
-  if (firstError !== undefined) throw firstError;
+  return firstError;
 }
 async function destroyObserverThenContainer(
   observer: DataSource | undefined,

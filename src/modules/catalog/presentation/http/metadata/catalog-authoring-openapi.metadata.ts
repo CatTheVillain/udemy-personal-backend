@@ -78,8 +78,13 @@ const REQUEST_LATER_REVISION_REQUEST_SCHEMA = {
   required: ['basePublishedRevisionId', 'title', 'price', 'lessons'],
   properties: {
     basePublishedRevisionId: UUID_V4_SCHEMA,
-    title: { type: 'string', minLength: 1, maxLength: 200 },
-    description: { type: 'string', nullable: true, maxLength: 5000 },
+    title: { type: 'string', minLength: 1, maxLength: 200, pattern: '^[^\u0000]*$' },
+    description: {
+      type: 'string',
+      nullable: true,
+      maxLength: 5000,
+      pattern: '^[^\u0000]*$',
+    },
     price: {
       type: 'object',
       additionalProperties: false,
@@ -103,9 +108,14 @@ const REQUEST_LATER_REVISION_REQUEST_SCHEMA = {
             description:
               'Optional retained stable lesson ID; omitted lessons receive a new server identity.',
           },
-          title: { type: 'string', minLength: 1, maxLength: 200 },
+          title: { type: 'string', minLength: 1, maxLength: 200, pattern: '^[^\u0000]*$' },
           order: { type: 'integer', minimum: 0, maximum: 2147483647 },
-          contentProvenanceId: { type: 'string', nullable: true, maxLength: 512 },
+          contentProvenanceId: {
+            type: 'string',
+            nullable: true,
+            maxLength: 512,
+            pattern: '^[^\u0000]*$',
+          },
         },
       },
     },
