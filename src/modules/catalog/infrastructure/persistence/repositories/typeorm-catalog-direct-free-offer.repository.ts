@@ -16,6 +16,7 @@ interface CurrentDirectFreeRevisionRow {
   readonly revisionId?: unknown;
   readonly priceAmount?: unknown;
   readonly priceCurrency?: unknown;
+  readonly learnerId?: unknown;
 }
 
 /** Catalog-only free-offer facts under the caller-owned transaction and Course lock. */
@@ -36,17 +37,18 @@ export class TypeOrmCatalogDirectFreeOfferRepository implements CatalogDirectFre
         visibility.course.currentPublishedRevisionId === null
       )
         return { kind: 'NO_OFFER' };
-      const revision = await this.readCurrentPublishedRevision(visibility.course);
+      const revision = await this.readCurrentPublishedRevision(visibility.course, input.learnerId);
       if (
         revision === null ||
         typeof revision.revisionId !== 'string' ||
         typeof revision.priceAmount !== 'number' ||
-        typeof revision.priceCurrency !== 'string'
+        typeof revision.priceCurrency !== 'string' ||
+        typeof revision.learnerId !== 'string'
       )
         return { kind: 'NO_OFFER' };
       return CatalogDirectFreeOfferReadModelMapper.toContract({
         courseId: visibility.course.id,
-        learnerId: input.learnerId,
+        learnerId: revision.learnerId,
         courseOwnerId: visibility.course.ownerId,
         currentPublishedRevisionId: revision.revisionId,
         restrictionScope: visibility.restriction.scope,
@@ -60,10 +62,12 @@ export class TypeOrmCatalogDirectFreeOfferRepository implements CatalogDirectFre
 
   private async readCurrentPublishedRevision(
     course: CourseEntity,
+    learnerId: string,
   ): Promise<Nullable<CurrentDirectFreeRevisionRow>> {
     const schema = this.postgresSchema();
     const rows = await this.entityManager.query(
-      `SELECT revision.id AS "revisionId",
+      `SELECT $4::uuid::text AS "learnerId",
+              revision.id AS "revisionId",
               revision.price_amount::double precision AS "priceAmount",
               revision.price_currency AS "priceCurrency"
          FROM "${schema}".catalog_course_revisions revision
@@ -86,7 +90,7 @@ export class TypeOrmCatalogDirectFreeOfferRepository implements CatalogDirectFre
                   WHERE latest.course_id = $1
                )
           )`,
-      [course.id, course.currentPublishedRevisionId, course.courseVersion],
+      [course.id, course.currentPublishedRevisionId, course.courseVersion, learnerId],
     );
     return rows.length === 1 ? (rows[0] as CurrentDirectFreeRevisionRow) : null;
   }

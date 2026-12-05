@@ -82,7 +82,7 @@ describe('Catalog direct free offer manager scope', () => {
     }
   });
 
-  it('denies the owner in canonical and uppercase UUID forms without a reason', async () => {
+  it('denies the same owner across UUID display forms while offering to a distinct learner', async () => {
     const runner = source.createQueryRunner();
     await runner.connect();
     await runner.startTransaction();
@@ -99,11 +99,35 @@ describe('Catalog direct free offer manager scope', () => {
         learnerId: fixture.ownerId.toUpperCase(),
         courseId: fixture.courseId,
       });
+      const compactOwnerResult = await offer.resolve({
+        learnerId: fixture.ownerId.replaceAll('-', ''),
+        courseId: fixture.courseId,
+      });
+      const bracedOwnerResult = await offer.resolve({
+        learnerId: `{${fixture.ownerId}}`,
+        courseId: fixture.courseId,
+      });
+      const distinctLearnerResult = await offer.resolve({
+        learnerId: randomUUID(),
+        courseId: fixture.courseId,
+      });
 
-      expect([canonicalOwnerResult, uppercaseOwnerResult]).toEqual([
+      expect([
+        canonicalOwnerResult,
+        uppercaseOwnerResult,
+        compactOwnerResult,
+        bracedOwnerResult,
+      ]).toEqual([
+        { kind: 'NO_OFFER' },
+        { kind: 'NO_OFFER' },
         { kind: 'NO_OFFER' },
         { kind: 'NO_OFFER' },
       ]);
+      expect(distinctLearnerResult).toEqual({
+        kind: 'OFFER',
+        courseId: fixture.courseId,
+        acquiredCourseRevisionId: fixture.revisionId,
+      });
     } finally {
       await runner.rollbackTransaction();
       await runner.release();
