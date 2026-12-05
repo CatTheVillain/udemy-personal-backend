@@ -31,8 +31,11 @@ describe('Catalog Learning snapshot manager scope', () => {
   });
 
   afterAll(async () => {
-    await source?.destroy();
-    await cleanup?.();
+    try {
+      if (source?.isInitialized) await source.destroy();
+    } finally {
+      await cleanup?.();
+    }
   });
 
   it('keeps caller-transaction selection invisible to the existing effective MINOR reader', async () => {
