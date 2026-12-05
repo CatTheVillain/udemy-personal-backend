@@ -51,6 +51,10 @@ import { CourseRevisionLessonEntity } from '../entities/course-revision-lesson.e
 import { CoursePublicVisibilityEventAffectedLessonEntity } from '../entities/course-public-visibility-event-affected-lesson.entity';
 import { CoursePublicVisibilityEventEntity } from '../entities/course-public-visibility-event.entity';
 import { CoursePublicVisibilityStateEntity } from '../entities/course-public-visibility-state.entity';
+import {
+  findAffectedLessons,
+  hasTrustedVisibilityEvidence,
+} from './catalog-public-visibility-provenance';
 import { AuthorCoursePersistenceMapper } from '../mappers/author-course.persistence-mapper';
 import { CoursePublicationHistoryPersistenceMapper } from '../mappers/course-publication-history.persistence-mapper';
 import { Nullable } from '#shared/types/absence.types';
@@ -857,100 +861,4 @@ type Transition =
   | { readonly kind: 'visibility_affected_lessons_invalid' };
 function sameSet(first: readonly string[], second: readonly string[]): boolean {
   return first.length === second.length && second.every((item) => first.includes(item));
-}
-
-async function hasTrustedVisibilityEvidence(
-  entityManager: EntityManager,
-  course: CourseEntity,
-  state: CoursePublicVisibilityStateEntity,
-  lockAffectedLessons: boolean,
-): Promise<boolean> {
-  const histories = entityManager.getRepository(CoursePublicationHistoryEntity);
-  if (state.sourceKind === 'INITIAL_MARKER') {
-    if (
-      state.currentEventId !== null ||
-      state.markerHistoryId === null ||
-      state.listingState !== 'LISTED' ||
-      state.listingReason !== 'NONE' ||
-      state.restrictionScope !== 'NONE' ||
-      state.restrictionReason !== 'NONE'
-    )
-      return false;
-    const [marker, listing, eventCount] = await Promise.all([
-      histories.findOne({
-        where: { id: state.markerHistoryId, courseId: course.id },
-        lock: { mode: 'pessimistic_read' },
-      }),
-      entityManager
-        .getRepository(CoursePublicListingEntity)
-        .findOne({ where: { courseId: course.id }, lock: { mode: 'pessimistic_read' } }),
-      entityManager
-        .getRepository(CoursePublicVisibilityEventEntity)
-        .count({ where: { courseId: course.id } }),
-    ]);
-    return (
-      marker !== null &&
-      listing?.publicationHistoryId === marker.id &&
-      eventCount === 0 &&
-      marker.transitionKind === 'FIRST_PUBLICATION' &&
-      marker.previousPublishedRevisionId === null &&
-      marker.courseVersion <= state.courseVersion
-    );
-  }
-  if (
-    state.sourceKind !== 'MODERATION_EVENT' ||
-    state.currentEventId === null ||
-    state.markerHistoryId !== null
-  )
-    return false;
-  const events = entityManager.getRepository(CoursePublicVisibilityEventEntity);
-  const [event, latest] = await Promise.all([
-    events.findOne({
-      where: { id: state.currentEventId, courseId: course.id },
-      lock: { mode: 'pessimistic_read' },
-    }),
-    events.findOne({
-      where: { courseId: course.id },
-      order: { resultingCourseVersion: 'DESC' },
-      lock: { mode: 'pessimistic_read' },
-    }),
-  ]);
-  if (
-    event === null ||
-    latest?.id !== event.id ||
-    event.resultingCourseVersion > state.courseVersion ||
-    event.expectedCourseVersion !== event.resultingCourseVersion - 1 ||
-    event.afterListingState !== state.listingState ||
-    event.afterListingReason !== state.listingReason ||
-    event.afterRestrictionScope !== state.restrictionScope ||
-    event.afterRestrictionReason !== state.restrictionReason
-  )
-    return false;
-  const affected = await findAffectedLessons(entityManager, event.id, lockAffectedLessons);
-  if (affected.length !== event.affectedLessonCount) return false;
-  if (affected.length === 0) return true;
-  const options = entityManager.connection.options;
-  const schema = options.type === 'postgres' ? options.schema : undefined;
-  if (typeof schema !== 'string') return false;
-  const known = await entityManager.query(
-    `SELECT DISTINCT lesson.stable_lesson_id
-       FROM "${schema}".catalog_course_revision_lessons lesson
-       JOIN "${schema}".catalog_course_revisions revision ON revision.id = lesson.course_revision_id
-       JOIN "${schema}".catalog_course_revision_membership_seals seal ON seal.course_revision_id = revision.id
-      WHERE revision.course_id = $1
-        AND lesson.stable_lesson_id = ANY($2::uuid[])`,
-    [course.id, affected.map((row) => row.stableLessonId)],
-  );
-  return known.length === affected.length;
-}
-
-async function findAffectedLessons(
-  entityManager: EntityManager,
-  eventId: string,
-  lock: boolean,
-): Promise<readonly CoursePublicVisibilityEventAffectedLessonEntity[]> {
-  const affected = entityManager.getRepository(CoursePublicVisibilityEventAffectedLessonEntity);
-  return lock
-    ? affected.find({ where: { eventId }, lock: { mode: 'pessimistic_read' } })
-    : affected.find({ where: { eventId } });
 }

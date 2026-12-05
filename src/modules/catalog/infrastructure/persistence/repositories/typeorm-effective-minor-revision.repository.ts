@@ -1,25 +1,68 @@
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 
 import {
   EffectiveMinorRevision,
   EffectiveMinorRevisionQuery,
 } from '../../../application/contracts/catalog-effective-minor.contracts';
 import { EffectiveMinorRevisionPort } from '../../../application/interfaces/catalog-effective-minor.port';
-import type { Optional } from '#shared/types/absence.types';
+import type { Nullable, Optional } from '#shared/types/absence.types';
+
+interface EffectiveMinorRevisionCurrentSelectionUnavailableLookup {
+  readonly outcome: 'CURRENT_SELECTION_UNAVAILABLE';
+  readonly revision: null;
+}
+
+interface EffectiveMinorRevisionAcquiredRevisionUnavailableLookup {
+  readonly outcome: 'ACQUIRED_REVISION_UNAVAILABLE';
+  readonly revision: null;
+}
+
+interface EffectiveMinorRevisionResolvedLookup {
+  readonly outcome: 'RESOLVED';
+  readonly revision: EffectiveMinorRevision;
+}
+
+type EffectiveMinorRevisionLookup =
+  | EffectiveMinorRevisionCurrentSelectionUnavailableLookup
+  | EffectiveMinorRevisionAcquiredRevisionUnavailableLookup
+  | EffectiveMinorRevisionResolvedLookup;
 
 /** Reads the current authoritative selection only, so rolled-back branches cannot leak. */
 export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRevisionPort {
-  public constructor(private readonly dataSource: DataSource) {}
+  private readonly entityManager: EntityManager;
+
+  public constructor(source: DataSource | EntityManager) {
+    this.entityManager = source instanceof DataSource ? source.manager : source;
+  }
 
   public async resolve(query: EffectiveMinorRevisionQuery): Promise<EffectiveMinorRevision> {
-    const options = this.dataSource.options;
+    const result = await this.lookup(query);
+    if (result.outcome === 'CURRENT_SELECTION_UNAVAILABLE')
+      throw new Error('Catalog current selection is unavailable.');
+    if (result.outcome === 'ACQUIRED_REVISION_UNAVAILABLE')
+      throw new Error('Acquired Catalog revision is unavailable.');
+    return result.revision;
+  }
+
+  /**
+   * Supports fail-closed consumers that treat an inconsistent selection as an
+   * unavailable snapshot while preserving the established throwing port.
+   */
+  public async resolveIfAvailable(
+    query: EffectiveMinorRevisionQuery,
+  ): Promise<Nullable<EffectiveMinorRevision>> {
+    return (await this.lookup(query)).revision;
+  }
+
+  private async lookup(query: EffectiveMinorRevisionQuery): Promise<EffectiveMinorRevisionLookup> {
+    const options = this.entityManager.connection.options;
     const schema = options.type === 'postgres' ? options.schema : undefined;
     if (typeof schema !== 'string')
       throw new Error('Catalog revisions require a PostgreSQL schema.');
     const courses = `"${schema}".catalog_courses`;
     const revisions = `"${schema}".catalog_course_revisions`;
     const histories = `"${schema}".catalog_course_publication_history`;
-    const rows = await this.dataSource.query(
+    const rows = await this.entityManager.query(
       `WITH RECURSIVE current_selection AS (
          SELECT course.id AS course_id
          FROM ${courses} course
@@ -87,14 +130,17 @@ export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRe
        ) resolved ON TRUE`,
       [query.acquiredRevisionId, query.currentPublishedRevisionId],
     );
-    if (rows.length !== 1) throw new Error('Catalog current selection is unavailable.');
+    if (rows.length !== 1) return { outcome: 'CURRENT_SELECTION_UNAVAILABLE', revision: null };
     const row = rows[0] as Optional<{ effectiveRevisionId?: unknown; effectiveKind?: unknown }>;
     const kind = row?.effectiveKind;
     if (kind === 'INITIAL' || kind === 'MINOR' || kind === 'ADDITIVE' || kind === 'SUBSTANTIAL') {
       if (typeof row?.effectiveRevisionId !== 'string')
-        throw new Error('Acquired Catalog revision is unavailable.');
-      return { effectiveRevisionId: row.effectiveRevisionId, kind };
+        return { outcome: 'ACQUIRED_REVISION_UNAVAILABLE', revision: null };
+      return {
+        outcome: 'RESOLVED',
+        revision: { effectiveRevisionId: row.effectiveRevisionId, kind },
+      };
     }
-    throw new Error('Acquired Catalog revision is unavailable.');
+    return { outcome: 'ACQUIRED_REVISION_UNAVAILABLE', revision: null };
   }
 }
