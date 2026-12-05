@@ -13,6 +13,16 @@ import {
   ReviewInitialRevisionOutcome,
   SubmitInitialRevisionCommand,
   SubmitInitialRevisionOutcome,
+  RequestLaterRevisionCommand,
+  RequestLaterRevisionOutcome,
+  SubmitLaterRevisionCommand,
+  SubmitLaterRevisionOutcome,
+  ReviewLaterRevisionCommand,
+  ReviewLaterRevisionOutcome,
+  PublishLaterRevisionCommand,
+  PublishLaterRevisionOutcome,
+  RollbackMinorCorrectionCommand,
+  RollbackMinorCorrectionOutcome,
 } from '../../../application/contracts/catalog-authoring.contracts';
 import {
   CatalogAuthoringRepositoryPort,
@@ -22,6 +32,7 @@ import {
 import {
   AuthorCourse,
   CatalogAuthoredSnapshot,
+  CatalogLaterAuthoredSnapshot,
   CoursePublication,
   RevisionLifecycle,
   CatalogListingReason,
@@ -29,6 +40,7 @@ import {
   CatalogRestrictionReason,
   CatalogRestrictionScope,
   CatalogVisibilityAction,
+  CatalogReviewClassification,
   PublicVisibility,
 } from '../../../domain/catalog.types';
 import { CourseEntity } from '../entities/course.entity';
@@ -91,6 +103,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     if (current.lifecycle !== 'DRAFT' && current.lifecycle !== 'RETURNED') {
       return { kind: 'initial_candidate_superseded' };
     }
+    if (current.initialGeneration === null) return { kind: 'initial_candidate_superseded' };
     current.lifecycle = 'SUPERSEDED';
     await revisions.save(current);
     const replacement = await this.createInitialRevision(
@@ -112,18 +125,22 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     const course = await this.lockCourse(command.courseId);
     if (course === null) return { kind: 'course_not_found' };
     if (course.ownerId !== command.actorId) return { kind: 'not_owner' };
-    const revision = await this.lockRevisionForCurrentInitial(course, command.revisionId);
-    if (revision.kind === 'missing') return { kind: 'revision_not_found' };
-    if (revision.kind === 'not_current') return { kind: 'revision_not_current_draft' };
-    if (course.currentPublishedRevisionId !== null || revision.entity.lifecycle !== 'DRAFT') {
+    const revision = await this.lockLaterRevision(course, command.revisionId);
+    if (revision === null) return { kind: 'revision_not_found' };
+    if (revision.kind !== 'INITIAL') return this.submitLaterLocked(course, command, revision);
+    if (
+      course.currentPublishedRevisionId !== null ||
+      course.currentInitialCandidateId !== revision.id ||
+      revision.lifecycle !== 'DRAFT'
+    ) {
       return { kind: 'revision_not_current_draft' };
     }
-    revision.entity.lifecycle = 'SUBMITTED';
-    revision.entity.submittedById = command.actorId;
-    revision.entity.submittedAt = new Date();
+    revision.lifecycle = 'SUBMITTED';
+    revision.submittedById = command.actorId;
+    revision.submittedAt = new Date();
     return {
       kind: 'submitted',
-      revision: this.toLifecycle(await this.saveRevision(revision.entity), course),
+      revision: this.toLifecycle(await this.saveRevision(revision), course),
     };
   }
 
@@ -133,24 +150,28 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     const course = await this.lockCourse(command.courseId);
     if (course === null) return { kind: 'course_not_found' };
     if (course.ownerId === command.actorId) return { kind: 'self_review_forbidden' };
-    const revision = await this.lockRevisionForCurrentInitial(course, command.revisionId);
-    if (revision.kind === 'missing') return { kind: 'revision_not_found' };
-    if (revision.kind === 'not_current') return { kind: 'revision_not_current_submitted' };
-    if (course.currentPublishedRevisionId !== null || revision.entity.lifecycle !== 'SUBMITTED') {
+    const revision = await this.lockLaterRevision(course, command.revisionId);
+    if (revision === null) return { kind: 'revision_not_found' };
+    if (revision.kind !== 'INITIAL') return this.reviewLaterLocked(course, command, revision);
+    if (
+      course.currentPublishedRevisionId !== null ||
+      course.currentInitialCandidateId !== revision.id ||
+      revision.lifecycle !== 'SUBMITTED'
+    ) {
       return { kind: 'revision_not_current_submitted' };
     }
-    if (revision.entity.reviewedSourceRevisionId !== null) return { kind: 'stale_source' };
+    if (revision.reviewedSourceRevisionId !== null) return { kind: 'stale_source' };
 
-    revision.entity.reviewedById = command.actorId;
-    revision.entity.reviewedAt = new Date();
-    revision.entity.reviewReason = command.reason;
-    revision.entity.reviewedCourseVersion = course.courseVersion;
-    revision.entity.resolvedClassification =
+    revision.reviewedById = command.actorId;
+    revision.reviewedAt = new Date();
+    revision.reviewReason = command.reason;
+    revision.reviewedCourseVersion = course.courseVersion;
+    revision.resolvedClassification =
       command.decision === 'ACCEPT' ? command.resolvedClassification : null;
-    revision.entity.lifecycle = command.decision === 'ACCEPT' ? 'ACCEPTED' : 'RETURNED';
+    revision.lifecycle = command.decision === 'ACCEPT' ? 'ACCEPTED' : 'RETURNED';
     return {
       kind: 'reviewed',
-      revision: this.toLifecycle(await this.saveRevision(revision.entity), course),
+      revision: this.toLifecycle(await this.saveRevision(revision), course),
     };
   }
 
@@ -159,25 +180,26 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
   ): Promise<PublishInitialRevisionOutcome> {
     const course = await this.lockCourse(command.courseId);
     if (course === null) return { kind: 'course_not_found' };
-    const revision = await this.lockRevisionForCurrentInitial(course, command.revisionId);
-    if (revision.kind === 'missing') return { kind: 'revision_not_found' };
-    if (revision.kind === 'not_current') return { kind: 'revision_not_current_accepted' };
+    const revision = await this.lockLaterRevision(course, command.revisionId);
+    if (revision === null) return { kind: 'revision_not_found' };
+    if (revision.kind !== 'INITIAL') return this.publishLaterLocked(course, command, revision);
     if (
       course.currentPublishedRevisionId !== null ||
-      revision.entity.lifecycle !== 'ACCEPTED' ||
-      revision.entity.reviewedSourceRevisionId !== null
+      course.currentInitialCandidateId !== revision.id ||
+      revision.lifecycle !== 'ACCEPTED' ||
+      revision.reviewedSourceRevisionId !== null
     ) {
       return { kind: 'revision_not_current_accepted' };
     }
     if (
       command.expectedCourseVersion !== course.courseVersion ||
-      revision.entity.reviewedCourseVersion !== course.courseVersion
+      revision.reviewedCourseVersion !== course.courseVersion
     ) {
       return { kind: 'stale_course_version' };
     }
 
     const previousPublishedRevisionId = course.currentPublishedRevisionId;
-    course.currentPublishedRevisionId = revision.entity.id;
+    course.currentPublishedRevisionId = revision.id;
     course.currentInitialCandidateId = null;
     course.courseVersion += 1;
     const persistedCourse = await this.entityManager.getRepository(CourseEntity).save(course);
@@ -185,7 +207,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     const history = await histories.save(
       histories.create({
         courseId: persistedCourse.id,
-        publishedRevisionId: revision.entity.id,
+        publishedRevisionId: revision.id,
         previousPublishedRevisionId,
         publishedById: command.actorId,
         courseVersion: persistedCourse.courseVersion,
@@ -210,6 +232,338 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
       kind: 'published',
       publication: CoursePublicationHistoryPersistenceMapper.toDomain(history),
     };
+  }
+
+  /** Creates a sealed, source-bound later snapshot without changing the published pointer. */
+  public async requestLater(
+    command: RequestLaterRevisionCommand,
+  ): Promise<RequestLaterRevisionOutcome> {
+    const course = await this.lockCourse(command.courseId);
+    if (course === null) return { kind: 'course_not_found' };
+    if (course.ownerId !== command.actorId) return { kind: 'not_owner' };
+    if (course.currentPublishedRevisionId === null) return { kind: 'stale_source' };
+    if (course.currentPublishedRevisionId !== command.basePublishedRevisionId.toLowerCase()) {
+      return { kind: 'stale_source' };
+    }
+    const source = await this.entityManager.getRepository(CourseRevisionEntity).findOne({
+      where: { id: course.currentPublishedRevisionId, courseId: course.id },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (source === null || source.lifecycle !== 'ACCEPTED') return { kind: 'stale_source' };
+    const latest = await this.entityManager.getRepository(CourseRevisionEntity).findOne({
+      where: { courseId: course.id },
+      order: { revisionNumber: 'DESC' },
+      lock: { mode: 'pessimistic_read' },
+    });
+    if (latest === null) return { kind: 'stale_source' };
+    const revision = await this.createLaterRevision(
+      course,
+      source,
+      latest.revisionNumber + 1,
+      command.snapshot,
+    );
+    if (revision === null) return { kind: 'stale_source' };
+    return { kind: 'requested', revision: this.toLifecycle(revision, course) };
+  }
+
+  public async submitLater(
+    command: SubmitLaterRevisionCommand,
+  ): Promise<SubmitLaterRevisionOutcome> {
+    const course = await this.lockCourse(command.courseId);
+    if (course === null) return { kind: 'course_not_found' };
+    if (course.ownerId !== command.actorId) return { kind: 'not_owner' };
+    const revision = await this.lockLaterRevision(course, command.revisionId);
+    if (revision === null) return { kind: 'revision_not_found' };
+    return this.submitLaterLocked(course, command, revision);
+  }
+
+  private async submitLaterLocked(
+    course: CourseEntity,
+    command: SubmitLaterRevisionCommand,
+    revision: CourseRevisionEntity,
+  ): Promise<SubmitLaterRevisionOutcome> {
+    if (!this.hasCurrentLaterSourceId(course, revision)) return { kind: 'stale_source' };
+    if (!this.hasCurrentLaterBaseVersion(course, revision)) return { kind: 'stale_course_version' };
+    if (revision.lifecycle !== 'DRAFT') {
+      return { kind: 'revision_not_current_draft' };
+    }
+    revision.lifecycle = 'SUBMITTED';
+    revision.submittedById = command.actorId;
+    revision.submittedAt = new Date();
+    return {
+      kind: 'submitted',
+      revision: this.toLifecycle(await this.saveRevision(revision), course),
+    };
+  }
+
+  public async reviewLater(
+    command: ReviewLaterRevisionCommand,
+  ): Promise<ReviewLaterRevisionOutcome> {
+    const course = await this.lockCourse(command.courseId);
+    if (course === null) return { kind: 'course_not_found' };
+    if (course.ownerId === command.actorId) return { kind: 'self_review_forbidden' };
+    const revision = await this.lockLaterRevision(course, command.revisionId);
+    if (revision === null) return { kind: 'revision_not_found' };
+    return this.reviewLaterLocked(course, command, revision);
+  }
+
+  private async reviewLaterLocked(
+    course: CourseEntity,
+    command: ReviewLaterRevisionCommand,
+    revision: CourseRevisionEntity,
+  ): Promise<ReviewLaterRevisionOutcome> {
+    if (!this.hasCurrentLaterSourceId(course, revision)) return { kind: 'stale_source' };
+    if (!this.hasCurrentLaterBaseVersion(course, revision)) return { kind: 'stale_course_version' };
+    if (revision.lifecycle !== 'SUBMITTED') {
+      return { kind: 'revision_not_current_submitted' };
+    }
+    revision.reviewedById = command.actorId;
+    revision.reviewedAt = new Date();
+    revision.reviewReason = command.reason;
+    revision.reviewedSourceRevisionId = revision.sourceRevisionId;
+    revision.reviewedCourseVersion = course.courseVersion;
+    const resolvedClassification =
+      command.decision === 'ACCEPT' ? (command.resolvedClassification ?? 'SUBSTANTIAL') : null;
+    revision.resolvedClassification = resolvedClassification;
+    revision.lifecycle = command.decision === 'ACCEPT' ? 'ACCEPTED' : 'RETURNED';
+    if (resolvedClassification !== null) revision.kind = resolvedClassification;
+    return {
+      kind: 'reviewed',
+      revision: this.toLifecycle(await this.saveRevision(revision), course),
+    };
+  }
+
+  public async publishLater(
+    command: PublishLaterRevisionCommand,
+  ): Promise<PublishLaterRevisionOutcome> {
+    const course = await this.lockCourse(command.courseId);
+    if (course === null) return { kind: 'course_not_found' };
+    if (course.ownerId === command.actorId) return { kind: 'self_review_forbidden' };
+    const revision = await this.lockLaterRevision(course, command.revisionId);
+    if (revision === null) return { kind: 'revision_not_found' };
+    return this.publishLaterLocked(course, command, revision);
+  }
+
+  private async publishLaterLocked(
+    course: CourseEntity,
+    command: PublishLaterRevisionCommand,
+    revision: CourseRevisionEntity,
+  ): Promise<PublishLaterRevisionOutcome> {
+    if (course.ownerId === command.actorId) return { kind: 'self_review_forbidden' };
+    if (!this.hasCurrentLaterSourceId(course, revision)) return { kind: 'stale_source' };
+    if (!this.hasCurrentLaterBaseVersion(course, revision)) return { kind: 'stale_course_version' };
+    if (
+      revision.lifecycle !== 'ACCEPTED' ||
+      revision.reviewedSourceRevisionId !== revision.sourceRevisionId ||
+      revision.reviewedCourseVersion !== course.courseVersion
+    )
+      return { kind: 'revision_not_current_accepted' };
+    if (command.expectedCourseVersion !== course.courseVersion)
+      return { kind: 'stale_course_version' };
+    return {
+      kind: 'published',
+      publication: await this.selectPublication(
+        course,
+        revision,
+        command.actorId,
+        'LATER_PUBLICATION',
+      ),
+    };
+  }
+
+  public async rollbackMinor(
+    command: RollbackMinorCorrectionCommand,
+  ): Promise<RollbackMinorCorrectionOutcome> {
+    const course = await this.lockCourse(command.courseId);
+    if (course === null) return { kind: 'course_not_found' };
+    if (course.ownerId === command.actorId) return { kind: 'self_review_forbidden' };
+    if (command.expectedCourseVersion !== course.courseVersion)
+      return { kind: 'stale_course_version' };
+    const current = await this.lockLaterRevision(course, command.revisionId);
+    if (current === null) return { kind: 'revision_not_found' };
+    if (course.currentPublishedRevisionId !== current.id || current.kind !== 'MINOR')
+      return { kind: 'rollback_source_mismatch' };
+    const sourceId = current.sourceRevisionId;
+    if (sourceId === null) return { kind: 'rollback_source_mismatch' };
+    const source = await this.entityManager.getRepository(CourseRevisionEntity).findOne({
+      where: { id: sourceId, courseId: course.id, lifecycle: 'ACCEPTED' },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (source === null) return { kind: 'rollback_source_mismatch' };
+    return {
+      kind: 'rolled_back',
+      publication: await this.selectPublication(
+        course,
+        source,
+        command.actorId,
+        'ROLLBACK',
+        command.reason,
+        current.id,
+      ),
+    };
+  }
+
+  private async createLaterRevision(
+    course: CourseEntity,
+    source: CourseRevisionEntity,
+    revisionNumber: number,
+    snapshot: CatalogLaterAuthoredSnapshot,
+  ): Promise<Nullable<CourseRevisionEntity>> {
+    const revisions = this.entityManager.getRepository(CourseRevisionEntity);
+    const options = this.entityManager.connection.options;
+    const schema = options.type === 'postgres' ? options.schema : undefined;
+    if (typeof schema !== 'string')
+      throw new Error('Catalog revisions require a PostgreSQL schema.');
+    const suppliedStableLessonIds = snapshot.lessons.flatMap((lesson) =>
+      lesson.stableLessonId === undefined ? [] : [lesson.stableLessonId],
+    );
+    if (new Set(suppliedStableLessonIds).size !== suppliedStableLessonIds.length) return null;
+    if (suppliedStableLessonIds.length > 0) {
+      const known = await this.entityManager.query(
+        `SELECT DISTINCT lesson.stable_lesson_id
+           FROM "${schema}".catalog_course_revision_lessons lesson
+           JOIN "${schema}".catalog_course_revisions known_revision ON known_revision.id = lesson.course_revision_id
+           JOIN "${schema}".catalog_course_revision_membership_seals seal ON seal.course_revision_id = known_revision.id
+          WHERE known_revision.course_id = $1
+            AND lesson.stable_lesson_id = ANY($2::uuid[])`,
+        [course.id, suppliedStableLessonIds],
+      );
+      if (known.length !== suppliedStableLessonIds.length) return null;
+    }
+    const revision = await revisions.save(
+      revisions.create({
+        courseId: course.id,
+        revisionNumber,
+        initialGeneration: null,
+        kind: 'PENDING_LATER',
+        lifecycle: 'DRAFT',
+        sourceRevisionId: source.id,
+        baseCourseVersion: course.courseVersion,
+        minorLineageRootRevisionId:
+          source.kind === 'MINOR' ? (source.minorLineageRootRevisionId ?? source.id) : source.id,
+        title: snapshot.title,
+        description: snapshot.description,
+        priceAmount: snapshot.priceAmount,
+        priceCurrency: snapshot.priceCurrency,
+      }),
+    );
+    const lessons = this.entityManager.getRepository(CourseRevisionLessonEntity);
+    await lessons.save(
+      snapshot.lessons.map((lesson) =>
+        lessons.create({
+          courseRevisionId: revision.id,
+          stableLessonId: lesson.stableLessonId ?? randomUUID(),
+          title: lesson.title,
+          order: lesson.order,
+          contentProvenanceId: lesson.contentProvenanceId,
+        }),
+      ),
+    );
+    await this.entityManager.query(
+      `INSERT INTO "${schema}".catalog_course_revision_membership_seals (course_revision_id) VALUES ($1)`,
+      [revision.id],
+    );
+    return revision;
+  }
+
+  private async selectPublication(
+    course: CourseEntity,
+    revision: CourseRevisionEntity,
+    actorId: string,
+    selectionKind: PublicationTransitionKind,
+    rollbackReason: Nullable<string> = null,
+    rollbackSourceRevisionId: Nullable<string> = null,
+  ): Promise<CoursePublication> {
+    await this.assertCurrentSelectionAndVisibility(course);
+    const previousPublishedRevisionId = course.currentPublishedRevisionId;
+    course.currentPublishedRevisionId = revision.id;
+    course.courseVersion += 1;
+    const persistedCourse = await this.entityManager.getRepository(CourseEntity).save(course);
+    const histories = this.entityManager.getRepository(CoursePublicationHistoryEntity);
+    const history = await histories.save(
+      histories.create({
+        courseId: course.id,
+        publishedRevisionId: revision.id,
+        previousPublishedRevisionId,
+        publishedById: actorId,
+        courseVersion: persistedCourse.courseVersion,
+        transitionKind: selectionKind,
+        transitionReason: rollbackReason,
+        rollbackSourceRevisionId,
+      }),
+    );
+    await this.carryVisibility(course, persistedCourse.courseVersion);
+    return CoursePublicationHistoryPersistenceMapper.toDomain(history);
+  }
+
+  /** Validates the old pointer before a new selection can become the latest history row. */
+  private async assertCurrentSelectionAndVisibility(course: CourseEntity): Promise<void> {
+    if (course.currentPublishedRevisionId === null)
+      throw new Error('Catalog current selection is unavailable.');
+    const histories = this.entityManager.getRepository(CoursePublicationHistoryEntity);
+    const latest = await histories.findOne({
+      where: { courseId: course.id },
+      order: { courseVersion: 'DESC' },
+      lock: { mode: 'pessimistic_read' },
+    });
+    if (latest === null || latest.publishedRevisionId !== course.currentPublishedRevisionId)
+      throw new Error('Catalog current selection is unconfirmed.');
+    if (latest.courseVersion > course.courseVersion)
+      throw new Error('Catalog current selection is future-dated.');
+    const state = await this.entityManager
+      .getRepository(CoursePublicVisibilityStateEntity)
+      .findOne({
+        where: { courseId: course.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+    if (state === null || state.courseVersion !== course.courseVersion)
+      throw new Error('Unconfirmed Catalog visibility provenance.');
+    await this.assertTrustedVisibilityState(course, state);
+  }
+
+  private async carryVisibility(course: CourseEntity, courseVersion: number): Promise<void> {
+    const state = await this.entityManager
+      .getRepository(CoursePublicVisibilityStateEntity)
+      .findOne({
+        where: { courseId: course.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+    if (state === null || state.courseVersion !== courseVersion - 1)
+      throw new Error('Unconfirmed Catalog visibility provenance.');
+    state.courseVersion = courseVersion;
+    await this.entityManager.getRepository(CoursePublicVisibilityStateEntity).save(state);
+  }
+
+  /** Replays the independent P4 provenance before carrying it through a pointer transition. */
+  private async assertTrustedVisibilityState(
+    course: CourseEntity,
+    state: CoursePublicVisibilityStateEntity,
+  ): Promise<void> {
+    if (!(await hasTrustedVisibilityEvidence(this.entityManager, course, state, true)))
+      throw new Error('Unconfirmed Catalog visibility provenance.');
+  }
+
+  private async lockLaterRevision(
+    course: CourseEntity,
+    revisionId: string,
+  ): Promise<Nullable<CourseRevisionEntity>> {
+    return this.entityManager.getRepository(CourseRevisionEntity).findOne({
+      where: { id: revisionId.toLowerCase(), courseId: course.id },
+      lock: { mode: 'pessimistic_write' },
+    });
+  }
+
+  private hasCurrentLaterSourceId(course: CourseEntity, revision: CourseRevisionEntity): boolean {
+    return (
+      revision.kind !== 'INITIAL' && revision.sourceRevisionId === course.currentPublishedRevisionId
+    );
+  }
+
+  private hasCurrentLaterBaseVersion(
+    course: CourseEntity,
+    revision: CourseRevisionEntity,
+  ): boolean {
+    return revision.baseCourseVersion === course.courseVersion;
   }
 
   private async createInitialRevision(
@@ -293,6 +647,8 @@ type LockedInitialRevision =
   | { readonly kind: 'not_current' }
   | { readonly kind: 'current'; readonly entity: CourseRevisionEntity };
 
+type PublicationTransitionKind = 'LATER_PUBLICATION' | 'ROLLBACK';
+
 type VisibilityChangedTransition = {
   readonly kind: 'changed';
   readonly listingState: CatalogListingState;
@@ -344,6 +700,8 @@ export class TypeOrmCatalogPublicVisibilityRepository implements CatalogPublicVi
         lock: { mode: 'pessimistic_write' },
       });
     if (state === null) return { kind: 'visibility_state_unconfirmed' };
+    if (!(await this.hasTrustedState(course, state)))
+      return { kind: 'visibility_state_unconfirmed' };
     const affected = await this.affected(state);
     const result = this.transition(
       state,
@@ -468,10 +826,19 @@ export class TypeOrmCatalogPublicVisibilityRepository implements CatalogPublicVi
 
   private async affected(state: CoursePublicVisibilityStateEntity): Promise<readonly string[]> {
     if (state.currentEventId === null) return [];
-    const rows = await this.entityManager
-      .getRepository(CoursePublicVisibilityEventAffectedLessonEntity)
-      .find({ where: { eventId: state.currentEventId } });
+    const rows = await findAffectedLessons(this.entityManager, state.currentEventId, false);
     return rows.map((row) => row.stableLessonId);
+  }
+
+  /** P4 advances only from the same replayable provenance accepted by L4/R2 and public reads. */
+  private async hasTrustedState(
+    course: CourseEntity,
+    state: CoursePublicVisibilityStateEntity,
+  ): Promise<boolean> {
+    return (
+      state.courseVersion === course.courseVersion &&
+      hasTrustedVisibilityEvidence(this.entityManager, course, state, false)
+    );
   }
 }
 
@@ -490,4 +857,100 @@ type Transition =
   | { readonly kind: 'visibility_affected_lessons_invalid' };
 function sameSet(first: readonly string[], second: readonly string[]): boolean {
   return first.length === second.length && second.every((item) => first.includes(item));
+}
+
+async function hasTrustedVisibilityEvidence(
+  entityManager: EntityManager,
+  course: CourseEntity,
+  state: CoursePublicVisibilityStateEntity,
+  lockAffectedLessons: boolean,
+): Promise<boolean> {
+  const histories = entityManager.getRepository(CoursePublicationHistoryEntity);
+  if (state.sourceKind === 'INITIAL_MARKER') {
+    if (
+      state.currentEventId !== null ||
+      state.markerHistoryId === null ||
+      state.listingState !== 'LISTED' ||
+      state.listingReason !== 'NONE' ||
+      state.restrictionScope !== 'NONE' ||
+      state.restrictionReason !== 'NONE'
+    )
+      return false;
+    const [marker, listing, eventCount] = await Promise.all([
+      histories.findOne({
+        where: { id: state.markerHistoryId, courseId: course.id },
+        lock: { mode: 'pessimistic_read' },
+      }),
+      entityManager
+        .getRepository(CoursePublicListingEntity)
+        .findOne({ where: { courseId: course.id }, lock: { mode: 'pessimistic_read' } }),
+      entityManager
+        .getRepository(CoursePublicVisibilityEventEntity)
+        .count({ where: { courseId: course.id } }),
+    ]);
+    return (
+      marker !== null &&
+      listing?.publicationHistoryId === marker.id &&
+      eventCount === 0 &&
+      marker.transitionKind === 'FIRST_PUBLICATION' &&
+      marker.previousPublishedRevisionId === null &&
+      marker.courseVersion <= state.courseVersion
+    );
+  }
+  if (
+    state.sourceKind !== 'MODERATION_EVENT' ||
+    state.currentEventId === null ||
+    state.markerHistoryId !== null
+  )
+    return false;
+  const events = entityManager.getRepository(CoursePublicVisibilityEventEntity);
+  const [event, latest] = await Promise.all([
+    events.findOne({
+      where: { id: state.currentEventId, courseId: course.id },
+      lock: { mode: 'pessimistic_read' },
+    }),
+    events.findOne({
+      where: { courseId: course.id },
+      order: { resultingCourseVersion: 'DESC' },
+      lock: { mode: 'pessimistic_read' },
+    }),
+  ]);
+  if (
+    event === null ||
+    latest?.id !== event.id ||
+    event.resultingCourseVersion > state.courseVersion ||
+    event.expectedCourseVersion !== event.resultingCourseVersion - 1 ||
+    event.afterListingState !== state.listingState ||
+    event.afterListingReason !== state.listingReason ||
+    event.afterRestrictionScope !== state.restrictionScope ||
+    event.afterRestrictionReason !== state.restrictionReason
+  )
+    return false;
+  const affected = await findAffectedLessons(entityManager, event.id, lockAffectedLessons);
+  if (affected.length !== event.affectedLessonCount) return false;
+  if (affected.length === 0) return true;
+  const options = entityManager.connection.options;
+  const schema = options.type === 'postgres' ? options.schema : undefined;
+  if (typeof schema !== 'string') return false;
+  const known = await entityManager.query(
+    `SELECT DISTINCT lesson.stable_lesson_id
+       FROM "${schema}".catalog_course_revision_lessons lesson
+       JOIN "${schema}".catalog_course_revisions revision ON revision.id = lesson.course_revision_id
+       JOIN "${schema}".catalog_course_revision_membership_seals seal ON seal.course_revision_id = revision.id
+      WHERE revision.course_id = $1
+        AND lesson.stable_lesson_id = ANY($2::uuid[])`,
+    [course.id, affected.map((row) => row.stableLessonId)],
+  );
+  return known.length === affected.length;
+}
+
+async function findAffectedLessons(
+  entityManager: EntityManager,
+  eventId: string,
+  lock: boolean,
+): Promise<readonly CoursePublicVisibilityEventAffectedLessonEntity[]> {
+  const affected = entityManager.getRepository(CoursePublicVisibilityEventAffectedLessonEntity);
+  return lock
+    ? affected.find({ where: { eventId }, lock: { mode: 'pessimistic_read' } })
+    : affected.find({ where: { eventId } });
 }

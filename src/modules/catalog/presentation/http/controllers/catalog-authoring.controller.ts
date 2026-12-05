@@ -16,13 +16,21 @@ import { CurrentAuthenticatedSession } from '../../../../identity/presentation/h
 import { AuthenticatedSessionContext } from '../../../../identity/application/authentication/contracts/identity-authentication.contracts';
 import { AuthenticatedCsrfGuard } from '../../../../identity/presentation/http/guards/authenticated-csrf.guard';
 import { ProblemDetailsDto } from '#shared/http/problem-details';
-import { CreateCourseDto, ReplaceInitialCandidateDto } from '../dto/catalog-authoring.request.dto';
+import {
+  CreateCourseDto,
+  ReplaceInitialCandidateDto,
+  RequestLaterRevisionDto,
+} from '../dto/catalog-authoring.request.dto';
 import { AuthorCourseApiResponseDto, AuthorCourseDto } from '../dto/catalog-authoring.response.dto';
-import { RevisionLifecycleDto } from '../dto/catalog-moderation.response.dto';
+import {
+  RevisionLifecycleApiResponseDto,
+  RevisionLifecycleDto,
+} from '../dto/catalog-moderation.response.dto';
 import {
   ApiCreateCourseDocumentation,
   ApiReplaceInitialCandidateDocumentation,
   ApiSubmitCourseRevisionDocumentation,
+  ApiRequestLaterRevisionDocumentation,
 } from '../metadata/catalog-authoring-openapi.metadata';
 import { CatalogAuthoringRequestMapper } from '../mappers/catalog-authoring.request-mapper';
 import { CatalogAuthoringResponseMapper } from '../mappers/catalog-authoring.response-mapper';
@@ -35,7 +43,12 @@ import { CatalogModerationRequestMapper } from '../mappers/catalog-moderation.re
 import { CatalogModerationResponseMapper } from '../mappers/catalog-moderation.response-mapper';
 
 @ApiTags('catalog')
-@ApiExtraModels(AuthorCourseApiResponseDto, ProblemDetailsDto)
+@ApiExtraModels(
+  AuthorCourseApiResponseDto,
+  RevisionLifecycleApiResponseDto,
+  RevisionLifecycleDto,
+  ProblemDetailsDto,
+)
 @Controller('courses')
 export class CatalogAuthoringController {
   public constructor(private readonly authoring: CatalogAuthoringService) {}
@@ -70,6 +83,26 @@ export class CatalogAuthoringController {
     );
     if (result.kind !== 'replaced') throwCatalogAuthoringFailure(result);
     return CatalogAuthoringResponseMapper.toDto(result.course);
+  }
+
+  @Post(':courseId/revisions')
+  @HttpCode(HttpStatus.CREATED)
+  @UseFilters(CatalogModerationValidationFilter)
+  @UseGuards(AuthenticatedCsrfGuard)
+  @ApiRequestLaterRevisionDocumentation()
+  public async requestLater(
+    @Param('courseId', ParseUUIDPipe) courseId: string,
+    @Body() body: RequestLaterRevisionDto,
+    @CurrentAuthenticatedSession() context: AuthenticatedSessionContext,
+  ): Promise<RevisionLifecycleDto> {
+    const result = await this.authoring.requestLater(
+      CatalogAuthoringRequestMapper.toRequestLaterCommand(context.userId, courseId, body),
+    );
+    if (result.kind === 'stale_source' || result.kind === 'stale_course_version') {
+      throwCatalogModerationFailure(result);
+    }
+    if (result.kind !== 'requested') throwCatalogAuthoringFailure(result);
+    return CatalogModerationResponseMapper.toLifecycleDto(result.revision);
   }
 
   @Post(':courseId/revisions/:revisionId/submit')

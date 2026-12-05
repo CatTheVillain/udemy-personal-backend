@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 
 import { INestApplication } from '@nestjs/common';
@@ -9,6 +9,7 @@ import { DataSource, QueryRunner } from 'typeorm';
 import { AppModule } from '../../src/app.module';
 import { AddCatalogInitialPublicListing1761091200000 } from '../../src/migrations/1761091200000-add-catalog-initial-public-listing';
 import { AddCatalogPublicVisibility1761177600000 } from '../../src/migrations/1761177600000-add-catalog-public-visibility';
+import { AddCatalogLaterRevisionPublicationHistory1761264000000 } from '../../src/migrations/1761264000000-add-catalog-later-revision-publication-history';
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import { configureApplication } from '../../src/main';
 import {
@@ -195,7 +196,7 @@ describe('Catalog initial publication concurrency', () => {
       activePlan = legacyPlan;
       legacyApplication = await createCatalogApplication();
       const moderator = await createModerator(legacyApplication, legacyObserver, legacyPlan);
-      const draft = await createAcceptedInitial(legacyApplication, moderator);
+      const draft = await seedPreLaterAcceptedInitial(legacyObserver, legacyPlan, moderator.userId);
       await persistPreInitialListingPublication(legacyObserver, draft, moderator.userId);
       await legacyApplication.close();
       legacyApplication = undefined;
@@ -258,8 +259,16 @@ describe('Catalog initial publication concurrency', () => {
       activePlan = legacyPlan;
       legacyApplication = await createCatalogApplication();
       const moderator = await createModerator(legacyApplication, legacyObserver, legacyPlan);
-      const markerProven = await createAcceptedInitial(legacyApplication, moderator);
-      const preMarker = await createAcceptedInitial(legacyApplication, moderator);
+      const markerProven = await seedPreLaterAcceptedInitial(
+        legacyObserver,
+        legacyPlan,
+        moderator.userId,
+      );
+      const preMarker = await seedPreLaterAcceptedInitial(
+        legacyObserver,
+        legacyPlan,
+        moderator.userId,
+      );
       await persistPrePublicVisibilityPublication(
         legacyObserver,
         markerProven,
@@ -310,6 +319,141 @@ describe('Catalog initial publication concurrency', () => {
       ]);
       const failed = results.find((result) => result.status === 'rejected');
       if (failed?.status === 'rejected') throw failed.reason;
+    }
+  });
+
+  it('registers the later-revision migration immediately after the P4 visibility migration', () => {
+    const source = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
+    expect(source.options.migrations).toEqual(
+      expect.arrayContaining([
+        AddCatalogPublicVisibility1761177600000,
+        AddCatalogLaterRevisionPublicationHistory1761264000000,
+      ]),
+    );
+    const migrations = source.options.migrations;
+    if (!Array.isArray(migrations)) throw new Error('Expected ordered identity migrations.');
+    expect(migrations.indexOf(AddCatalogLaterRevisionPublicationHistory1761264000000)).toBe(
+      migrations.indexOf(AddCatalogPublicVisibility1761177600000) + 1,
+    );
+  });
+
+  it('upgrades a populated legitimate P4 event without changing its preserved history and visibility rows', async () => {
+    const legacyPlan = createIsolatedPostgresPlan(
+      createIsolatedPostgresEnvironment(randomBytes(32).toString('hex'), await loopbackPort()),
+    );
+    const legacyRun = await startIsolatedPostgres(legacyPlan);
+    const originalObserver = activeObserver;
+    const originalPlan = activePlan;
+    let legacySource: DataSource | undefined;
+    let verification: DataSource | undefined;
+    let legacyApplication: INestApplication | undefined;
+    try {
+      await legacyRun.migrate({ createDataSource: createPreLaterRevisionDataSource });
+      legacySource = createPreLaterRevisionDataSource(
+        createIsolatedPostgresDatabaseOptions(legacyPlan),
+      );
+      await legacySource.initialize();
+      const seeded = await seedPreLaterP4Visibility(legacySource, legacyPlan);
+      await legacySource.destroy();
+      legacySource = undefined;
+
+      await legacyRun.migrate({ createDataSource: createIdentityDataSource });
+      verification = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(legacyPlan));
+      await verification.initialize();
+      const preserved = await verification.query(
+        `SELECT course.course_version, state.current_event_id, state.marker_history_id,
+                state.listing_state, event.action, event.resulting_course_version,
+                history.published_revision_id, history.course_version AS history_version
+         FROM "${legacyPlan.schemaName}".catalog_courses course
+         JOIN "${legacyPlan.schemaName}".catalog_course_public_visibility_states state
+           ON state.course_id = course.id
+         JOIN "${legacyPlan.schemaName}".catalog_course_public_visibility_events event
+           ON event.id = state.current_event_id
+         JOIN "${legacyPlan.schemaName}".catalog_course_public_listings listing
+           ON listing.course_id = course.id
+         JOIN "${legacyPlan.schemaName}".catalog_course_publication_history history
+           ON history.id = listing.publication_history_id
+         WHERE course.id = $1`,
+        [seeded.courseId],
+      );
+      expect(preserved).toEqual([
+        {
+          course_version: 2,
+          current_event_id: seeded.eventId,
+          marker_history_id: null,
+          listing_state: 'UNLISTED',
+          action: 'UNLIST',
+          resulting_course_version: 2,
+          published_revision_id: seeded.revisionId,
+          history_version: 1,
+        },
+      ]);
+
+      applyEnvironment(legacyPlan);
+      activeObserver = verification;
+      activePlan = legacyPlan;
+      legacyApplication = await createCatalogApplication();
+      const owner = await createInstructor(legacyApplication, verification, legacyPlan);
+      await verification.query(
+        `UPDATE "${legacyPlan.schemaName}".catalog_courses SET owner_id = $2 WHERE id = $1`,
+        [seeded.courseId, owner.userId],
+      );
+      await request(legacyApplication.getHttpServer())
+        .get(`/api/v1/catalog/${seeded.courseId}`)
+        .expect(404)
+        .expect((response) => expect(response.body.code).toBe('catalog_not_public'));
+      await request(legacyApplication.getHttpServer())
+        .get(`/api/v1/courses/${seeded.courseId}`)
+        .set('Cookie', owner.cookie)
+        .expect(200)
+        .expect((response) => expect(response.body.data.courseId).toBe(seeded.courseId));
+    } finally {
+      activeObserver = originalObserver;
+      activePlan = originalPlan;
+      applyEnvironment(originalPlan);
+      const results = await Promise.allSettled([
+        legacyApplication?.close() ?? Promise.resolve(),
+        legacySource?.isInitialized ? legacySource.destroy() : Promise.resolve(),
+        verification?.isInitialized ? verification.destroy() : Promise.resolve(),
+        legacyRun.cleanup(),
+      ]);
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed?.status === 'rejected') throw failed.reason;
+    }
+  });
+
+  it('rejects duplicate historical publication selections before the later migration can partially apply', async () => {
+    const legacyPlan = createIsolatedPostgresPlan(
+      createIsolatedPostgresEnvironment(randomBytes(32).toString('hex'), await loopbackPort()),
+    );
+    const legacyRun = await startIsolatedPostgres(legacyPlan);
+    let legacySource: DataSource | undefined;
+    try {
+      await legacyRun.migrate({ createDataSource: createPreLaterRevisionDataSource });
+      legacySource = createPreLaterRevisionDataSource(
+        createIsolatedPostgresDatabaseOptions(legacyPlan),
+      );
+      await legacySource.initialize();
+      await seedDuplicateHistoricalSelection(legacySource, legacyPlan);
+      await legacySource.destroy();
+      legacySource = undefined;
+
+      await expect(
+        legacyRun.migrate({ createDataSource: createIdentityDataSource }),
+      ).rejects.toThrow('duplicate course-version selections');
+      const verification = createPreLaterRevisionDataSource(
+        createIsolatedPostgresDatabaseOptions(legacyPlan),
+      );
+      await verification.initialize();
+      const rows = await verification.query(
+        `SELECT count(*)::integer AS count
+         FROM "${legacyPlan.schemaName}".catalog_course_publication_history`,
+      );
+      expect(rows).toEqual([{ count: 2 }]);
+      await verification.destroy();
+    } finally {
+      if (legacySource?.isInitialized) await legacySource.destroy();
+      await legacyRun.cleanup();
     }
   });
 
@@ -929,6 +1073,23 @@ function createPrePublicVisibilityDataSource(options: IsolatedPostgresDatabaseOp
   });
 }
 
+function createPreLaterRevisionDataSource(options: IsolatedPostgresDatabaseOptions): DataSource {
+  const source = createIdentityDataSource(options);
+  if (!Array.isArray(source.options.migrations)) {
+    throw new Error('Expected ordered identity migrations.');
+  }
+  const laterMigrationIndex = source.options.migrations.indexOf(
+    AddCatalogLaterRevisionPublicationHistory1761264000000,
+  );
+  if (laterMigrationIndex < 0) {
+    throw new Error('Expected registered later revision migration.');
+  }
+  return new DataSource({
+    ...source.options,
+    migrations: source.options.migrations.slice(0, laterMigrationIndex),
+  });
+}
+
 async function persistPrePublicVisibilityPublication(
   source: DataSource,
   draft: InitialCourseResponse,
@@ -978,6 +1139,181 @@ async function persistPreInitialListingPublication(
       [draft.courseId, draft.currentInitialCandidateId, moderatorId, draft.courseVersion + 1],
     );
   });
+}
+
+/**
+ * Seeds only rows expressible by the frozen pre-later schema. The current
+ * application entity deliberately cannot target that schema after L1 fields
+ * were added, so this fixture preserves an actual historical upgrade surface.
+ */
+async function seedPreLaterAcceptedInitial(
+  source: DataSource,
+  currentPlan: IsolatedPostgresPlan,
+  ownerId: string,
+): Promise<InitialCourseResponse> {
+  const courseId = randomUUID();
+  const revisionId = randomUUID();
+  await source.transaction(async (manager) => {
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_courses
+       (id, owner_id, current_initial_candidate_id, current_published_revision_id, course_version)
+       VALUES ($1, $2, NULL, NULL, 0)`,
+      [courseId, ownerId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_revisions
+       (id, course_id, revision_number, initial_generation, kind, lifecycle, title, description,
+        price_amount, price_currency)
+       VALUES ($1, $2, 1, 1, 'INITIAL', 'DRAFT', 'Historical initial draft', NULL, 0, 'USD')`,
+      [revisionId, courseId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_revision_lessons
+       (id, course_revision_id, stable_lesson_id, title, lesson_order, content_provenance_id)
+       VALUES ($1, $2, $3, 'Historical lesson', 0, NULL)`,
+      [randomUUID(), revisionId, randomUUID()],
+    );
+    await manager.query(
+      `UPDATE "${currentPlan.schemaName}".catalog_courses
+       SET current_initial_candidate_id = $2 WHERE id = $1`,
+      [courseId, revisionId],
+    );
+    await manager.query(
+      `UPDATE "${currentPlan.schemaName}".catalog_course_revisions
+       SET lifecycle = 'ACCEPTED' WHERE id = $1`,
+      [revisionId],
+    );
+  });
+  return { courseId, courseVersion: 0, currentInitialCandidateId: revisionId };
+}
+
+async function seedDuplicateHistoricalSelection(
+  source: DataSource,
+  currentPlan: IsolatedPostgresPlan,
+): Promise<void> {
+  const userId = randomUUID();
+  const courseId = randomUUID();
+  const revisionId = randomUUID();
+  await source.transaction(async (manager) => {
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".identity_users
+       (id, normalized_email, password_hash, created_at, updated_at)
+       VALUES ($1, $2, 'historical', clock_timestamp(), clock_timestamp())`,
+      [userId, `legacy-${randomUUID()}@example.test`],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_courses
+       (id, owner_id, current_initial_candidate_id, current_published_revision_id, course_version)
+       VALUES ($1, $2, NULL, NULL, 0)`,
+      [courseId, userId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_revisions
+       (id, course_id, revision_number, initial_generation, kind, lifecycle, title, description,
+        price_amount, price_currency)
+       VALUES ($1, $2, 1, 1, 'INITIAL', 'ACCEPTED', 'Duplicate legacy', NULL, 0, 'USD')`,
+      [revisionId, courseId],
+    );
+    await manager.query(
+      `UPDATE "${currentPlan.schemaName}".catalog_courses
+       SET current_published_revision_id = $2, course_version = 1 WHERE id = $1`,
+      [courseId, revisionId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_publication_history
+       (course_id, published_revision_id, previous_published_revision_id, published_by_id, course_version)
+       VALUES ($1, $2, NULL, $3, 1), ($1, $2, NULL, $3, 1)`,
+      [courseId, revisionId, userId],
+    );
+  });
+}
+
+interface PreLaterP4Fixture {
+  readonly courseId: string;
+  readonly eventId: string;
+  readonly historyId: string;
+  readonly revisionId: string;
+}
+
+async function seedPreLaterP4Visibility(
+  source: DataSource,
+  currentPlan: IsolatedPostgresPlan,
+): Promise<PreLaterP4Fixture> {
+  const actorId = randomUUID();
+  const courseId = randomUUID();
+  const revisionId = randomUUID();
+  const historyId = randomUUID();
+  const eventId = randomUUID();
+  await source.transaction(async (manager) => {
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".identity_users
+       (id, normalized_email, password_hash, created_at, updated_at)
+       VALUES ($1, $2, 'historical', clock_timestamp(), clock_timestamp())`,
+      [actorId, `p4-${randomUUID()}@example.test`],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_courses
+       (id, owner_id, current_initial_candidate_id, current_published_revision_id, course_version)
+       VALUES ($1, $2, NULL, NULL, 0)`,
+      [courseId, actorId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_revisions
+       (id, course_id, revision_number, initial_generation, kind, lifecycle, title, description,
+        price_amount, price_currency)
+       VALUES ($1, $2, 1, 1, 'INITIAL', 'DRAFT', 'P4 historical course', NULL, 0, 'USD')`,
+      [revisionId, courseId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_revision_lessons
+       (id, course_revision_id, stable_lesson_id, title, lesson_order, content_provenance_id)
+       VALUES ($1, $2, $3, 'P4 historical lesson', 0, NULL)`,
+      [randomUUID(), revisionId, randomUUID()],
+    );
+    await manager.query(
+      `UPDATE "${currentPlan.schemaName}".catalog_course_revisions
+       SET lifecycle = 'ACCEPTED' WHERE id = $1`,
+      [revisionId],
+    );
+    await manager.query(
+      `UPDATE "${currentPlan.schemaName}".catalog_courses
+       SET current_published_revision_id = $2, course_version = 1 WHERE id = $1`,
+      [courseId, revisionId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_publication_history
+       (id, course_id, published_revision_id, previous_published_revision_id, published_by_id, course_version)
+       VALUES ($1, $2, $3, NULL, $4, 1)`,
+      [historyId, courseId, revisionId, actorId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_public_listings
+       (course_id, publication_history_id) VALUES ($1, $2)`,
+      [courseId, historyId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_public_visibility_events
+       (id, course_id, actor_id, action, before_listing_state, before_listing_reason,
+        before_restriction_scope, before_restriction_reason, after_listing_state, after_listing_reason,
+        after_restriction_scope, after_restriction_reason, expected_course_version,
+        resulting_course_version, affected_lesson_count, restriction_reason)
+       VALUES ($1, $2, $3, 'UNLIST', 'LISTED', 'NONE', 'NONE', 'NONE', 'UNLISTED', 'OUTDATED',
+        'NONE', 'NONE', 1, 2, 0, NULL)`,
+      [eventId, courseId, actorId],
+    );
+    await manager.query(
+      `UPDATE "${currentPlan.schemaName}".catalog_courses SET course_version = 2 WHERE id = $1`,
+      [courseId],
+    );
+    await manager.query(
+      `INSERT INTO "${currentPlan.schemaName}".catalog_course_public_visibility_states
+       (course_id, listing_state, listing_reason, restriction_scope, restriction_reason,
+        course_version, current_event_id, marker_history_id, source_kind)
+       VALUES ($1, 'UNLISTED', 'OUTDATED', 'NONE', 'NONE', 2, $2, NULL, 'MODERATION_EVENT')`,
+      [courseId, eventId],
+    );
+  });
+  return { courseId, eventId, historyId, revisionId };
 }
 
 async function expectRevisionLifecycle(revisionId: string, lifecycle: string): Promise<void> {

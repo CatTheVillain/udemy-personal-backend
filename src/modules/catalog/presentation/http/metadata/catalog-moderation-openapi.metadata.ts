@@ -17,6 +17,7 @@ import {
 import { ProblemDetailsDto } from '#shared/http/problem-details';
 import {
   PublicationApiResponseDto,
+  RollbackApiResponseDto,
   PublicVisibilityApiResponseDto,
   RevisionLifecycleApiResponseDto,
 } from '../dto/catalog-moderation.response.dto';
@@ -25,7 +26,7 @@ export function ApiReviewCourseRevisionDocumentation(): MethodDecorator {
   return applyDecorators(
     ApiBody({ schema: REVIEW_COURSE_REVISION_REQUEST_SCHEMA }),
     moderationDocumentation(
-      ApiOperation({ summary: 'Review the current submitted initial course revision' }),
+      ApiOperation({ summary: 'Review the current submitted course revision' }),
       ApiOkResponse({ type: RevisionLifecycleApiResponseDto }),
       ApiNotFoundResponse(problem('The course or requested revision was not found.')),
       ApiConflictResponse(
@@ -39,7 +40,7 @@ export function ApiPublishCourseRevisionDocumentation(): MethodDecorator {
   return applyDecorators(
     ApiBody({ schema: PUBLISH_COURSE_REVISION_REQUEST_SCHEMA }),
     moderationDocumentation(
-      ApiOperation({ summary: 'Publish the current accepted initial course revision' }),
+      ApiOperation({ summary: 'Publish the current accepted course revision' }),
       ApiOkResponse({ type: PublicationApiResponseDto }),
       ApiNotFoundResponse(problem('The course or requested revision was not found.')),
       ApiConflictResponse(
@@ -61,6 +62,18 @@ export function ApiChangePublicVisibilityDocumentation(): MethodDecorator {
   );
 }
 
+export function ApiRollbackMinorCorrectionDocumentation(): MethodDecorator {
+  return applyDecorators(
+    ApiBody({ schema: ROLLBACK_MINOR_CORRECTION_REQUEST_SCHEMA }),
+    moderationDocumentation(
+      ApiOperation({ summary: 'Roll back the current minor correction to its immediate source' }),
+      ApiOkResponse({ type: RollbackApiResponseDto }),
+      ApiNotFoundResponse(problem('The course or requested revision was not found.')),
+      ApiConflictResponse(problem('The correction source or course version is no longer current.')),
+    ),
+  );
+}
+
 const REVIEW_COURSE_REVISION_REQUEST_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -74,7 +87,7 @@ const REVIEW_COURSE_REVISION_REQUEST_SCHEMA = {
       description:
         'Known labels are MINOR, ADDITIVE, and SUBSTANTIAL; another string resolves to SUBSTANTIAL for ACCEPT.',
     },
-    reason: { type: 'string', nullable: true, maxLength: 5000 },
+    reason: { type: 'string', nullable: true, maxLength: 5000, pattern: '^[^\u0000]*$' },
   },
 };
 
@@ -84,6 +97,16 @@ const PUBLISH_COURSE_REVISION_REQUEST_SCHEMA = {
   required: ['expectedCourseVersion'],
   properties: {
     expectedCourseVersion: { type: 'integer', minimum: 0, maximum: 2147483647 },
+  },
+};
+
+const ROLLBACK_MINOR_CORRECTION_REQUEST_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['expectedCourseVersion'],
+  properties: {
+    expectedCourseVersion: { type: 'integer', minimum: 0, maximum: 2147483647 },
+    reason: { type: 'string', nullable: true, maxLength: 5000, pattern: '^[^\u0000]*$' },
   },
 };
 

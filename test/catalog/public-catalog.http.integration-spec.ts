@@ -292,6 +292,282 @@ describe('Public Catalog HTTP', () => {
       .expect((response) => expect(response.body.data.courseId).toBe(published.courseId));
   });
 
+  it('carries independently verified partial P4 restrictions across later publication without position-based lesson suppression', async () => {
+    const published = await createPublishedCourse(app, instructor, moderator, {
+      title: 'Carried restriction course',
+      description: null,
+      lessons: [
+        { title: 'Unrestricted retained lesson', order: 0 },
+        { title: 'Restricted historical lesson', order: 1 },
+      ],
+      price: { amount: 0, currency: 'USD' },
+    });
+    const restrictedStableLessonId = await currentStableLessonId(
+      observer,
+      plan,
+      published.courseId,
+      1,
+    );
+
+    await changeVisibility(app, moderator, published.courseId, {
+      action: 'RESTRICT_AFFECTED_LESSONS',
+      expectedCourseVersion: published.courseVersion,
+      reason: 'SIGNIFICANT_ERROR',
+      affectedStableLessonIds: [restrictedStableLessonId],
+    }).expect(200);
+    await changeVisibility(app, moderator, published.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion: published.courseVersion + 1,
+    }).expect(200);
+    await changeVisibility(app, moderator, published.courseId, {
+      action: 'RELIST',
+      expectedCourseVersion: published.courseVersion + 2,
+    }).expect(200);
+    const carriedEvent = await observer.query(
+      `SELECT current_event_id, marker_history_id
+       FROM "${plan.schemaName}".catalog_course_public_visibility_states WHERE course_id = $1`,
+      [published.courseId],
+    );
+    const carriedEventId = carriedEvent[0]?.current_event_id;
+    expect(typeof carriedEventId).toBe('string');
+    expect(carriedEvent).toEqual([{ current_event_id: carriedEventId, marker_history_id: null }]);
+
+    const later = await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({
+        basePublishedRevisionId: published.revisionId,
+        title: 'Carried restriction later course',
+        description: null,
+        price: { amount: 0, currency: 'USD' },
+        lessons: [
+          {
+            stableLessonId: await currentStableLessonId(observer, plan, published.courseId, 0),
+            title: 'Unrestricted retained lesson',
+            order: 0,
+            contentProvenanceId: null,
+          },
+          {
+            title: 'New lesson at former restricted position',
+            order: 1,
+            contentProvenanceId: null,
+          },
+        ],
+      })
+      .expect(201);
+    const laterRevisionId = later.body.data?.revisionId;
+    expect(typeof laterRevisionId).toBe('string');
+    await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions/${laterRevisionId}/submit`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({})
+      .expect(200);
+    await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${published.courseId}/revisions/${laterRevisionId}/review`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ decision: 'ACCEPT', resolvedClassification: 'MINOR', reason: null })
+      .expect(200);
+    await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${published.courseId}/revisions/${laterRevisionId}/publish`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ expectedCourseVersion: published.courseVersion + 3 })
+      .expect(200);
+
+    const publicLater = await request(app.getHttpServer())
+      .get(`/api/v1/catalog/${published.courseId}`)
+      .expect(200);
+    expect(publicLater.body.data.curriculum).toEqual([
+      { title: 'Unrestricted retained lesson', order: 0 },
+      { title: 'New lesson at former restricted position', order: 1 },
+    ]);
+    const durableVisibility = await observer.query(
+      `SELECT listing_state, restriction_scope, course_version
+       FROM "${plan.schemaName}".catalog_course_public_visibility_states WHERE course_id = $1`,
+      [published.courseId],
+    );
+    expect(durableVisibility).toEqual([
+      {
+        listing_state: 'LISTED',
+        restriction_scope: 'AFFECTED_LESSONS',
+        course_version: published.courseVersion + 4,
+      },
+    ]);
+    await changeVisibility(app, moderator, published.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion: published.courseVersion + 4,
+    }).expect(200);
+    await changeVisibility(app, moderator, published.courseId, {
+      action: 'RELIST',
+      expectedCourseVersion: published.courseVersion + 5,
+    }).expect(200);
+    const rollback = await request(app.getHttpServer())
+      .post(
+        `/api/v1/moderation/courses/${published.courseId}/minor-corrections/${laterRevisionId}/rollback`,
+      )
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ expectedCourseVersion: published.courseVersion + 6, reason: null })
+      .expect(200);
+    expect(rollback.body.data).toEqual(
+      expect.objectContaining({
+        courseId: published.courseId,
+        restoredRevisionId: published.revisionId,
+        courseVersion: published.courseVersion + 7,
+        rolledBackAt: expect.any(String),
+      }),
+    );
+    const restored = await request(app.getHttpServer())
+      .get(`/api/v1/catalog/${published.courseId}`)
+      .expect(200);
+    expect(restored.body.data.curriculum).toEqual([
+      { title: 'Unrestricted retained lesson', order: 0 },
+    ]);
+    const rollbackHistory = await observer.query(
+      `SELECT transition_kind, published_at
+       FROM "${plan.schemaName}".catalog_course_publication_history
+       WHERE course_id = $1 ORDER BY course_version DESC LIMIT 1`,
+      [published.courseId],
+    );
+    expect(rollbackHistory).toEqual([
+      { transition_kind: 'ROLLBACK', published_at: expect.any(Date) },
+    ]);
+    expect(new Date(rollback.body.data.rolledBackAt).getTime()).toBe(
+      new Date(rollbackHistory[0]?.published_at as Date).getTime(),
+    );
+    const oldEvent = await observer.query(
+      `SELECT id FROM "${plan.schemaName}".catalog_course_public_visibility_events WHERE id = $1`,
+      [carriedEventId],
+    );
+    expect(oldEvent).toEqual([{ id: carriedEventId }]);
+    await changeVisibility(app, moderator, published.courseId, {
+      action: 'UNLIST',
+      expectedCourseVersion: published.courseVersion + 7,
+    }).expect(200);
+  });
+
+  it('keeps a P4-restricted retained stable lesson hidden after a later revision moves it', async () => {
+    const published = await createPublishedCourse(app, instructor, moderator, {
+      title: 'Moved retained restriction course',
+      description: null,
+      lessons: [
+        { title: 'Visible source first lesson', order: 0 },
+        { title: 'Restricted moved lesson', order: 1 },
+        { title: 'Visible source last lesson', order: 2 },
+      ],
+      price: { amount: 0, currency: 'USD' },
+    });
+    const firstStableLessonId = await currentStableLessonId(observer, plan, published.courseId, 0);
+    const restrictedStableLessonId = await currentStableLessonId(
+      observer,
+      plan,
+      published.courseId,
+      1,
+    );
+    const lastStableLessonId = await currentStableLessonId(observer, plan, published.courseId, 2);
+
+    await changeVisibility(app, moderator, published.courseId, {
+      action: 'RESTRICT_AFFECTED_LESSONS',
+      expectedCourseVersion: published.courseVersion,
+      reason: 'SIGNIFICANT_ERROR',
+      affectedStableLessonIds: [restrictedStableLessonId],
+    }).expect(200);
+
+    const later = await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({
+        basePublishedRevisionId: published.revisionId,
+        title: 'Moved retained restriction later course',
+        description: null,
+        price: { amount: 0, currency: 'USD' },
+        lessons: [
+          {
+            stableLessonId: restrictedStableLessonId,
+            title: 'Restricted moved lesson',
+            order: 0,
+            contentProvenanceId: null,
+          },
+          {
+            stableLessonId: firstStableLessonId,
+            title: 'Visible source first lesson',
+            order: 1,
+            contentProvenanceId: null,
+          },
+          {
+            stableLessonId: lastStableLessonId,
+            title: 'Visible source last lesson',
+            order: 2,
+            contentProvenanceId: null,
+          },
+        ],
+      })
+      .expect(201);
+    const laterRevisionId = later.body.data?.revisionId;
+    expect(typeof laterRevisionId).toBe('string');
+    await request(app.getHttpServer())
+      .post(`/api/v1/courses/${published.courseId}/revisions/${laterRevisionId}/submit`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({})
+      .expect(200);
+    await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${published.courseId}/revisions/${laterRevisionId}/review`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ decision: 'ACCEPT', resolvedClassification: 'MINOR', reason: null })
+      .expect(200);
+    await request(app.getHttpServer())
+      .post(`/api/v1/moderation/courses/${published.courseId}/revisions/${laterRevisionId}/publish`)
+      .set('Origin', ORIGIN)
+      .set('Cookie', moderator.cookie)
+      .set('X-CSRF-Token', moderator.csrfToken)
+      .send({ expectedCourseVersion: published.courseVersion + 1 })
+      .expect(200);
+
+    const retainedMovedRow = await observer.query(
+      `SELECT stable_lesson_id, lesson_order
+       FROM "${plan.schemaName}".catalog_course_revision_lessons
+       WHERE course_revision_id = $1 AND stable_lesson_id = $2`,
+      [laterRevisionId, restrictedStableLessonId],
+    );
+    expect(retainedMovedRow).toEqual([
+      { stable_lesson_id: restrictedStableLessonId, lesson_order: 0 },
+    ]);
+    const list = await request(app.getHttpServer())
+      .get('/api/v1/catalog?search=Moved+retained+restriction+later')
+      .expect(200);
+    expect(list.body.meta).toEqual({ page: 1, limit: 20, totalPages: 1, totalItems: 1 });
+    expect(list.body.data.map((course: PublicCatalogCourseResponse) => course.courseId)).toEqual([
+      published.courseId,
+    ]);
+    const detail = await request(app.getHttpServer())
+      .get(`/api/v1/catalog/${published.courseId}`)
+      .expect(200);
+    expect(detail.body.data).toEqual(
+      expect.objectContaining({
+        courseId: published.courseId,
+        title: 'Moved retained restriction later course',
+        curriculum: [
+          { title: 'Visible source first lesson', order: 1 },
+          { title: 'Visible source last lesson', order: 2 },
+        ],
+      }),
+    );
+  });
+
   it('applies bounded filters and emits canonical first, middle, last, empty, and out-of-range links', async () => {
     for (const suffix of ['one', 'two', 'three']) {
       await createPublishedCourse(app, instructor, moderator, {

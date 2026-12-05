@@ -7,6 +7,7 @@ import {
   PublicationDto,
   PublicVisibilityDto,
   RevisionLifecycleDto,
+  RollbackDto,
 } from '../dto/catalog-moderation.response.dto';
 
 export class CatalogModerationResponseMapper {
@@ -24,6 +25,15 @@ export class CatalogModerationResponseMapper {
 
   public static toPublicationDto(publication: CoursePublication): PublicationDto {
     return new PublicationDto(
+      publication.courseId,
+      publication.publishedRevisionId,
+      publication.courseVersion,
+      publication.publishedAt.toISOString(),
+    );
+  }
+
+  public static toRollbackDto(publication: CoursePublication): RollbackDto {
+    return new RollbackDto(
       publication.courseId,
       publication.publishedRevisionId,
       publication.courseVersion,

@@ -20,6 +20,7 @@ import {
   PublishCourseRevisionDto,
   ChangePublicVisibilityDto,
   ReviewCourseRevisionDto,
+  RollbackMinorCorrectionDto,
 } from '../dto/catalog-moderation.request.dto';
 import {
   PublicationApiResponseDto,
@@ -28,6 +29,7 @@ import {
   RevisionLifecycleDto,
   PublicVisibilityApiResponseDto,
   PublicVisibilityDto,
+  RollbackDto,
 } from '../dto/catalog-moderation.response.dto';
 import {
   CatalogModerationValidationFilter,
@@ -39,6 +41,7 @@ import {
   ApiPublishCourseRevisionDocumentation,
   ApiReviewCourseRevisionDocumentation,
   ApiChangePublicVisibilityDocumentation,
+  ApiRollbackMinorCorrectionDocumentation,
 } from '../metadata/catalog-moderation-openapi.metadata';
 
 @ApiTags('catalog-moderation')
@@ -106,5 +109,23 @@ export class CatalogModerationController {
     );
     if (result.kind !== 'visibility_changed') throwCatalogModerationFailure(result);
     return CatalogModerationResponseMapper.toPublicVisibilityDto(result.visibility);
+  }
+
+  @Post(':courseId/minor-corrections/:revisionId/rollback')
+  @HttpCode(HttpStatus.OK)
+  @UseFilters(CatalogModerationValidationFilter)
+  @UseGuards(AuthenticatedCsrfGuard)
+  @ApiRollbackMinorCorrectionDocumentation()
+  public async rollbackMinor(
+    @Param('courseId', ParseUUIDPipe) courseId: string,
+    @Param('revisionId', ParseUUIDPipe) revisionId: string,
+    @Body() body: RollbackMinorCorrectionDto,
+    @CurrentAuthenticatedSession() context: AuthenticatedSessionContext,
+  ): Promise<RollbackDto> {
+    const result = await this.authoring.rollbackMinor(
+      CatalogModerationRequestMapper.toRollbackCommand(context.userId, courseId, revisionId, body),
+    );
+    if (result.kind !== 'rolled_back') throwCatalogModerationFailure(result);
+    return CatalogModerationResponseMapper.toRollbackDto(result.publication);
   }
 }

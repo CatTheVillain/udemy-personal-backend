@@ -14,6 +14,16 @@ import {
   ReviewInitialRevisionOutcome,
   SubmitInitialRevisionCommand,
   SubmitInitialRevisionOutcome,
+  RequestLaterRevisionCommand,
+  RequestLaterRevisionOutcome,
+  SubmitLaterRevisionCommand,
+  SubmitLaterRevisionOutcome,
+  ReviewLaterRevisionCommand,
+  ReviewLaterRevisionOutcome,
+  PublishLaterRevisionCommand,
+  PublishLaterRevisionOutcome,
+  RollbackMinorCorrectionCommand,
+  RollbackMinorCorrectionOutcome,
 } from '../contracts/catalog-authoring.contracts';
 
 @Injectable()
@@ -100,6 +110,77 @@ export class CatalogAuthoringService {
           return { kind: 'content_moderator_required' };
         }
         return scope.publicVisibility.change(command);
+      },
+    });
+  }
+
+  public async requestLater(
+    command: RequestLaterRevisionCommand,
+  ): Promise<RequestLaterRevisionOutcome> {
+    return this.transactions.run({
+      execute: async (scope) => {
+        if (!(await scope.instructorAuthorization.hasInstructorRight(command.actorId))) {
+          return { kind: 'instructor_required' };
+        }
+        return scope.authoring.requestLater(command);
+      },
+    });
+  }
+
+  public async submitLater(
+    command: SubmitLaterRevisionCommand,
+  ): Promise<SubmitLaterRevisionOutcome> {
+    return this.transactions.run({
+      execute: async (scope) => {
+        if (!(await scope.instructorAuthorization.hasInstructorRight(command.actorId))) {
+          return { kind: 'instructor_required' };
+        }
+        return scope.authoring.submitLater(command);
+      },
+    });
+  }
+
+  public async reviewLater(
+    command: ReviewLaterRevisionCommand,
+  ): Promise<ReviewLaterRevisionOutcome> {
+    return this.transactions.run({
+      execute: async (scope) => {
+        if (
+          !(await scope.contentModeratorAuthorization.hasContentModeratorRight(command.actorId))
+        ) {
+          return { kind: 'content_moderator_required' };
+        }
+        return scope.authoring.reviewLater(command);
+      },
+    });
+  }
+
+  public async publishLater(
+    command: PublishLaterRevisionCommand,
+  ): Promise<PublishLaterRevisionOutcome> {
+    return this.transactions.run({
+      execute: async (scope) => {
+        if (
+          !(await scope.contentModeratorAuthorization.hasContentModeratorRight(command.actorId))
+        ) {
+          return { kind: 'content_moderator_required' };
+        }
+        return scope.authoring.publishLater(command);
+      },
+    });
+  }
+
+  public async rollbackMinor(
+    command: RollbackMinorCorrectionCommand,
+  ): Promise<RollbackMinorCorrectionOutcome> {
+    return this.transactions.run({
+      execute: async (scope) => {
+        if (
+          !(await scope.contentModeratorAuthorization.hasContentModeratorRight(command.actorId))
+        ) {
+          return { kind: 'content_moderator_required' };
+        }
+        return scope.authoring.rollbackMinor(command);
       },
     });
   }

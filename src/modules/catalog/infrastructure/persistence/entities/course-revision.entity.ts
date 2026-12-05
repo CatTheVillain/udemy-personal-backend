@@ -2,7 +2,7 @@ import { Column, CreateDateColumn, Entity, PrimaryGeneratedColumn } from 'typeor
 
 import {
   CatalogReviewClassification,
-  CatalogRevisionKind,
+  CatalogRevisionPersistenceKind,
   CatalogRevisionLifecycle,
 } from '../../../domain/catalog.types';
 import { Nullable } from '#shared/types/absence.types';
@@ -25,8 +25,16 @@ export class CourseRevisionEntity {
   @PrimaryGeneratedColumn('uuid') public id!: string;
   @Column({ name: 'course_id', type: 'uuid' }) public courseId!: string;
   @Column({ name: 'revision_number', type: 'integer' }) public revisionNumber!: number;
-  @Column({ name: 'initial_generation', type: 'integer' }) public initialGeneration!: number;
-  @Column({ name: 'kind', type: 'varchar', length: 16 }) public kind!: CatalogRevisionKind;
+  @Column({ name: 'initial_generation', type: 'integer', nullable: true })
+  public initialGeneration!: Nullable<number>;
+  @Column({ name: 'kind', type: 'varchar', length: 16 })
+  public kind!: CatalogRevisionPersistenceKind;
+  @Column({ name: 'source_revision_id', type: 'uuid', nullable: true })
+  public sourceRevisionId!: Nullable<string>;
+  @Column({ name: 'base_course_version', type: 'integer', nullable: true })
+  public baseCourseVersion!: Nullable<number>;
+  @Column({ name: 'minor_lineage_root_revision_id', type: 'uuid', nullable: true })
+  public minorLineageRootRevisionId!: Nullable<string>;
   @Column({ name: 'lifecycle', type: 'varchar', length: 16 })
   public lifecycle!: CatalogRevisionLifecycle;
   @Column({ type: 'varchar', length: 200 }) public title!: string;
