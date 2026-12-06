@@ -58,9 +58,14 @@ import {
 import { AuthorCoursePersistenceMapper } from '../mappers/author-course.persistence-mapper';
 import { CoursePublicationHistoryPersistenceMapper } from '../mappers/course-publication-history.persistence-mapper';
 import { Nullable } from '#shared/types/absence.types';
+import { TypeOrmCatalogCourseRepository } from './typeorm-catalog-course.repository';
 
 export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringRepositoryPort {
-  public constructor(private readonly entityManager: EntityManager) {}
+  private readonly courses: TypeOrmCatalogCourseRepository;
+
+  public constructor(private readonly entityManager: EntityManager) {
+    this.courses = new TypeOrmCatalogCourseRepository(entityManager);
+  }
 
   public async createInitial(command: CreateCourseCommand): Promise<AuthorCourse> {
     const courses = this.entityManager.getRepository(CourseEntity);
@@ -82,10 +87,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
   ): Promise<ReplaceInitialCandidateResult> {
     const revisionId = command.revisionId.toLowerCase();
     const courses = this.entityManager.getRepository(CourseEntity);
-    const course = await courses.findOne({
-      where: { id: command.courseId },
-      lock: { mode: 'pessimistic_write' },
-    });
+    const course = await this.courses.lockById(command.courseId);
     if (course === null) return { kind: 'course_not_found' };
     if (course.ownerId !== command.actorId) return { kind: 'not_owner' };
     if (course.currentPublishedRevisionId !== null) return { kind: 'initial_candidate_superseded' };
@@ -606,10 +608,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
   }
 
   private async lockCourse(courseId: string): Promise<Nullable<CourseEntity>> {
-    return this.entityManager.getRepository(CourseEntity).findOne({
-      where: { id: courseId },
-      lock: { mode: 'pessimistic_write' },
-    });
+    return this.courses.lockById(courseId);
   }
 
   private async lockRevisionForCurrentInitial(
@@ -675,15 +674,16 @@ function sameStableLessonSet(first: readonly string[], second: readonly string[]
 }
 
 export class TypeOrmCatalogPublicVisibilityRepository implements CatalogPublicVisibilityRepositoryPort {
-  public constructor(private readonly entityManager: EntityManager) {}
+  private readonly courses: TypeOrmCatalogCourseRepository;
+
+  public constructor(private readonly entityManager: EntityManager) {
+    this.courses = new TypeOrmCatalogCourseRepository(entityManager);
+  }
 
   public async change(
     command: ChangePublicVisibilityCommand,
   ): Promise<ChangePublicVisibilityOutcome> {
-    const course = await this.entityManager.getRepository(CourseEntity).findOne({
-      where: { id: command.courseId },
-      lock: { mode: 'pessimistic_write' },
-    });
+    const course = await this.courses.lockById(command.courseId);
     if (course === null) return { kind: 'course_not_found' };
     if (command.expectedCourseVersion !== course.courseVersion)
       return { kind: 'stale_course_version' };
