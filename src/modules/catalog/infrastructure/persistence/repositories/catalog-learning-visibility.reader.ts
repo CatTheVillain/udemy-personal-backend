@@ -5,6 +5,7 @@ import { CatalogListingState } from '../../../domain/catalog.types';
 import { CourseEntity } from '../entities/course.entity';
 import { CoursePublicVisibilityStateEntity } from '../entities/course-public-visibility-state.entity';
 import { readTrustedVisibilityEvidence } from './catalog-public-visibility-provenance';
+import { TypeOrmCatalogCourseRepository } from './typeorm-catalog-course.repository';
 import type { Nullable } from '#shared/types/absence.types';
 
 export interface CatalogLearningVisibilityContext {
@@ -14,15 +15,14 @@ export interface CatalogLearningVisibilityContext {
 }
 
 export class CatalogLearningVisibilityReader {
-  public constructor(private readonly entityManager: EntityManager) {}
+  private readonly courses: TypeOrmCatalogCourseRepository;
+
+  public constructor(private readonly entityManager: EntityManager) {
+    this.courses = new TypeOrmCatalogCourseRepository(entityManager);
+  }
 
   public async resolve(courseId: string): Promise<Nullable<CatalogLearningVisibilityContext>> {
-    const runner = this.entityManager.queryRunner;
-    if (runner === undefined || runner.isReleased || !runner.isTransactionActive)
-      throw new Error('Catalog Learning lookup requires an active transaction manager.');
-    const course = await this.entityManager
-      .getRepository(CourseEntity)
-      .findOne({ where: { id: courseId }, lock: { mode: 'pessimistic_write' } });
+    const course = await this.courses.lockById(courseId);
     if (course === null) return null;
     const state = await this.entityManager
       .getRepository(CoursePublicVisibilityStateEntity)
