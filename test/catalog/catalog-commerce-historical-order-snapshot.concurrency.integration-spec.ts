@@ -54,12 +54,14 @@ describe('Catalog Commerce historical OrderItem revision lock concurrency', () =
     const reader = observer.createQueryRunner();
     const writer = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
     let readerCommitted = false;
+    let readerConnected = false;
     let writerTask: Promise<unknown> | undefined;
 
-    await reader.connect();
-    await reader.startTransaction();
-    await writer.initialize();
     try {
+      await reader.connect();
+      readerConnected = true;
+      await reader.startTransaction();
+      await writer.initialize();
       await expect(
         TypeOrmCatalogCommerceSnapshotFactory.withManager(
           reader.manager,
@@ -94,7 +96,7 @@ describe('Catalog Commerce historical OrderItem revision lock concurrency', () =
       ).resolves.toEqual([{ listing_state: 'UNLISTED' }]);
     } finally {
       if (!readerCommitted && reader.isTransactionActive) await reader.rollbackTransaction();
-      await reader.release();
+      if (readerConnected) await reader.release();
       await writerTask?.catch(() => undefined);
       if (writer.isInitialized) await writer.destroy();
     }
@@ -113,11 +115,13 @@ describe('Catalog Commerce historical OrderItem revision lock concurrency', () =
     const reader = observer.createQueryRunner();
     const writer = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
     let readerCommitted = false;
+    let readerConnected = false;
     let writerTask: Promise<unknown> | undefined;
-    await reader.connect();
-    await reader.startTransaction();
-    await writer.initialize();
     try {
+      await reader.connect();
+      readerConnected = true;
+      await reader.startTransaction();
+      await writer.initialize();
       await TypeOrmCatalogCommerceSnapshotFactory.withManager(
         reader.manager,
       ).historicalOrderSnapshots.lockImmutableOrderSnapshots({
@@ -148,7 +152,7 @@ describe('Catalog Commerce historical OrderItem revision lock concurrency', () =
       ]);
     } finally {
       if (!readerCommitted && reader.isTransactionActive) await reader.rollbackTransaction();
-      await reader.release();
+      if (readerConnected) await reader.release();
       await writerTask?.catch(() => undefined);
       if (writer.isInitialized) await writer.destroy();
     }
