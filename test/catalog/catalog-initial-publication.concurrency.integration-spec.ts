@@ -11,6 +11,7 @@ import { AddCatalogInitialPublicListing1761091200000 } from '../../src/migration
 import { AddCatalogPublicVisibility1761177600000 } from '../../src/migrations/1761177600000-add-catalog-public-visibility';
 import { AddCatalogLaterRevisionPublicationHistory1761264000000 } from '../../src/migrations/1761264000000-add-catalog-later-revision-publication-history';
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
+import { TypeOrmCatalogCommerceSnapshotFactory } from '../../src/modules/catalog/infrastructure/persistence/typeorm-catalog-commerce-snapshot.factory';
 import { configureApplication } from '../../src/main';
 import {
   createIsolatedPostgresDatabaseOptions,
@@ -224,6 +225,12 @@ describe('Catalog initial publication concurrency', () => {
         [draft.courseId],
       );
       expect(listings).toEqual([{ count: 0 }]);
+      await expectLegacyCommerceDenial(
+        verification,
+        legacyPlan.schemaName,
+        draft.courseId,
+        draft.currentInitialCandidateId,
+      );
     } finally {
       activeObserver = originalObserver;
       activePlan = originalPlan;
@@ -719,6 +726,165 @@ async function createCatalogApplication(): Promise<INestApplication> {
   configureApplication(application);
   await application.init();
   return application;
+}
+
+async function expectLegacyCommerceDenial(
+  source: DataSource,
+  schemaName: string,
+  courseId: string,
+  revisionId: string,
+): Promise<void> {
+  const runner = source.createQueryRunner();
+  await runner.connect();
+  await runner.startTransaction();
+  try {
+    const history = await runner.query(
+      `SELECT id, published_by_id FROM "${schemaName}".catalog_course_publication_history
+       WHERE course_id = $1`,
+      [courseId],
+    );
+    const historyId = history[0]?.id;
+    const actorId = history[0]?.published_by_id;
+    if (typeof historyId !== 'string' || typeof actorId !== 'string')
+      throw new Error('Expected legacy publication identifiers.');
+    const snapshots = TypeOrmCatalogCommerceSnapshotFactory.withManager(runner.manager).snapshots;
+    const input = { actorId, courseIds: [courseId] };
+    await expect(snapshots.lockPurchasableSnapshots(input)).resolves.toEqual({
+      kind: 'FAILURE',
+      reason: 'COURSE_NOT_PURCHASABLE',
+      courseId,
+    });
+    await expect(
+      runner.query(
+        `SELECT current_published_revision_id AS revision_id
+           FROM "${schemaName}".catalog_courses WHERE id = $1`,
+        [courseId],
+      ),
+    ).resolves.toEqual([{ revision_id: revisionId }]);
+    await runner.query('SAVEPOINT marker_only');
+    await runner.query(
+      `INSERT INTO "${schemaName}".catalog_course_public_listings
+       (course_id, publication_history_id) VALUES ($1, $2)`,
+      [courseId, historyId],
+    );
+    await expect(snapshots.lockPurchasableSnapshots(input)).resolves.toEqual({
+      kind: 'FAILURE',
+      reason: 'CATALOG_SNAPSHOT_CORRUPT',
+      courseId,
+    });
+    await runner.query('ROLLBACK TO SAVEPOINT marker_only');
+
+    await runner.query('SAVEPOINT orphan_event');
+    await insertOrphanVisibilityEvent(runner, schemaName, courseId, actorId);
+    await expect(snapshots.lockPurchasableSnapshots(input)).resolves.toEqual({
+      kind: 'FAILURE',
+      reason: 'CATALOG_SNAPSHOT_CORRUPT',
+      courseId,
+    });
+    await runner.query('ROLLBACK TO SAVEPOINT orphan_event');
+
+    const laterRevisionId = await insertLaterPublicationWithoutVisibilityState(
+      runner,
+      schemaName,
+      courseId,
+      revisionId,
+      actorId,
+    );
+    await expect(snapshots.lockPurchasableSnapshots(input)).resolves.toEqual({
+      kind: 'FAILURE',
+      reason: 'CATALOG_SNAPSHOT_CORRUPT',
+      courseId,
+    });
+    await insertTrustedInitialMarkerState(runner, schemaName, courseId, historyId);
+    await expect(snapshots.lockPurchasableSnapshots(input)).resolves.toEqual({
+      kind: 'SUCCESS',
+      snapshots: [
+        {
+          courseId,
+          courseRevisionId: laterRevisionId,
+          priceMinorUnits: 9,
+          currencyCode: 'USD',
+        },
+      ],
+    });
+  } finally {
+    if (runner.isTransactionActive) await runner.rollbackTransaction();
+    await runner.release();
+  }
+}
+
+async function insertOrphanVisibilityEvent(
+  runner: QueryRunner,
+  schemaName: string,
+  courseId: string,
+  actorId: string,
+): Promise<void> {
+  await runner.query(
+    `UPDATE "${schemaName}".catalog_courses SET course_version = 2 WHERE id = $1`,
+    [courseId],
+  );
+  await runner.query(
+    `INSERT INTO "${schemaName}".catalog_course_public_visibility_events
+       (course_id, actor_id, action, before_listing_state, before_listing_reason,
+        before_restriction_scope, before_restriction_reason, after_listing_state,
+        after_listing_reason, after_restriction_scope, after_restriction_reason,
+        expected_course_version, resulting_course_version, affected_lesson_count)
+     VALUES ($1, $2, 'UNLIST', 'LISTED', 'NONE', 'NONE', 'NONE', 'UNLISTED',
+             'OUTDATED', 'NONE', 'NONE', 1, 2, 0)`,
+    [courseId, actorId],
+  );
+}
+
+async function insertLaterPublicationWithoutVisibilityState(
+  runner: QueryRunner,
+  schemaName: string,
+  courseId: string,
+  previousRevisionId: string,
+  actorId: string,
+): Promise<string> {
+  const laterRevisionId = randomUUID();
+  await runner.query(
+    `INSERT INTO "${schemaName}".catalog_course_revisions
+       (id, course_id, revision_number, initial_generation, kind, source_revision_id,
+        base_course_version, minor_lineage_root_revision_id, lifecycle, title, description,
+        price_amount, price_currency)
+     VALUES ($1, $2, 2, NULL, 'MINOR', $3, 1, $3, 'ACCEPTED',
+             'Historical later publication', NULL, 9, 'USD')`,
+    [laterRevisionId, courseId, previousRevisionId],
+  );
+  await runner.query(
+    `UPDATE "${schemaName}".catalog_courses
+       SET current_published_revision_id = $2, course_version = 2 WHERE id = $1`,
+    [courseId, laterRevisionId],
+  );
+  await runner.query(
+    `INSERT INTO "${schemaName}".catalog_course_publication_history
+       (course_id, published_revision_id, previous_published_revision_id, published_by_id,
+        course_version, transition_kind)
+     VALUES ($1, $2, $3, $4, 2, 'LATER_PUBLICATION')`,
+    [courseId, laterRevisionId, previousRevisionId, actorId],
+  );
+  return laterRevisionId;
+}
+
+async function insertTrustedInitialMarkerState(
+  runner: QueryRunner,
+  schemaName: string,
+  courseId: string,
+  historyId: string,
+): Promise<void> {
+  await runner.query(
+    `INSERT INTO "${schemaName}".catalog_course_public_listings
+       (course_id, publication_history_id) VALUES ($1, $2)`,
+    [courseId, historyId],
+  );
+  await runner.query(
+    `INSERT INTO "${schemaName}".catalog_course_public_visibility_states
+       (course_id, listing_state, listing_reason, restriction_scope, restriction_reason,
+        course_version, marker_history_id, source_kind)
+     VALUES ($1, 'LISTED', 'NONE', 'NONE', 'NONE', 2, $2, 'INITIAL_MARKER')`,
+    [courseId, historyId],
+  );
 }
 
 async function createAuthenticatedUser(
