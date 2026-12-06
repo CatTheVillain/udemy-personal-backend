@@ -178,10 +178,10 @@ function mapVisibility(
   )
     return 'CORRUPT';
   if (
-    listing !== null &&
-    (!isUuid(listing.courseId) ||
-      !isUuid(listing.publicationHistoryId) ||
-      listing.courseId !== courseId)
+    listing === null ||
+    !isUuid(listing.courseId) ||
+    !isUuid(listing.publicationHistoryId) ||
+    listing.courseId !== courseId
   )
     return 'CORRUPT';
 
@@ -189,7 +189,6 @@ function mapVisibility(
     if (
       state.currentEventId !== null ||
       !isUuid(state.markerHistoryId) ||
-      listing === null ||
       marker === null ||
       !hasValidHistory(marker) ||
       currentEvent !== null ||
@@ -199,7 +198,6 @@ function mapVisibility(
       state.listingReason !== 'NONE' ||
       state.restrictionScope !== 'NONE' ||
       state.restrictionReason !== 'NONE' ||
-      listing.courseId !== courseId ||
       listing.publicationHistoryId !== state.markerHistoryId ||
       marker.historyId !== state.markerHistoryId ||
       marker.courseId !== courseId ||

@@ -86,10 +86,35 @@ describe('Catalog Commerce snapshot manager scope', () => {
     }
   });
 
-  it('returns the first sorted failure without a partial snapshot collection', async () => {
+  it('returns the lower of two missing Course IDs even when the higher ID is supplied first', async () => {
+    const runner = source.createQueryRunner();
+    const lowerMissingCourseId = '00000000-0000-4000-8000-000000000001';
+    const higherMissingCourseId = 'ffffffff-ffff-4fff-bfff-ffffffffffff';
+    await runner.connect();
+    await runner.startTransaction();
+    try {
+      await expect(
+        TypeOrmCatalogCommerceSnapshotFactory.withManager(
+          runner.manager,
+        ).snapshots.lockPurchasableSnapshots({
+          actorId: randomUUID(),
+          courseIds: [higherMissingCourseId, lowerMissingCourseId],
+        }),
+      ).resolves.toEqual({
+        kind: 'FAILURE',
+        reason: 'COURSE_NOT_FOUND',
+        courseId: lowerMissingCourseId,
+      });
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      await runner.release();
+    }
+  });
+
+  it('returns a later missing Course failure without retaining an earlier snapshot', async () => {
     const fixture = await publishCourse(source, plan.schemaName, 0, 'USD');
     const runner = source.createQueryRunner();
-    const missingCourseId = '00000000-0000-4000-8000-000000000000';
+    const missingCourseId = 'ffffffff-ffff-4fff-bfff-ffffffffffff';
     await runner.connect();
     await runner.startTransaction();
     try {

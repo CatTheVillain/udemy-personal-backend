@@ -783,6 +783,7 @@ async function expectLegacyCommerceDenial(
     });
     await runner.query('ROLLBACK TO SAVEPOINT orphan_event');
 
+    await runner.query('SAVEPOINT later_publication');
     const laterRevisionId = await insertLaterPublicationWithoutVisibilityState(
       runner,
       schemaName,
@@ -803,6 +804,26 @@ async function expectLegacyCommerceDenial(
           courseId,
           courseRevisionId: laterRevisionId,
           priceMinorUnits: 9,
+          currencyCode: 'USD',
+        },
+      ],
+    });
+    await runner.query('ROLLBACK TO SAVEPOINT later_publication');
+
+    await insertModeratedStateWithoutPublicListing(runner, schemaName, courseId, actorId);
+    await expect(snapshots.lockPurchasableSnapshots(input)).resolves.toEqual({
+      kind: 'FAILURE',
+      reason: 'CATALOG_SNAPSHOT_CORRUPT',
+      courseId,
+    });
+    await insertInitialPublicListing(runner, schemaName, courseId, historyId);
+    await expect(snapshots.lockPurchasableSnapshots(input)).resolves.toEqual({
+      kind: 'SUCCESS',
+      snapshots: [
+        {
+          courseId,
+          courseRevisionId: revisionId,
+          priceMinorUnits: 0,
           currencyCode: 'USD',
         },
       ],
@@ -883,6 +904,51 @@ async function insertTrustedInitialMarkerState(
        (course_id, listing_state, listing_reason, restriction_scope, restriction_reason,
         course_version, marker_history_id, source_kind)
      VALUES ($1, 'LISTED', 'NONE', 'NONE', 'NONE', 2, $2, 'INITIAL_MARKER')`,
+    [courseId, historyId],
+  );
+}
+
+async function insertModeratedStateWithoutPublicListing(
+  runner: QueryRunner,
+  schemaName: string,
+  courseId: string,
+  actorId: string,
+): Promise<void> {
+  await runner.query(
+    `UPDATE "${schemaName}".catalog_courses SET course_version = 2 WHERE id = $1`,
+    [courseId],
+  );
+  const events = await runner.query(
+    `INSERT INTO "${schemaName}".catalog_course_public_visibility_events
+       (course_id, actor_id, action, before_listing_state, before_listing_reason,
+        before_restriction_scope, before_restriction_reason, after_listing_state,
+        after_listing_reason, after_restriction_scope, after_restriction_reason,
+        expected_course_version, resulting_course_version, affected_lesson_count)
+     VALUES ($1, $2, 'RELIST', 'UNLISTED', 'OUTDATED', 'NONE', 'NONE', 'LISTED',
+             'NONE', 'NONE', 'NONE', 1, 2, 0)
+     RETURNING id`,
+    [courseId, actorId],
+  );
+  const eventId = events[0]?.id;
+  if (typeof eventId !== 'string') throw new Error('Expected visibility event identifier.');
+  await runner.query(
+    `INSERT INTO "${schemaName}".catalog_course_public_visibility_states
+       (course_id, listing_state, listing_reason, restriction_scope, restriction_reason,
+        course_version, current_event_id, source_kind)
+     VALUES ($1, 'LISTED', 'NONE', 'NONE', 'NONE', 2, $2, 'MODERATION_EVENT')`,
+    [courseId, eventId],
+  );
+}
+
+async function insertInitialPublicListing(
+  runner: QueryRunner,
+  schemaName: string,
+  courseId: string,
+  historyId: string,
+): Promise<void> {
+  await runner.query(
+    `INSERT INTO "${schemaName}".catalog_course_public_listings
+       (course_id, publication_history_id) VALUES ($1, $2)`,
     [courseId, historyId],
   );
 }
