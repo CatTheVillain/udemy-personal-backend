@@ -32,3 +32,42 @@ export class CatalogCommerceSnapshotUnavailableError extends Error {
     this.name = 'CatalogCommerceSnapshotUnavailableError';
   }
 }
+
+/** A persisted OrderItem's immutable Catalog revision identity. */
+export interface CommerceOrderRevisionLockHint {
+  readonly courseId: string;
+  readonly courseRevisionId: string;
+}
+
+export interface LockCatalogCommerceHistoricalOrderSnapshotsInput {
+  readonly orderItems: readonly CommerceOrderRevisionLockHint[];
+}
+
+/** Identity facts locked for the caller's outer transaction. */
+export interface LockedCatalogCommerceOrderSnapshot {
+  readonly courseId: string;
+  readonly courseRevisionId: string;
+}
+
+export interface CatalogHistoricalOrderSnapshotsLocked {
+  readonly kind: 'LOCKED';
+  readonly snapshots: readonly LockedCatalogCommerceOrderSnapshot[];
+}
+
+export class CatalogHistoricalOrderSnapshotInvariantError extends Error {
+  public readonly code = 'catalog_historical_order_snapshot_invariant';
+
+  public constructor() {
+    super('Catalog historical Order snapshot invariant failed.');
+    this.name = 'CatalogHistoricalOrderSnapshotInvariantError';
+  }
+}
+
+export class CatalogHistoricalOrderSnapshotUnavailableError extends Error {
+  public readonly code = 'catalog_historical_order_snapshot_unavailable';
+
+  public constructor() {
+    super('Catalog historical Order snapshot is unavailable.');
+    this.name = 'CatalogHistoricalOrderSnapshotUnavailableError';
+  }
+}
