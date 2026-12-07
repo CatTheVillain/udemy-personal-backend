@@ -22,6 +22,10 @@ import { CommercePersistenceError, CommerceTransactionQuery } from './commerce-t
 
 type UpdateResult<Row> = [Row[], number];
 
+interface PostgresClockRow {
+  readonly now: Date;
+}
+
 /** Manages Commerce outbox rows through the caller's active transaction manager. */
 export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEventRepositoryPort {
   private readonly sql: CommerceTransactionQuery;
@@ -88,12 +92,18 @@ export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEvent
     const event = await this.lock(input.eventId);
     if (event === null) return { kind: 'INVALID_STATE' };
     const at = parseCommerceInstant(input.deliveredAt);
-    const rejection = classify(event, input.ownerToken, input.expectedVersion, at);
+    const now = await this.databaseNow();
+    const rejection = classify(event, input.ownerToken, input.expectedVersion, at, now);
     if (rejection !== null) return rejection;
-    const updated = await this.sql.updateOne<CommerceOutboxEventRow>(
-      `UPDATE ${this.table()} SET state = 'DELIVERED', owner_token = NULL, lease_expires_at = NULL, delivered_at = $2, updated_at = $2, version = version + 1 WHERE id = $1 AND state = 'LEASED' AND owner_token = $3 AND version = $4 AND lease_expires_at > $2 AND version < $5 RETURNING *`,
-      [input.eventId, at, input.ownerToken, input.expectedVersion, POSTGRES_INTEGER_MAX],
+    if (event.version >= POSTGRES_INTEGER_MAX) throw new CommercePersistenceError();
+    const [rows, affected] = await this.sql.query<UpdateResult<CommerceOutboxEventRow>>(
+      `UPDATE ${this.table()} SET state = 'DELIVERED', owner_token = NULL, lease_expires_at = NULL, delivered_at = $2, updated_at = $2, version = version + 1 WHERE id = $1 AND state = 'LEASED' AND owner_token = $3 AND version = $4 AND lease_expires_at > clock_timestamp() RETURNING *`,
+      [input.eventId, at, input.ownerToken, input.expectedVersion],
     );
+    if (affected === 0 && rows.length === 0) return { kind: 'LEASE_EXPIRED' };
+    const updated = rows[0];
+    if (affected !== 1 || rows.length !== 1 || updated === undefined)
+      throw new CommercePersistenceError();
     return { kind: 'UPDATED', event: this.mapper.toRecord(updated) };
   }
 
@@ -102,14 +112,16 @@ export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEvent
     if (event === null) return { kind: 'INVALID_STATE' };
     const at = parseCommerceInstant(input.failedAt);
     const next = parseCommerceInstant(input.nextAttemptAt);
-    const rejection = classify(event, input.ownerToken, input.expectedVersion, at);
+    const now = await this.databaseNow();
+    const rejection = classify(event, input.ownerToken, input.expectedVersion, at, now);
     if (rejection !== null || next < at) return rejection ?? { kind: 'INVALID_STATE' };
+    if (event.version >= POSTGRES_INTEGER_MAX) throw new CommercePersistenceError();
     const attempts = event.attemptCount + 1;
     if (attempts > 3 || event.attemptCount === POSTGRES_INTEGER_MAX)
       throw new CommercePersistenceError();
     const terminal = attempts === 3 || input.terminalFailureCode !== null;
-    const updated = await this.sql.updateOne<CommerceOutboxEventRow>(
-      `UPDATE ${this.table()} SET state = $2, owner_token = NULL, lease_expires_at = NULL, attempt_count = $3, next_attempt_at = $4, permanent_failure_code = $5, last_failure_code = $6, updated_at = $7, version = version + 1 WHERE id = $1 AND state = 'LEASED' AND owner_token = $8 AND version = $9 AND lease_expires_at > $7 AND version < $10 RETURNING *`,
+    const [rows, affected] = await this.sql.query<UpdateResult<CommerceOutboxEventRow>>(
+      `UPDATE ${this.table()} SET state = $2, owner_token = NULL, lease_expires_at = NULL, attempt_count = $3, next_attempt_at = $4, permanent_failure_code = $5, last_failure_code = $6, updated_at = $7, version = version + 1 WHERE id = $1 AND state = 'LEASED' AND owner_token = $8 AND version = $9 AND lease_expires_at > clock_timestamp() RETURNING *`,
       [
         input.eventId,
         terminal ? 'TERMINAL_FAILED' : 'PENDING',
@@ -120,9 +132,12 @@ export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEvent
         at,
         input.ownerToken,
         input.expectedVersion,
-        POSTGRES_INTEGER_MAX,
       ],
     );
+    if (affected === 0 && rows.length === 0) return { kind: 'LEASE_EXPIRED' };
+    const updated = rows[0];
+    if (affected !== 1 || rows.length !== 1 || updated === undefined)
+      throw new CommercePersistenceError();
     return { kind: 'UPDATED', event: this.mapper.toRecord(updated) };
   }
 
@@ -152,6 +167,18 @@ export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEvent
     );
     return row === undefined ? null : this.mapper.toRecord(row);
   }
+
+  private async databaseNow(): Promise<Date> {
+    const [clock] = await this.sql.query<PostgresClockRow[]>('SELECT clock_timestamp() AS now', []);
+    if (
+      clock === undefined ||
+      !(clock.now instanceof Date) ||
+      !Number.isFinite(clock.now.getTime())
+    ) {
+      throw new CommercePersistenceError();
+    }
+    return clock.now;
+  }
 }
 
 type OutboxMarkRejection =
@@ -165,11 +192,16 @@ function classify(
   ownerToken: string,
   expectedVersion: number,
   at: Date,
+  now: Date,
 ): Nullable<OutboxMarkRejection> {
   if (event.state !== 'LEASED') return { kind: 'INVALID_STATE' };
   if (event.ownerToken === null || !sameUuid(event.ownerToken, ownerToken))
     return { kind: 'OWNER_TOKEN_MISMATCH' };
-  if (event.leaseExpiresAt === null || parseCommerceInstant(event.leaseExpiresAt) <= at)
+  if (
+    event.leaseExpiresAt === null ||
+    parseCommerceInstant(event.leaseExpiresAt) <= at ||
+    parseCommerceInstant(event.leaseExpiresAt) <= now
+  )
     return { kind: 'LEASE_EXPIRED' };
   if (parseCommerceInstant(event.updatedAt) > at) return { kind: 'INVALID_STATE' };
   if (event.version !== expectedVersion) return { kind: 'VERSION_MISMATCH' };

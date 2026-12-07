@@ -286,6 +286,12 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
     const failed = event(await createOrder());
     const expired = event(await createOrder());
     const ownerToken = randomUUID();
+    const [clock] = await database.source.query<{ readonly now: Date }[]>(
+      'SELECT clock_timestamp() AS now',
+    );
+    if (clock === undefined) throw new Error('Expected a PostgreSQL clock sample.');
+    const timeline = (offsetMilliseconds: number): string =>
+      new Date(new Date(clock.now).getTime() + 300_000 + offsetMilliseconds).toISOString();
     await database.source.transaction(async (manager) => {
       const repository = outbox(manager);
       await repository.insert({ event: failed });
@@ -294,8 +300,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
 
     const initialClaim = await database.source.transaction(async (manager) =>
       outbox(manager).claimDue({
-        now: '2026-12-07T14:00:00.000Z',
-        leaseUntil: '2026-12-07T14:01:00.000Z',
+        now: timeline(0),
+        leaseUntil: timeline(60_000),
         ownerToken,
         limit: 2,
       }),
@@ -309,8 +315,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
           eventId: failed.id,
           ownerToken,
           expectedVersion: failedClaim.version,
-          failedAt: '2026-12-07T14:00:30.000Z',
-          nextAttemptAt: '2026-12-07T14:00:31.000Z',
+          failedAt: timeline(30_000),
+          nextAttemptAt: timeline(31_000),
           terminalFailureCode: null,
           lastFailureCode: 'SYNTHETIC_FAILURE',
         }),
@@ -329,8 +335,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
 
     const secondClaim = await database.source.transaction(async (manager) =>
       outbox(manager).claimDue({
-        now: '2026-12-07T14:00:31.000Z',
-        leaseUntil: '2026-12-07T14:01:31.000Z',
+        now: timeline(31_000),
+        leaseUntil: timeline(91_000),
         ownerToken,
         limit: 1,
       }),
@@ -342,16 +348,16 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
         eventId: failed.id,
         ownerToken,
         expectedVersion: secondAttempt.version,
-        failedAt: '2026-12-07T14:00:32.000Z',
-        nextAttemptAt: '2026-12-07T14:00:42.000Z',
+        failedAt: timeline(32_000),
+        nextAttemptAt: timeline(42_000),
         terminalFailureCode: null,
         lastFailureCode: 'SYNTHETIC_FAILURE',
       });
     });
     const thirdClaim = await database.source.transaction(async (manager) =>
       outbox(manager).claimDue({
-        now: '2026-12-07T14:00:42.000Z',
-        leaseUntil: '2026-12-07T14:01:42.000Z',
+        now: timeline(42_000),
+        leaseUntil: timeline(102_000),
         ownerToken,
         limit: 1,
       }),
@@ -364,8 +370,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
           eventId: failed.id,
           ownerToken,
           expectedVersion: thirdAttempt.version,
-          failedAt: '2026-12-07T14:00:43.000Z',
-          nextAttemptAt: '2026-12-07T14:00:53.000Z',
+          failedAt: timeline(43_000),
+          nextAttemptAt: timeline(53_000),
           terminalFailureCode: null,
           lastFailureCode: 'SYNTHETIC_FAILURE',
         }),
@@ -378,7 +384,7 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
     await database.source.transaction(async (manager) => {
       await expect(
         outbox(manager).recoverExpiredLeases({
-          now: '2026-12-07T14:01:00.000Z',
+          now: timeline(60_000),
           limit: 1,
         }),
       ).resolves.toStrictEqual({ eventIds: [expired.id] });
@@ -599,6 +605,131 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
       ),
     ).resolves.toStrictEqual([{ state: 'LEASED', version: 2 }]);
   });
+
+  it.each(['delivered', 'failure'] as const)(
+    'rejects a %s mark when its lease expires while it waits for the row lock',
+    async (operation) => {
+      const record = event(await createOrder());
+      const ownerToken = randomUUID();
+      await database.source.transaction(async (manager) => {
+        await expect(outbox(manager).insert({ event: record })).resolves.toMatchObject({
+          kind: 'INSERTED',
+        });
+      });
+      const [clock] = await database.source.query<{ readonly now: Date }[]>(
+        'SELECT clock_timestamp() AS now',
+      );
+      if (clock === undefined) throw new Error('Expected a PostgreSQL clock sample.');
+      const claimNow = new Date(clock.now).toISOString();
+      const leaseUntil = new Date(new Date(claimNow).getTime() + 1_500).toISOString();
+      const claimed = await database.source.transaction(async (manager) =>
+        outbox(manager).claimDue({ now: claimNow, leaseUntil, ownerToken, limit: 100 }),
+      );
+      const attempt = claimed.events.find((candidate) => candidate.id === record.id);
+      if (attempt === undefined) throw new Error('Expected the event to be leased.');
+
+      const holder = database.source.createQueryRunner();
+      const contender = database.source.createQueryRunner();
+      try {
+        await holder.connect();
+        await contender.connect();
+        await holder.startTransaction('READ COMMITTED');
+        await contender.startTransaction('READ COMMITTED');
+        await holder.query("SET LOCAL statement_timeout = '12s'");
+        await contender.query("SET LOCAL statement_timeout = '12s'");
+        const holderPid = await backendPid(holder);
+        const contenderPid = await backendPid(contender);
+        await expect(
+          holder.query(
+            `SELECT id FROM "${database.schemaName}".commerce_outbox_events
+             WHERE id = $1 FOR UPDATE`,
+            [record.id],
+          ),
+        ).resolves.toStrictEqual([{ id: record.id }]);
+        const [markClock] = await database.source.query<{ readonly now: Date }[]>(
+          'SELECT clock_timestamp() AS now',
+        );
+        if (markClock === undefined) throw new Error('Expected a PostgreSQL mark clock sample.');
+        const markedAt = new Date(markClock.now).toISOString();
+        const result =
+          operation === 'delivered'
+            ? outbox(contender.manager).markDelivered({
+                eventId: record.id,
+                ownerToken,
+                expectedVersion: attempt.version,
+                deliveredAt: markedAt,
+              })
+            : outbox(contender.manager).markFailure({
+                eventId: record.id,
+                ownerToken,
+                expectedVersion: attempt.version,
+                failedAt: markedAt,
+                nextAttemptAt: new Date(new Date(markedAt).getTime() + 1_000).toISOString(),
+                terminalFailureCode: null,
+                lastFailureCode: 'SYNTHETIC_FAILURE',
+              });
+        await database.withFreshObserver(async (observer) => {
+          const deadline = Date.now() + 5_000;
+          while (Date.now() < deadline) {
+            const [activity] = await observer.manager.query<
+              {
+                readonly blockers: readonly number[];
+                readonly wait: string | null;
+              }[]
+            >(
+              `SELECT pg_blocking_pids(pid) AS blockers, wait_event_type AS wait
+               FROM pg_stat_activity WHERE pid = $1`,
+              [contenderPid],
+            );
+            if (activity?.wait === 'Lock' && activity.blockers.includes(holderPid)) break;
+            await delay(25);
+          }
+          const [activity] = await observer.manager.query<
+            {
+              readonly blockers: readonly number[];
+              readonly wait: string | null;
+            }[]
+          >(
+            `SELECT pg_blocking_pids(pid) AS blockers, wait_event_type AS wait
+             FROM pg_stat_activity WHERE pid = $1`,
+            [contenderPid],
+          );
+          expect(activity?.wait).toBe('Lock');
+          expect(activity?.blockers).toContain(holderPid);
+          while (Date.now() < deadline) {
+            const [leaseClock] = await observer.manager.query<{ readonly expired: boolean }[]>(
+              'SELECT clock_timestamp() >= $1 AS expired',
+              [leaseUntil],
+            );
+            if (leaseClock?.expired === true) return;
+            await delay(25);
+          }
+          throw new Error('Expected the PostgreSQL clock to pass the held lease expiry.');
+        });
+        await holder.commitTransaction();
+        await expect(result).resolves.toStrictEqual({ kind: 'LEASE_EXPIRED' });
+        await contender.commitTransaction();
+      } finally {
+        if (holder.isTransactionActive) await holder.rollbackTransaction();
+        if (contender.isTransactionActive) await contender.rollbackTransaction();
+        await Promise.all([holder.release(), contender.release()]);
+      }
+      await expect(
+        database.source.query(
+          `SELECT state, owner_token AS "ownerToken", lease_expires_at AS "leaseExpiresAt",
+                  version FROM "${database.schemaName}".commerce_outbox_events WHERE id = $1`,
+          [record.id],
+        ),
+      ).resolves.toStrictEqual([
+        {
+          state: 'LEASED',
+          ownerToken,
+          leaseExpiresAt: new Date(leaseUntil),
+          version: attempt.version,
+        },
+      ]);
+    },
+  );
 
   it('records one concurrent synthetic delivery after an observable unique-key wait', async () => {
     const record = event(await createOrder());
