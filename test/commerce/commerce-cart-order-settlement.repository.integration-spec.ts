@@ -280,16 +280,35 @@ describe('Commerce repository persistence on migrated PostgreSQL', () => {
         order: { ...order, status: 'CAPTURED', updatedAt: terminalAt, version: 2 },
       });
     });
-    await database.withFreshObserver(async (runner) => {
+    const lateLine = orderItem(order.id, unused, 5, 20);
+    let reachedInsertion = false;
+    const insertion = database.source.transaction(async (manager) => {
+      await lockPurchasablePair(manager, graph.account.actorId, unused);
+      const { orders, orderItems } = repositories(manager);
+      await expect(orders.findLocked({ orderId: order.id })).resolves.toStrictEqual({
+        ...order,
+        status: 'CAPTURED',
+        updatedAt: terminalAt,
+        version: 2,
+      });
+      reachedInsertion = true;
+      return orderItems.insert({ item: lateLine });
+    });
+    const [insertionResult] = await Promise.allSettled([insertion]);
+    const durableLines = await database.withFreshObserver(async (runner) => {
       await runner.startTransaction();
       try {
-        await expect(
-          repositories(runner.manager).orderItems.listLocked({ orderId: order.id }),
-        ).resolves.toStrictEqual(ordered);
+        return await repositories(runner.manager).orderItems.listLocked({ orderId: order.id });
       } finally {
         await runner.rollbackTransaction();
       }
     });
+    expect(reachedInsertion).toBe(true);
+    expect({
+      outcome: insertionResult.status === 'fulfilled' ? insertionResult.value.kind : 'rejected',
+      durableLines,
+    }).toStrictEqual({ outcome: 'rejected', durableLines: ordered });
+    await expectSafeCommerceError(insertion, 'CommercePersistenceError');
   });
 
   it('BCM001-P3-04 creates bound Attempt and Reservation and distinguishes duplicate, FK failure and missing lock', async () => {

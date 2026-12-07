@@ -408,10 +408,18 @@ it('upgrades a populated P2 schema through the configured migration CLI and boot
     await expect(graphSnapshot(prior, schema)).resolves.toStrictEqual(before);
     await expect(
       prior.query(
-        `INSERT INTO "${schema}".commerce_attempt_reservations SELECT * FROM "${schema}".commerce_attempt_reservations WHERE id = $1`,
-        [graph.reservationId],
+        `INSERT INTO "${schema}".commerce_attempt_reservations
+         (id, attempt_id, order_id, account_id, held_minor_units, state, reserved_at,
+          captured_at, released_at, expired_at, origin_receipt_id, version)
+         SELECT $1, attempt_id, order_id, account_id, held_minor_units, state, reserved_at,
+                captured_at, released_at, expired_at, origin_receipt_id, version
+         FROM "${schema}".commerce_attempt_reservations WHERE id = $2`,
+        [randomUUID(), graph.reservationId],
       ),
-    ).rejects.toMatchObject({ code: '23505' });
+    ).rejects.toMatchObject({
+      code: '23505',
+      constraint: 'uq_commerce_attempt_reservations_attempt',
+    });
     await expect(
       prior.query(
         `UPDATE "${schema}".commerce_funding_accounts SET available_minor_units = 81 WHERE id = $1`,

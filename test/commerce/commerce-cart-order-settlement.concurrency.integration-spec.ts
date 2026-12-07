@@ -48,6 +48,7 @@ interface TransactionPair {
   readonly observer: QueryRunner;
   readonly holderPid: number;
   readonly contenderPid: number;
+  trackContender<Result>(operation: Promise<Result>): Promise<Result>;
 }
 
 const terminalAt = '2026-11-04T12:55:00.000Z';
@@ -69,6 +70,13 @@ describe('Commerce transaction boundaries on migrated PostgreSQL', () => {
   ): Promise<void> {
     const holder = database.source.createQueryRunner();
     const contender = database.source.createQueryRunner();
+    const contenderSettlements: Promise<unknown>[] = [];
+    const failures: unknown[] = [];
+    function trackContender<Result>(operation: Promise<Result>): Promise<Result> {
+      // Observe rejection immediately, but still return the original promise to the test.
+      contenderSettlements.push(Promise.allSettled([operation]));
+      return operation;
+    }
     try {
       await holder.connect();
       await contender.connect();
@@ -84,19 +92,30 @@ describe('Commerce transaction boundaries on migrated PostgreSQL', () => {
       const contenderPid = await backendPid(contender);
       await database.withFreshObserver(async (observer) => {
         expect(new Set([holderPid, contenderPid, await backendPid(observer)]).size).toBe(3);
-        await action({ holder, contender, observer, holderPid, contenderPid });
-      });
-    } finally {
-      try {
-        if (holder.isTransactionActive) await holder.rollbackTransaction();
-      } finally {
         try {
-          if (contender.isTransactionActive) await contender.rollbackTransaction();
-        } finally {
-          await Promise.all([holder.release(), contender.release()]);
+          await action({ holder, contender, observer, holderPid, contenderPid, trackContender });
+        } catch (error) {
+          failures.push(error);
         }
+      });
+    } catch (error) {
+      failures.push(error);
+    } finally {
+      // A failed test can leave the contender blocked on the holder. Drain it before touching its runner.
+      if (holder.isTransactionActive) {
+        await holder.rollbackTransaction().catch((error: unknown) => failures.push(error));
       }
+      await Promise.all(contenderSettlements);
+      if (contender.isTransactionActive) {
+        await contender.rollbackTransaction().catch((error: unknown) => failures.push(error));
+      }
+      await Promise.all(
+        [holder, contender].map((runner) =>
+          runner.release().catch((error: unknown) => failures.push(error)),
+        ),
+      );
     }
+    if (failures.length > 0) throw failures[0];
   }
 
   function probe(runner: QueryRunner, row: RowTarget): Promise<unknown> {
@@ -131,12 +150,6 @@ describe('Commerce transaction boundaries on migrated PostgreSQL', () => {
     );
   }
 
-  function observe<Result>(operation: Promise<Result>): Promise<Result> {
-    // The original operation remains awaited after release; this also handles early rejection while polling.
-    void operation.catch(() => undefined);
-    return operation;
-  }
-
   it('BCM001-P3-02 converges concurrent first writers and locks the same committed winner without rewriting it', async () => {
     const actorId = randomUUID();
     await withTransactions(async (connection) => {
@@ -144,7 +157,9 @@ describe('Commerce transaction boundaries on migrated PostgreSQL', () => {
       const first = await repositories(holder.manager).carts.findOrCreateLocked({ actorId });
       const row = { name: 'commerce_carts', id: first.id } as const;
       await expect(rawRow(observer.manager, database, row.name, row.id)).resolves.toStrictEqual([]);
-      const second = observe(repositories(contender.manager).carts.findOrCreateLocked({ actorId }));
+      const second = connection.trackContender(
+        repositories(contender.manager).carts.findOrCreateLocked({ actorId }),
+      );
       await waitOn(connection, /insert\s+into[\s\S]*commerce_carts/i);
       await holder.commitTransaction();
       await expect(second).resolves.toStrictEqual(first);
@@ -160,6 +175,47 @@ describe('Commerce transaction boundaries on migrated PostgreSQL', () => {
       ).resolves.toStrictEqual([
         { ...first, createdAt: new Date(first.createdAt), updatedAt: new Date(first.updatedAt) },
       ]);
+    });
+  });
+
+  it('BCM001-P3-06 drains a blocked contender on early failure and rolls back both writers', async () => {
+    const actorId = randomUUID();
+    const courseId = randomUUID();
+    const holderFailure = new Error('Deliberate failure while the contender is blocked.');
+    const contenderFailure = new Error('Deliberate failure after the contender writes.');
+    let contenderWrote = false;
+    await expect(
+      withTransactions(async (connection) => {
+        const { holder, contender } = connection;
+        await repositories(holder.manager).carts.findOrCreateLocked({ actorId });
+        connection.trackContender(
+          (async () => {
+            const { carts, cartItems } = repositories(contender.manager);
+            const cart = await carts.findOrCreateLocked({ actorId });
+            await expect(cartItems.add({ cartId: cart.id, courseId })).resolves.toMatchObject({
+              kind: 'ADDED',
+            });
+            contenderWrote = true;
+            throw contenderFailure;
+          })(),
+        );
+        await waitOn(connection, /insert\s+into[\s\S]*commerce_carts/i);
+        throw holderFailure;
+      }),
+    ).rejects.toBe(holderFailure);
+    expect(contenderWrote).toBe(true);
+    await database.withFreshObserver(async (observer) => {
+      await expect(
+        observer.query(`SELECT id FROM ${table(database, 'commerce_carts')} WHERE actor_id = $1`, [
+          actorId,
+        ]),
+      ).resolves.toStrictEqual([]);
+      await expect(
+        observer.query(
+          `SELECT id FROM ${table(database, 'commerce_cart_items')} WHERE course_id = $1`,
+          [courseId],
+        ),
+      ).resolves.toStrictEqual([]);
     });
   });
 
@@ -189,7 +245,7 @@ describe('Commerce transaction boundaries on migrated PostgreSQL', () => {
         expect(await cartItems.listLocked({ cartId })).toHaveLength(populated ? 1 : 0);
         const clear = await carts.clear({ cartId, expectedVersion: 1 });
         expect(clear).toMatchObject({ kind: 'CLEARED', cart: { id: cartId, version: 2 } });
-        const waiting = observe(
+        const waiting = connection.trackContender(
           (async () => {
             const competitor = repositories(contender.manager);
             await expect(competitor.carts.lockCurrent({ actorId })).resolves.toMatchObject({
@@ -350,7 +406,7 @@ describe('Commerce transaction boundaries on migrated PostgreSQL', () => {
     await withTransactions(async (connections) => {
       const { holder, contender, observer } = connections;
       await lockTerminal(holder.manager);
-      const waiting = observe(
+      const waiting = connections.trackContender(
         (async () => {
           await lockTerminal(contender.manager);
           return transition(contender.manager, 'RELEASED');
