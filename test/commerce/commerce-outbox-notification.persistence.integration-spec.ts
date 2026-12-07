@@ -52,9 +52,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
     return { actorId: account.actorId, orderId: order.orderId };
   }
 
-  function event(order: PersistedOrder): CommerceOutboxEvent {
+  function event(order: PersistedOrder, now = '2026-12-07T14:00:00.000Z'): CommerceOutboxEvent {
     const id = randomUUID();
-    const now = '2026-12-07T14:00:00.000Z';
     return {
       id,
       orderId: order.orderId,
@@ -81,6 +80,18 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
       updatedAt: now,
       version: 1,
     };
+  }
+
+  async function databaseTimeline(
+    leadMilliseconds = 0,
+  ): Promise<(offsetMilliseconds: number) => string> {
+    const [clock] = await database.source.query<{ readonly now: Date }[]>(
+      'SELECT clock_timestamp() AS now',
+    );
+    if (clock === undefined) throw new Error('Expected a PostgreSQL clock sample.');
+    const origin = new Date(clock.now).getTime() + leadMilliseconds;
+    return (offsetMilliseconds: number): string =>
+      new Date(origin + offsetMilliseconds).toISOString();
   }
 
   function outbox(manager: EntityManager): TypeOrmCommerceOutboxEventRepository {
@@ -146,9 +157,10 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
   });
 
   it('persists, claims, fences and completes an event through transaction-bound repositories', async () => {
+    const timeline = await databaseTimeline(300_000);
     const record = {
-      ...event(await createOrder()),
-      nextAttemptAt: '2026-12-08T14:00:00.000Z',
+      ...event(await createOrder(), timeline(-1_000)),
+      nextAttemptAt: timeline(0),
     };
     const ownerToken = randomUUID();
     await database.source.transaction(async (manager) => {
@@ -164,8 +176,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
 
     const claimed = await database.source.transaction(async (manager) =>
       outbox(manager).claimDue({
-        now: '2026-12-08T14:00:00.000Z',
-        leaseUntil: '2026-12-08T14:01:00.000Z',
+        now: timeline(0),
+        leaseUntil: timeline(60_000),
         ownerToken,
         limit: 1,
       }),
@@ -178,7 +190,7 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
         id: record.id,
         state: 'LEASED',
         ownerToken,
-        leaseExpiresAt: '2026-12-08T14:01:00.000Z',
+        leaseExpiresAt: timeline(60_000),
         version: 2,
       }),
     );
@@ -190,7 +202,7 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
           eventId: record.id,
           ownerToken: randomUUID(),
           expectedVersion: claimedEvent.version,
-          deliveredAt: '2026-12-08T14:00:30.000Z',
+          deliveredAt: timeline(30_000),
         }),
       ).resolves.toStrictEqual({ kind: 'OWNER_TOKEN_MISMATCH' });
       await expect(
@@ -198,7 +210,7 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
           eventId: record.id,
           ownerToken,
           expectedVersion: claimedEvent.version,
-          deliveredAt: '2026-12-08T14:01:00.000Z',
+          deliveredAt: timeline(60_000),
         }),
       ).resolves.toStrictEqual({ kind: 'LEASE_EXPIRED' });
       await expect(
@@ -206,7 +218,7 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
           eventId: record.id,
           ownerToken,
           expectedVersion: 1,
-          deliveredAt: '2026-12-08T14:00:30.000Z',
+          deliveredAt: timeline(30_000),
         }),
       ).resolves.toStrictEqual({ kind: 'VERSION_MISMATCH' });
       await expect(
@@ -214,7 +226,7 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
           eventId: record.id,
           ownerToken: ownerToken.toUpperCase(),
           expectedVersion: claimedEvent.version,
-          deliveredAt: '2026-12-08T14:00:30.000Z',
+          deliveredAt: timeline(30_000),
         }),
       ).resolves.toEqual({
         kind: 'UPDATED',
@@ -222,7 +234,7 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
           state: 'DELIVERED',
           ownerToken: null,
           leaseExpiresAt: null,
-          deliveredAt: '2026-12-08T14:00:30.000Z',
+          deliveredAt: timeline(30_000),
           version: 3,
         }),
       });
@@ -231,7 +243,7 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
           eventId: record.id,
           ownerToken,
           expectedVersion: 3,
-          deliveredAt: '2026-12-08T14:00:31.000Z',
+          deliveredAt: timeline(31_000),
         }),
       ).resolves.toStrictEqual({ kind: 'INVALID_STATE' });
     });
@@ -283,15 +295,10 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
   });
 
   it('increments failure attempts and releases expired leases without changing attempt history', async () => {
-    const failed = event(await createOrder());
-    const expired = event(await createOrder());
     const ownerToken = randomUUID();
-    const [clock] = await database.source.query<{ readonly now: Date }[]>(
-      'SELECT clock_timestamp() AS now',
-    );
-    if (clock === undefined) throw new Error('Expected a PostgreSQL clock sample.');
-    const timeline = (offsetMilliseconds: number): string =>
-      new Date(new Date(clock.now).getTime() + 300_000 + offsetMilliseconds).toISOString();
+    const timeline = await databaseTimeline(300_000);
+    const failed = event(await createOrder(), timeline(-1_000));
+    const expired = event(await createOrder(), timeline(-1_000));
     await database.source.transaction(async (manager) => {
       const repository = outbox(manager);
       await repository.insert({ event: failed });
@@ -402,9 +409,10 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
   });
 
   it('terminalizes a permanent first failure and excludes it from later due claims', async () => {
+    const timeline = await databaseTimeline(300_000);
     const record = {
-      ...event(await createOrder()),
-      nextAttemptAt: '2027-01-01T00:00:00.000Z',
+      ...event(await createOrder(), timeline(-1_000)),
+      nextAttemptAt: timeline(0),
     };
     const ownerToken = randomUUID();
     await database.source.transaction(async (manager) => {
@@ -414,8 +422,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
     });
     const claimed = await database.source.transaction(async (manager) =>
       outbox(manager).claimDue({
-        now: '2027-01-01T00:00:00.000Z',
-        leaseUntil: '2027-01-01T00:01:00.000Z',
+        now: timeline(0),
+        leaseUntil: timeline(60_000),
         ownerToken,
         limit: 100,
       }),
@@ -429,8 +437,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
           eventId: record.id,
           ownerToken,
           expectedVersion: attempt.version,
-          failedAt: '2027-01-01T00:00:30.000Z',
-          nextAttemptAt: '2027-01-01T00:01:30.000Z',
+          failedAt: timeline(30_000),
+          nextAttemptAt: timeline(90_000),
           terminalFailureCode: 'SYNTHETIC_PERMANENT',
           lastFailureCode: 'SYNTHETIC_PERMANENT',
         }),
@@ -448,8 +456,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
     });
     const later = await database.source.transaction(async (manager) =>
       outbox(manager).claimDue({
-        now: '2027-01-01T00:02:00.000Z',
-        leaseUntil: '2027-01-01T00:03:00.000Z',
+        now: timeline(120_000),
+        leaseUntil: timeline(180_000),
         ownerToken: randomUUID(),
         limit: 100,
       }),
@@ -558,9 +566,10 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
   });
 
   it('uses separate transaction connections so only one claimant acquires a locked due event', async () => {
+    const timeline = await databaseTimeline();
     const record = {
-      ...event(await createOrder()),
-      nextAttemptAt: '2026-12-06T14:00:00.000Z',
+      ...event(await createOrder(), timeline(-1_000)),
+      nextAttemptAt: timeline(0),
     };
     await database.source.transaction(async (manager) => {
       await outbox(manager).insert({ event: record });
@@ -570,8 +579,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
     await first.startTransaction();
     try {
       const firstClaim = await outbox(first.manager).claimDue({
-        now: '2026-12-06T14:00:00.000Z',
-        leaseUntil: '2026-12-06T14:01:00.000Z',
+        now: timeline(0),
+        leaseUntil: timeline(60_000),
         ownerToken: randomUUID(),
         limit: 1,
       });
@@ -580,8 +589,8 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
         await observer.startTransaction();
         try {
           const result = await outbox(observer.manager).claimDue({
-            now: '2026-12-06T14:00:00.000Z',
-            leaseUntil: '2026-12-06T14:01:00.000Z',
+            now: timeline(0),
+            leaseUntil: timeline(60_000),
             ownerToken: randomUUID(),
             limit: 1,
           });
@@ -609,19 +618,17 @@ describe('Commerce outbox storage on migrated PostgreSQL', () => {
   it.each(['delivered', 'failure'] as const)(
     'rejects a %s mark when its lease expires while it waits for the row lock',
     async (operation) => {
-      const record = event(await createOrder());
       const ownerToken = randomUUID();
+      const eventTimeline = await databaseTimeline();
+      const record = event(await createOrder(), eventTimeline(-1_000));
       await database.source.transaction(async (manager) => {
         await expect(outbox(manager).insert({ event: record })).resolves.toMatchObject({
           kind: 'INSERTED',
         });
       });
-      const [clock] = await database.source.query<{ readonly now: Date }[]>(
-        'SELECT clock_timestamp() AS now',
-      );
-      if (clock === undefined) throw new Error('Expected a PostgreSQL clock sample.');
-      const claimNow = new Date(clock.now).toISOString();
-      const leaseUntil = new Date(new Date(claimNow).getTime() + 1_500).toISOString();
+      const claimTimeline = await databaseTimeline();
+      const claimNow = claimTimeline(0);
+      const leaseUntil = claimTimeline(1_500);
       const claimed = await database.source.transaction(async (manager) =>
         outbox(manager).claimDue({ now: claimNow, leaseUntil, ownerToken, limit: 100 }),
       );
