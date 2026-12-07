@@ -1,0 +1,156 @@
+import type { EntityManager } from 'typeorm';
+
+import type { Nullable } from '#shared/types/absence.types';
+import type {
+  CommerceReceiptRepositoryPort,
+  RepoAdmitReceiptInput,
+  RepoAdmitReceiptResult,
+  RepoCompleteReceiptInput,
+  RepoCompleteReceiptResult,
+  RepoFindReceiptInput,
+} from '../../../application/interfaces/commerce-receipt.repository.port';
+import type { CommerceReceipt, Uuid } from '../../../domain/commerce-receipt.types';
+import type { CommerceReceiptRow } from '../entities/commerce-receipt.entity';
+import {
+  CommerceReceiptInvariantError,
+  CommerceReceiptPersistenceMapper,
+} from '../mappers/commerce-receipt.persistence-mapper';
+
+/** A persistence failure safe to propagate to the owner of the transaction. */
+export class CommerceReceiptPersistenceError extends Error {
+  public constructor(message = 'Commerce receipt persistence failed.') {
+    super(message);
+    this.name = 'CommerceReceiptPersistenceError';
+  }
+}
+
+/** Manages receipt rows in an existing caller-owned PostgreSQL READ COMMITTED transaction. */
+export class TypeOrmCommerceReceiptRepository implements CommerceReceiptRepositoryPort {
+  public constructor(
+    private readonly manager: EntityManager,
+    private readonly mapper: CommerceReceiptPersistenceMapper = new CommerceReceiptPersistenceMapper(),
+  ) {}
+
+  public async admit(input: RepoAdmitReceiptInput): Promise<RepoAdmitReceiptResult> {
+    const table = this.transactionTable();
+    if (input.receipt.state !== 'PENDING') throw new CommerceReceiptInvariantError();
+    const row = this.mapper.toRow(input.receipt);
+    const [inserted] = await this.query<CommerceReceiptRow[]>(
+      `INSERT INTO ${table}
+        (id, actor_id, idempotency_key, operation, request_fingerprint, state,
+         frozen_payload_json, created_at, completed_at, version)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+       RETURNING *`,
+      [
+        row.id,
+        row.actor_id,
+        row.idempotency_key,
+        row.operation,
+        row.request_fingerprint,
+        row.state,
+        row.frozen_payload_json,
+        row.created_at,
+        row.completed_at,
+        row.version,
+      ],
+    );
+    if (inserted !== undefined)
+      return { kind: 'INSERTED', receipt: this.mapper.toRecord(inserted) };
+
+    // Under READ COMMITTED this separate statement sees the winner that committed past the conflict.
+    const [locked] = await this.query<CommerceReceiptRow[]>(
+      `SELECT * FROM ${table} WHERE actor_id = $1 AND idempotency_key = $2 FOR UPDATE`,
+      [row.actor_id, row.idempotency_key],
+    );
+    if (
+      locked === undefined ||
+      locked.actor_id !== row.actor_id.toLowerCase() ||
+      locked.idempotency_key !== row.idempotency_key
+    ) {
+      throw new CommerceReceiptInvariantError();
+    }
+    if (
+      locked.operation !== row.operation ||
+      locked.request_fingerprint !== row.request_fingerprint
+    ) {
+      return { kind: 'MISMATCH' };
+    }
+    const receipt = this.mapper.toRecord(locked);
+    return receipt.state === 'COMPLETED'
+      ? { kind: 'EXACT_REPLAY', receipt }
+      : { kind: 'PENDING_BUSY' };
+  }
+
+  public async complete(input: RepoCompleteReceiptInput): Promise<RepoCompleteReceiptResult> {
+    const table = this.transactionTable();
+    try {
+      const receipt = await this.lockById(table, input.receiptId);
+      if (receipt === null) return { kind: 'MISSING' };
+      if (receipt.state !== 'PENDING' || receipt.version !== input.expectedVersion) {
+        return { kind: 'VERSION_MISMATCH' };
+      }
+      const row = this.mapper.toRow({
+        ...receipt,
+        state: 'COMPLETED',
+        frozenPayload: input.payload,
+        completedAt: input.completedAt,
+        version: receipt.version + 1,
+      });
+      const [rows] = await this.query<ReceiptUpdateResult>(
+        `UPDATE ${table}
+         SET state = 'COMPLETED', frozen_payload_json = $2, completed_at = $3, version = $4
+         WHERE id = $1 AND state = 'PENDING' AND version = $5
+         RETURNING *`,
+        [row.id, row.frozen_payload_json, row.completed_at, row.version, input.expectedVersion],
+      );
+      const completed = rows[0];
+      if (completed === undefined) return { kind: 'VERSION_MISMATCH' };
+      return { kind: 'COMPLETED', receipt: this.mapper.toRecord(completed) };
+    } catch (error: unknown) {
+      if (error instanceof CommerceReceiptInvariantError) return { kind: 'INVARIANT_CORRUPT' };
+      throw error;
+    }
+  }
+
+  public async findLocked(input: RepoFindReceiptInput): Promise<Nullable<CommerceReceipt>> {
+    return this.lockById(this.transactionTable(), input.receiptId);
+  }
+
+  private async lockById(table: string, id: Uuid): Promise<Nullable<CommerceReceipt>> {
+    const [row] = await this.query<CommerceReceiptRow[]>(
+      `SELECT * FROM ${table} WHERE id = $1 FOR UPDATE`,
+      [id],
+    );
+    return row === undefined ? null : this.mapper.toRecord(row);
+  }
+
+  private transactionTable(): string {
+    const runner = this.manager.queryRunner;
+    if (runner === undefined || runner.isReleased || !runner.isTransactionActive) {
+      throw new CommerceReceiptPersistenceError(
+        'Commerce receipt persistence requires an active transaction manager.',
+      );
+    }
+
+    const options = this.manager.connection.options;
+    if (options.type !== 'postgres' || options.schema === undefined) {
+      throw new CommerceReceiptPersistenceError(
+        'Commerce receipt persistence requires a PostgreSQL schema.',
+      );
+    }
+    return `"${options.schema.replaceAll('"', '""')}"."commerce_receipts"`;
+  }
+
+  private async query<T>(sql: string, parameters: unknown[]): Promise<T> {
+    try {
+      return await this.manager.query<T>(sql, parameters);
+    } catch {
+      // The actor/key conflict is handled by INSERT itself. Other failures abort the caller's work.
+      throw new CommerceReceiptPersistenceError();
+    }
+  }
+}
+
+/** TypeORM's PostgreSQL raw UPDATE result is [returned rows, affected rows]. */
+type ReceiptUpdateResult = [CommerceReceiptRow[], number];
