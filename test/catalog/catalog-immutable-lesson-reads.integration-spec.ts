@@ -17,9 +17,8 @@ import {
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import { configureApplication } from '../../src/main';
 import { TypeOrmCatalogAuthoringRepository } from '../../src/modules/catalog/infrastructure/persistence/repositories/typeorm-catalog-authoring.repository';
+import { TypeOrmCatalogImmutableLessonReadFactory } from '../../src/modules/catalog/infrastructure/persistence/typeorm-catalog-immutable-lesson-read.factory';
 import { TypeOrmCatalogLearningCourseLockRepository } from '../../src/modules/catalog/infrastructure/persistence/repositories/typeorm-catalog-learning-course-lock.repository';
-import { TypeOrmImmutableContentProvenanceRepository } from '../../src/modules/catalog/infrastructure/persistence/repositories/typeorm-immutable-content-provenance.repository';
-import { TypeOrmStableLessonMembershipRepository } from '../../src/modules/catalog/infrastructure/persistence/repositories/typeorm-stable-lesson-membership.repository';
 import {
   createIsolatedPostgresDatabaseOptions,
   createIsolatedPostgresEnvironment,
@@ -187,11 +186,13 @@ describe('Catalog immutable lesson read ports', () => {
 
   it('reads sealed DRAFT provenance through the caller transaction without a live lifecycle lookup', async () => {
     const actorId = await insertFixtureActor(source, plan.schemaName);
+    const moderatorId = await insertFixtureActor(source, plan.schemaName);
     const runner = source.createQueryRunner();
     await runner.connect();
     await runner.startTransaction();
     try {
-      const created = await new TypeOrmCatalogAuthoringRepository(runner.manager).createInitial({
+      const authoring = new TypeOrmCatalogAuthoringRepository(runner.manager);
+      const created = await authoring.createInitial({
         actorId,
         snapshot: {
           title: 'Unpublished immutable provenance',
@@ -210,23 +211,64 @@ describe('Catalog immutable lesson read ports', () => {
         plan.schemaName,
         created.currentInitialCandidateId,
       );
-      const scoped = new TypeOrmImmutableContentProvenanceRepository(runner.manager);
-      const scopedMembership = new TypeOrmStableLessonMembershipRepository(runner.manager);
-      const modulePort = app.get<ImmutableContentProvenancePort>(IMMUTABLE_CONTENT_PROVENANCE_PORT);
+      const scoped = TypeOrmCatalogImmutableLessonReadFactory.withManager(runner.manager);
+      const moduleProvenance = app.get<ImmutableContentProvenancePort>(
+        IMMUTABLE_CONTENT_PROVENANCE_PORT,
+      );
+      const moduleMembership = app.get<StableLessonMembershipPort>(STABLE_LESSON_MEMBERSHIP_PORT);
 
       await expect(
-        scoped.resolve({ revisionId: created.currentInitialCandidateId, stableLessonId }),
+        scoped.provenance.resolve({
+          revisionId: created.currentInitialCandidateId,
+          stableLessonId,
+        }),
       ).resolves.toEqual({ contentProvenanceId: 'draft-opaque-reference' });
       await expect(
-        scopedMembership.resolve({
+        scoped.membership.resolve({
           acquiredRevisionId: created.currentInitialCandidateId,
           effectiveRevisionId: created.currentInitialCandidateId,
           stableLessonId,
         }),
       ).resolves.toEqual({ member: false });
       await expect(
-        modulePort.resolve({ revisionId: created.currentInitialCandidateId, stableLessonId }),
+        moduleProvenance.resolve({ revisionId: created.currentInitialCandidateId, stableLessonId }),
       ).resolves.toEqual({ contentProvenanceId: null });
+      const submitted = await authoring.submitInitial({
+        actorId,
+        courseId: created.courseId,
+        revisionId: created.currentInitialCandidateId,
+      });
+      if (submitted.kind !== 'submitted') throw new Error('Expected submitted initial candidate.');
+      const reviewed = await authoring.reviewInitial({
+        actorId: moderatorId,
+        courseId: created.courseId,
+        revisionId: created.currentInitialCandidateId,
+        decision: 'ACCEPT',
+        resolvedClassification: null,
+        reason: null,
+      });
+      if (reviewed.kind !== 'reviewed') throw new Error('Expected accepted initial candidate.');
+      const published = await authoring.publishInitial({
+        actorId: moderatorId,
+        courseId: created.courseId,
+        revisionId: created.currentInitialCandidateId,
+        expectedCourseVersion: 0,
+      });
+      if (published.kind !== 'published') throw new Error('Expected published initial revision.');
+      await expect(
+        scoped.membership.resolve({
+          acquiredRevisionId: created.currentInitialCandidateId,
+          effectiveRevisionId: created.currentInitialCandidateId,
+          stableLessonId,
+        }),
+      ).resolves.toEqual({ member: true });
+      await expect(
+        moduleMembership.resolve({
+          acquiredRevisionId: created.currentInitialCandidateId,
+          effectiveRevisionId: created.currentInitialCandidateId,
+          stableLessonId,
+        }),
+      ).resolves.toEqual({ member: false });
       const independent = source.createQueryRunner();
       await independent.connect();
       await independent.startTransaction();
