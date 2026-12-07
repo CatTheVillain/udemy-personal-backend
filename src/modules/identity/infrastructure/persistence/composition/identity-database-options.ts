@@ -16,11 +16,13 @@ import { CoursePublicListingEntity } from '../../../../catalog/infrastructure/pe
 import { CoursePublicVisibilityEventAffectedLessonEntity } from '../../../../catalog/infrastructure/persistence/entities/course-public-visibility-event-affected-lesson.entity';
 import { CoursePublicVisibilityEventEntity } from '../../../../catalog/infrastructure/persistence/entities/course-public-visibility-event.entity';
 import { CoursePublicVisibilityStateEntity } from '../../../../catalog/infrastructure/persistence/entities/course-public-visibility-state.entity';
+import { CommerceReceiptEntity } from '../../../../commerce/infrastructure/persistence/entities/commerce-receipt.entity';
 import { AddCatalogInitialAuthoring1760918400000 } from '../../../../../migrations/1760918400000-add-catalog-initial-authoring';
 import { AddCatalogInitialModerationPublication1761004800000 } from '../../../../../migrations/1761004800000-add-catalog-initial-moderation-publication';
 import { AddCatalogInitialPublicListing1761091200000 } from '../../../../../migrations/1761091200000-add-catalog-initial-public-listing';
 import { AddCatalogPublicVisibility1761177600000 } from '../../../../../migrations/1761177600000-add-catalog-public-visibility';
 import { AddCatalogLaterRevisionPublicationHistory1761264000000 } from '../../../../../migrations/1761264000000-add-catalog-later-revision-publication-history';
+import { AddCommerceReceipts1761350400000 } from '../../../../../migrations/1761350400000-add-commerce-receipts';
 import { AddIdentityAccessAdministration1760832000000 } from '../../../../../migrations/1760832000000-add-identity-access-administration';
 import { InitialIdentityPersistence1760194800000 } from '../../../../../migrations/1760194800000-initial-identity-persistence';
 import { AddIdentityPersistenceInvariants1760194800001 } from '../../../../../migrations/1760194800001-add-identity-persistence-invariants';
@@ -67,6 +69,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       CoursePublicVisibilityStateEntity,
       CoursePublicVisibilityEventEntity,
       CoursePublicVisibilityEventAffectedLessonEntity,
+      CommerceReceiptEntity,
     ],
     migrations: [
       InitialIdentityPersistence1760194800000,
@@ -80,6 +83,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddCatalogInitialPublicListing1761091200000,
       AddCatalogPublicVisibility1761177600000,
       AddCatalogLaterRevisionPublicationHistory1761264000000,
+      AddCommerceReceipts1761350400000,
     ],
   };
 }
