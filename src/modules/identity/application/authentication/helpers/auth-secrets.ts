@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
+import { IDENTITY_OPAQUE_TOKEN_PATTERN } from '#shared/validation/identity-input.validation';
+
 const OPAQUE_TOKEN_BYTES = 32;
 
 export function createOpaqueIdentityToken(): string {
@@ -11,5 +13,5 @@ export function sha256Hex(value: string): string {
 }
 
 export function isOpaqueIdentityToken(value: string): boolean {
-  return /^[A-Za-z0-9_-]{43}$/.test(value);
+  return IDENTITY_OPAQUE_TOKEN_PATTERN.test(value);
 }

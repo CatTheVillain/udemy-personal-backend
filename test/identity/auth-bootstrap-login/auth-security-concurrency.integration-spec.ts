@@ -98,6 +98,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
       });
       const runner = observer.createQueryRunner();
       const userRead = jest.spyOn(TypeOrmUserRepository.prototype, 'findByNormalizedEmail');
+      const loginUserAccess = observeLoginUserAccess();
       const userInsert = jest.spyOn(TypeOrmUserRepository.prototype, 'insertIfAbsent');
       const legacyUserInsert = jest.spyOn(TypeOrmUserRepository.prototype, 'insert');
       const hash = jest.spyOn(ScryptPasswordHasher.prototype, 'hash');
@@ -144,6 +145,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
         expect(stored.state).toBe('pre_auth');
         expect(stored.revokedAt).toBeNull();
         expect(userRead).not.toHaveBeenCalled();
+        loginUserAccess.expectNone();
         expect(userInsert).not.toHaveBeenCalled();
         expect(legacyUserInsert).not.toHaveBeenCalled();
         expect(hash).not.toHaveBeenCalled();
@@ -162,6 +164,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
         }
       } finally {
         userRead.mockRestore();
+        loginUserAccess.restore();
         userInsert.mockRestore();
         legacyUserInsert.mockRestore();
         hash.mockRestore();
@@ -811,6 +814,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
       const clock = app.get<IdentityClock>(IDENTITY_CLOCK);
       const clockSpy = jest.spyOn(clock, 'now').mockImplementation(() => currentNow);
       const userRead = jest.spyOn(TypeOrmUserRepository.prototype, 'findByNormalizedEmail');
+      const loginUserAccess = observeLoginUserAccess();
       const userInsert = jest.spyOn(TypeOrmUserRepository.prototype, 'insertIfAbsent');
       const legacyUserInsert = jest.spyOn(TypeOrmUserRepository.prototype, 'insert');
       const hash = jest.spyOn(ScryptPasswordHasher.prototype, 'hash');
@@ -855,6 +859,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
           revokedAt: null,
         });
         expect(userRead).not.toHaveBeenCalled();
+        loginUserAccess.expectNone();
         expect(userInsert).not.toHaveBeenCalled();
         expect(legacyUserInsert).not.toHaveBeenCalled();
         expect(hash).not.toHaveBeenCalled();
@@ -866,6 +871,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
       } finally {
         clockSpy.mockRestore();
         userRead.mockRestore();
+        loginUserAccess.restore();
         userInsert.mockRestore();
         legacyUserInsert.mockRestore();
         hash.mockRestore();
@@ -1026,6 +1032,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
       const verify = jest.spyOn(ScryptPasswordHasher.prototype, 'verify');
       const dummy = jest.spyOn(ScryptPasswordHasher.prototype, 'verifyDummy');
       const userRead = jest.spyOn(TypeOrmUserRepository.prototype, 'findByNormalizedEmail');
+      const loginUserAccess = observeLoginUserAccess();
       const userInsert = jest.spyOn(TypeOrmUserRepository.prototype, 'insertIfAbsent');
       const legacyUserInsert = jest.spyOn(TypeOrmUserRepository.prototype, 'insert');
       const registration = jest.spyOn(
@@ -1084,6 +1091,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
         expect(verify).not.toHaveBeenCalled();
         expect(dummy).not.toHaveBeenCalled();
         expect(userRead).not.toHaveBeenCalled();
+        loginUserAccess.expectNone();
         expect(userInsert).not.toHaveBeenCalled();
         expect(legacyUserInsert).not.toHaveBeenCalled();
         expect(registration).not.toHaveBeenCalled();
@@ -1095,6 +1103,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
         verify.mockRestore();
         dummy.mockRestore();
         userRead.mockRestore();
+        loginUserAccess.restore();
         userInsert.mockRestore();
         legacyUserInsert.mockRestore();
         registration.mockRestore();
@@ -1110,6 +1119,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
     async (endpoint) => {
       const bootstrap = await bootstrapCsrf(app);
       const userRead = jest.spyOn(TypeOrmUserRepository.prototype, 'findByNormalizedEmail');
+      const loginUserAccess = observeLoginUserAccess();
       const userInsert = jest.spyOn(TypeOrmUserRepository.prototype, 'insertIfAbsent');
       const legacyUserInsert = jest.spyOn(TypeOrmUserRepository.prototype, 'insert');
       const hash = jest.spyOn(ScryptPasswordHasher.prototype, 'hash');
@@ -1139,6 +1149,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
           })
           .expect(400);
         expect(userRead).not.toHaveBeenCalled();
+        loginUserAccess.expectNone();
         expect(userInsert).not.toHaveBeenCalled();
         expect(legacyUserInsert).not.toHaveBeenCalled();
         expect(hash).not.toHaveBeenCalled();
@@ -1150,6 +1161,7 @@ describe('Identity stale-CSRF transaction recheck', () => {
         expect(loginReset).not.toHaveBeenCalled();
       } finally {
         userRead.mockRestore();
+        loginUserAccess.restore();
         userInsert.mockRestore();
         legacyUserInsert.mockRestore();
         hash.mockRestore();
@@ -1162,6 +1174,24 @@ describe('Identity stale-CSRF transaction recheck', () => {
       }
     },
   );
+
+  it('observes the current user lookup and locked read on an ordinary allowed login', async () => {
+    const email = `login-observer-${randomBytes(8).toString('hex')}@example.test`;
+    await registerAccount(app, email);
+    const user = await observer.getRepository(UserEntity).findOneByOrFail({
+      normalizedEmail: email,
+    });
+    const bootstrap = await bootstrapCsrf(app);
+    const userAccess = observeLoginUserAccess();
+    try {
+      const response = await loginRequest(app, bootstrap, email, PASSWORD);
+      expect(response.status).toBe(200);
+      expect(readRawSetCookie(response)).toContain('__Host-session=');
+      userAccess.expectLogin(email, user.id);
+    } finally {
+      userAccess.restore();
+    }
+  });
 
   it.each([
     {
@@ -1655,6 +1685,31 @@ function loginRequest(
     .set('X-CSRF-Token', bootstrap.csrfToken)
     .send({ email, password })
     .then((response) => response);
+}
+
+interface LoginUserAccessProbe {
+  expectNone(): void;
+  expectLogin(email: string, userId: string): void;
+  restore(): void;
+}
+
+function observeLoginUserAccess(): LoginUserAccessProbe {
+  const lookup = jest.spyOn(TypeOrmUserRepository.prototype, 'findIdByNormalizedEmail');
+  const lockedRead = jest.spyOn(TypeOrmUserRepository.prototype, 'findLockedByIds');
+  return {
+    expectNone(): void {
+      expect(lookup).not.toHaveBeenCalled();
+      expect(lockedRead).not.toHaveBeenCalled();
+    },
+    expectLogin(email, userId): void {
+      expect(lookup).toHaveBeenCalledWith(email);
+      expect(lockedRead).toHaveBeenCalledWith([userId]);
+    },
+    restore(): void {
+      lookup.mockRestore();
+      lockedRead.mockRestore();
+    },
+  };
 }
 
 async function waitForWaitingTransactions(

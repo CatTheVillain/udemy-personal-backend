@@ -5,6 +5,8 @@ import {
   registerDecorator,
 } from 'class-validator';
 
+export const IDENTITY_OPAQUE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
 const ASCII_SPACE = 0x20;
 const ASCII_MAXIMUM = 0x7f;
 const MAXIMUM_EMAIL_LENGTH = 254;

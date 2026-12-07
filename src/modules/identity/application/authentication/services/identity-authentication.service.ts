@@ -294,7 +294,10 @@ export class IdentityAuthenticationService {
         if (throttle.failureCount >= LOGIN_FAILURE_LIMIT) {
           return toDurableThrottleRejection(throttle.expiresAt, now);
         }
-        const user = await scope.users.findByNormalizedEmail(canonicalEmail);
+        const userId = await scope.users.findIdByNormalizedEmail(canonicalEmail);
+        // Password reset takes the same user lock before changing the hash or revoking sessions.
+        const user =
+          userId === null ? null : ((await scope.users.findLockedByIds([userId]))[0] ?? null);
         const passwordWork = this.passwordWorkLimiter.tryStart(passwordWorkSourceKey);
         if (passwordWork.kind !== 'started') return passwordWork;
         let verified: boolean;

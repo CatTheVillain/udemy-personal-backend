@@ -6,6 +6,9 @@ import { AccessChangeEntity } from '../entities/access-change.entity';
 import { AccessCommandReceiptEntity } from '../entities/access-command-receipt.entity';
 import { LoginThrottleEntity } from '../entities/login-throttle.entity';
 import { RegistrationThrottleEntity } from '../entities/registration-throttle.entity';
+import { PasswordResetDeliveryIntentEntity } from '../entities/password-reset-delivery-intent.entity';
+import { PasswordResetThrottleEntity } from '../entities/password-reset-throttle.entity';
+import { PasswordResetTokenEntity } from '../entities/password-reset-token.entity';
 import { SessionEntity } from '../entities/session.entity';
 import { UserEntity } from '../entities/user.entity';
 import { CourseEntity } from '../../../../catalog/infrastructure/persistence/entities/course.entity';
@@ -41,6 +44,7 @@ import { AddIdentityPersistenceInvariants1760194800001 } from '../../../../../mi
 import { AddIdentityThrottleKeyOwners1760270400000 } from '../../../../../migrations/1760270400000-add-identity-throttle-key-owners';
 import { AddIdentityBootstrapRetentionIndex1760356800000 } from '../../../../../migrations/1760356800000-add-identity-bootstrap-retention-index';
 import { AddIdentityThrottleRetentionIndexes1760443200000 } from '../../../../../migrations/1760443200000-add-identity-throttle-retention-indexes';
+import { AddIdentityPasswordRecovery1761696000000 } from '../../../../../migrations/1761696000000-add-identity-password-recovery';
 
 const POSTGRES_IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
 
@@ -70,6 +74,9 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       SessionEntity,
       RegistrationThrottleEntity,
       LoginThrottleEntity,
+      PasswordResetTokenEntity,
+      PasswordResetDeliveryIntentEntity,
+      PasswordResetThrottleEntity,
       AccessCapabilityEntity,
       AccessChangeEntity,
       AccessCommandReceiptEntity,
@@ -108,6 +115,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddCommerceFundingLedger1761436800000,
       AddCommerceCartAndOrderItems1761523200000,
       AddCommerceOutboxNotificationDelivery1761609600000,
+      AddIdentityPasswordRecovery1761696000000,
     ],
   };
 }
