@@ -108,6 +108,34 @@ describe('Catalog initial publication concurrency', () => {
     await expectInitialPublicListing(draft);
   });
 
+  it('C5 permits the owner after a lawful instructor-to-moderator role transition and another moderator review', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const reviewer = await createModerator(app, observer, plan);
+    const draft = await createInitialCourse(app, owner);
+
+    await submit(app, owner, draft).expect(200);
+    await review(app, reviewer, draft, { decision: 'ACCEPT' }).expect(200);
+    await expectReviewedRevision(draft.currentInitialCandidateId, reviewer.userId);
+    await observer.query(
+      `UPDATE "${plan.schemaName}".identity_access_capabilities SET active = false
+       WHERE user_id = $1 AND capability = 'instructor'`,
+      [owner.userId],
+    );
+    await grantCapability(observer, plan, owner.userId, 'content_moderator');
+    const publisher = { ...owner, csrfToken: await activeCsrf(app, owner.cookie) };
+
+    const response = await publish(app, publisher, draft, draft.courseVersion).expect(200);
+
+    expect(response.body.data).toEqual(
+      expect.objectContaining({
+        courseId: draft.courseId,
+        publishedRevisionId: draft.currentInitialCandidateId,
+        courseVersion: draft.courseVersion + 1,
+      }),
+    );
+    await expectPublishedState(draft, owner.userId);
+  });
+
   it('C5 rejects a stale expected course version without changing pointer, lifecycle, or history', async () => {
     const moderator = await createModerator(app, observer, plan);
     const draft = await createAcceptedInitial(app, moderator);

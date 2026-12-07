@@ -34,6 +34,7 @@ export async function prepareAcceptedCatalogInitial(
   source: DataSource,
   schema: string,
   priceAmount: number,
+  contentProvenanceId: string | null = null,
 ): Promise<AcceptedCatalogInitialFixture> {
   const ownerId = await insertActor(source, schema, 'owner');
   const moderatorId = await insertActor(source, schema, 'moderator');
@@ -49,7 +50,7 @@ export async function prepareAcceptedCatalogInitial(
         description: null,
         priceAmount,
         priceCurrency: 'USD',
-        lessons: [{ title: 'Lesson', order: 0, contentProvenanceId: null }],
+        lessons: [{ title: 'Lesson', order: 0, contentProvenanceId }],
       },
     });
     if (course.currentInitialCandidateId === null) throw new Error('Expected initial candidate.');
@@ -120,8 +121,14 @@ export async function prepareAcceptedCatalogLater(
   source: DataSource,
   schema: string,
   priceAmount: number,
+  initialContentProvenanceId: string | null = null,
 ): Promise<AcceptedCatalogLaterFixture> {
-  const initial = await prepareAcceptedCatalogInitial(source, schema, 0);
+  const initial = await prepareAcceptedCatalogInitial(
+    source,
+    schema,
+    0,
+    initialContentProvenanceId,
+  );
   const publishedRevisionId = await publishCatalogInitial(source, initial);
   const lessonRows = await source.query(
     `SELECT stable_lesson_id FROM "${schema}".catalog_course_revision_lessons WHERE course_revision_id = $1`,
