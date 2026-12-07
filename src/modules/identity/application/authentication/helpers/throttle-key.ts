@@ -4,7 +4,7 @@ import { isIP } from 'node:net';
 import { IdentityAuthConfig } from '../config/identity-auth.config';
 import type { Nullable, Optional } from '#shared/types/absence.types';
 
-export type ThrottlePurpose = 'login' | 'registration';
+export type ThrottlePurpose = 'login' | 'registration' | 'password-reset';
 
 export function createThrottleKey(
   config: IdentityAuthConfig,

@@ -5,17 +5,22 @@ import { IdentityAuthenticationService } from '../../application/authentication/
 import { IDENTITY_CLOCK } from '../../application/authentication/contracts/identity-clock.contracts';
 import { SystemIdentityClock } from '../../application/authentication/services/identity-clock';
 import { ScryptPasswordHasher } from '../../application/credentials/services/password-hasher';
+import { PASSWORD_RESET_DELIVERY_PORT } from '../../application/recovery/contracts/password-reset-delivery.contracts';
+import { IdentityRecoveryService } from '../../application/recovery/services/identity-recovery.service';
 import { IdentityPersistenceModule } from '../../infrastructure/persistence/composition/identity-persistence.module';
+import { UnavailablePasswordResetDeliveryAdapter } from '../../infrastructure/recovery/unavailable-password-reset-delivery.adapter';
 import { IdentityAuthController } from './controllers/identity-auth.controller';
+import { IdentityRecoveryController } from './controllers/identity-recovery.controller';
 import { AuthenticatedCsrfGuard } from './guards/authenticated-csrf.guard';
 import { AuthenticatedReadGuard } from './guards/authenticated-read.guard';
 import { PreAuthCsrfGuard } from './guards/pre-auth-csrf.guard';
 
 @Module({
   imports: [IdentityPersistenceModule],
-  controllers: [IdentityAuthController],
+  controllers: [IdentityAuthController, IdentityRecoveryController],
   providers: [
     IdentityAuthenticationService,
+    IdentityRecoveryService,
     AuthenticatedCsrfGuard,
     AuthenticatedReadGuard,
     PreAuthCsrfGuard,
@@ -25,6 +30,7 @@ import { PreAuthCsrfGuard } from './guards/pre-auth-csrf.guard';
       useFactory: (): IdentityAuthConfig => IdentityAuthConfig.from(process.env),
     },
     { provide: IDENTITY_CLOCK, useClass: SystemIdentityClock },
+    { provide: PASSWORD_RESET_DELIVERY_PORT, useClass: UnavailablePasswordResetDeliveryAdapter },
   ],
   exports: [AuthenticatedCsrfGuard, AuthenticatedReadGuard, IdentityAuthenticationService],
 })

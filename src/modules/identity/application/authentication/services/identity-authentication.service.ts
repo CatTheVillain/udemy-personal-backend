@@ -294,7 +294,9 @@ export class IdentityAuthenticationService {
         if (throttle.failureCount >= LOGIN_FAILURE_LIMIT) {
           return toDurableThrottleRejection(throttle.expiresAt, now);
         }
-        const user = await scope.users.findByNormalizedEmail(canonicalEmail);
+        const userId = await scope.users.findIdByNormalizedEmail(canonicalEmail);
+        // Shared login reads can proceed together while serializing with the exclusive reset lock.
+        const user = userId === null ? null : await scope.users.findSharedLockedById(userId);
         const passwordWork = this.passwordWorkLimiter.tryStart(passwordWorkSourceKey);
         if (passwordWork.kind !== 'started') return passwordWork;
         let verified: boolean;

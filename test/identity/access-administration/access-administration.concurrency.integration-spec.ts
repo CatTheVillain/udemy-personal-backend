@@ -21,6 +21,9 @@ import { TypeOrmAccessCapabilityRepository } from '../../../src/modules/identity
 import { TypeOrmAccessChangeRepository } from '../../../src/modules/identity/infrastructure/persistence/repositories/typeorm-access-change.repository';
 import { TypeOrmAccessReceiptRepository } from '../../../src/modules/identity/infrastructure/persistence/repositories/typeorm-access-receipt.repository';
 import { TypeOrmLoginThrottleRepository } from '../../../src/modules/identity/infrastructure/persistence/repositories/typeorm-login-throttle.repository';
+import { TypeOrmPasswordResetDeliveryIntentRepository } from '../../../src/modules/identity/infrastructure/persistence/repositories/typeorm-password-reset-delivery-intent.repository';
+import { TypeOrmPasswordResetThrottleRepository } from '../../../src/modules/identity/infrastructure/persistence/repositories/typeorm-password-reset-throttle.repository';
+import { TypeOrmPasswordResetTokenRepository } from '../../../src/modules/identity/infrastructure/persistence/repositories/typeorm-password-reset-token.repository';
 import { TypeOrmRegistrationThrottleRepository } from '../../../src/modules/identity/infrastructure/persistence/repositories/typeorm-registration-throttle.repository';
 import { TypeOrmSessionRepository } from '../../../src/modules/identity/infrastructure/persistence/repositories/typeorm-session.repository';
 import { TypeOrmUserRepository } from '../../../src/modules/identity/infrastructure/persistence/repositories/typeorm-user.repository';
@@ -318,6 +321,9 @@ class PausingIdentityTransactionAdapter implements IdentityTransactionPort {
         },
         accessChanges: new TypeOrmAccessChangeRepository(manager),
         accessReceipts: new TypeOrmAccessReceiptRepository(manager),
+        passwordResetTokens: new TypeOrmPasswordResetTokenRepository(manager),
+        passwordResetDeliveryIntents: new TypeOrmPasswordResetDeliveryIntentRepository(manager),
+        passwordResetThrottles: new TypeOrmPasswordResetThrottleRepository(manager),
       };
       return work.execute(scope);
     });
@@ -353,8 +359,16 @@ class PausingUserRepository implements UserRepositoryPort {
     return this.delegate.findByNormalizedEmail(normalizedEmail);
   }
 
+  public findIdByNormalizedEmail(normalizedEmail: string): Promise<string | null> {
+    return this.delegate.findIdByNormalizedEmail(normalizedEmail);
+  }
+
   public findById(id: string): Promise<User | null> {
     return this.delegate.findById(id);
+  }
+
+  public findSharedLockedById(id: string): Promise<User | null> {
+    return this.delegate.findSharedLockedById(id);
   }
 
   public async findLockedByIds(ids: readonly string[]): Promise<readonly User[]> {
@@ -369,6 +383,10 @@ class PausingUserRepository implements UserRepositoryPort {
 
   public insertIfAbsent(user: User): Promise<boolean> {
     return this.delegate.insertIfAbsent(user);
+  }
+
+  public updatePasswordHash(userId: string, passwordHash: string): Promise<void> {
+    return this.delegate.updatePasswordHash(userId, passwordHash);
   }
 }
 

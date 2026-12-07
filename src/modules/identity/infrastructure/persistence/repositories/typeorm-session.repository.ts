@@ -224,6 +224,18 @@ export class TypeOrmSessionRepository implements SessionRepositoryPort {
     return toSessionTransitionResult(result.affected);
   }
 
+  public async revokeActiveAuthenticatedByUserId(userId: string): Promise<void> {
+    await this.entityManager
+      .getRepository(SessionEntity)
+      .createQueryBuilder()
+      .update(SessionEntity)
+      .set({ state: 'revoked', revokedAt: () => 'clock_timestamp()' })
+      .where('user_id = :userId', { userId })
+      .andWhere("state = 'authenticated' AND revoked_at IS NULL")
+      .andWhere('absolute_expires_at > clock_timestamp() AND idle_expires_at > clock_timestamp()')
+      .execute();
+  }
+
   public async admitBootstrapPreAuthSession(
     input: BootstrapPreAuthSessionInput,
   ): Promise<BootstrapPreAuthSessionAdmission> {

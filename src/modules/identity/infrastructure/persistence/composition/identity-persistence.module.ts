@@ -7,6 +7,9 @@ import { AccessCapabilityEntity } from '../entities/access-capability.entity';
 import { AccessChangeEntity } from '../entities/access-change.entity';
 import { AccessCommandReceiptEntity } from '../entities/access-command-receipt.entity';
 import { LoginThrottleEntity } from '../entities/login-throttle.entity';
+import { PasswordResetDeliveryIntentEntity } from '../entities/password-reset-delivery-intent.entity';
+import { PasswordResetThrottleEntity } from '../entities/password-reset-throttle.entity';
+import { PasswordResetTokenEntity } from '../entities/password-reset-token.entity';
 import { RegistrationThrottleEntity } from '../entities/registration-throttle.entity';
 import { SessionEntity } from '../entities/session.entity';
 import { UserEntity } from '../entities/user.entity';
@@ -19,6 +22,9 @@ import { TypeOrmIdentityTransactionAdapter } from '../typeorm-identity-transacti
       SessionEntity,
       RegistrationThrottleEntity,
       LoginThrottleEntity,
+      PasswordResetTokenEntity,
+      PasswordResetDeliveryIntentEntity,
+      PasswordResetThrottleEntity,
       AccessCapabilityEntity,
       AccessChangeEntity,
       AccessCommandReceiptEntity,

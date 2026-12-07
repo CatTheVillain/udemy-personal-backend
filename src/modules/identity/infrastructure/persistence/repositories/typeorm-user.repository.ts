@@ -21,6 +21,20 @@ export class TypeOrmUserRepository implements UserRepositoryPort {
     return entity === null ? null : UserPersistenceMapper.toDomain(entity);
   }
 
+  public async findIdByNormalizedEmail(normalizedEmail: string): Promise<Nullable<string>> {
+    const entity = await this.entityManager
+      .getRepository(UserEntity)
+      .findOne({ select: { id: true }, where: { normalizedEmail } });
+    return entity?.id ?? null;
+  }
+
+  public async findSharedLockedById(id: string): Promise<Nullable<User>> {
+    const entity = await this.entityManager
+      .getRepository(UserEntity)
+      .findOne({ where: { id }, lock: { mode: 'pessimistic_read' } });
+    return entity === null ? null : UserPersistenceMapper.toDomain(entity);
+  }
+
   public async findLockedByIds(ids: readonly string[]): Promise<readonly User[]> {
     const distinctIds = [...new Set(ids)].sort();
     if (distinctIds.length === 0) return [];
@@ -49,6 +63,16 @@ export class TypeOrmUserRepository implements UserRepositoryPort {
       .returning('id')
       .execute();
     return readInsertedRow(result.raw);
+  }
+
+  public async updatePasswordHash(userId: string, passwordHash: string): Promise<void> {
+    const result = await this.entityManager
+      .getRepository(UserEntity)
+      .update(
+        { id: userId },
+        { passwordHash, updatedAt: () => 'greatest(updated_at, clock_timestamp())' },
+      );
+    if (result.affected !== 1) throw new Error('Expected a locked user for password reset.');
   }
 }
 

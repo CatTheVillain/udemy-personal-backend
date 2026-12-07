@@ -29,15 +29,24 @@ import {
   AccessTransition,
 } from '../../domain/access-administration.types';
 import type { Nullable } from '#shared/types/absence.types';
+import {
+  PasswordResetDeliveryIntentRepositoryPort,
+  PasswordResetThrottleRepositoryPort,
+  PasswordResetTokenRepositoryPort,
+} from '../recovery/interfaces/password-recovery.ports';
 
 export const IDENTITY_TRANSACTION_PORT = Symbol('IdentityTransactionPort');
 
 export interface UserRepositoryPort {
   findByNormalizedEmail(normalizedEmail: string): Promise<Nullable<User>>;
+  findIdByNormalizedEmail(normalizedEmail: string): Promise<Nullable<string>>;
   findById(id: string): Promise<Nullable<User>>;
+  /** Reads the current user under a shared row lock held until the transaction ends. */
+  findSharedLockedById(id: string): Promise<Nullable<User>>;
   findLockedByIds(ids: readonly string[]): Promise<readonly User[]>;
   insert(user: User): Promise<void>;
   insertIfAbsent(user: User): Promise<boolean>;
+  updatePasswordHash(userId: string, passwordHash: string): Promise<void>;
 }
 
 export interface SessionRepositoryPort {
@@ -61,6 +70,7 @@ export interface SessionRepositoryPort {
   revokeCurrentAuthenticatedSession(
     input: RevokeAuthenticatedSessionInput,
   ): Promise<SessionTransitionResult>;
+  revokeActiveAuthenticatedByUserId(userId: string): Promise<void>;
   admitBootstrapPreAuthSession(
     input: BootstrapPreAuthSessionInput,
   ): Promise<BootstrapPreAuthSessionAdmission>;
@@ -148,9 +158,15 @@ export interface IdentityTransactionScope {
   readonly accessCapabilities: AccessCapabilityRepositoryPort;
   readonly accessChanges: AccessChangeRepositoryPort;
   readonly accessReceipts: AccessReceiptRepositoryPort;
+  readonly passwordResetTokens: PasswordResetTokenRepositoryPort;
+  readonly passwordResetDeliveryIntents: PasswordResetDeliveryIntentRepositoryPort;
+  readonly passwordResetThrottles: PasswordResetThrottleRepositoryPort;
 }
 
+export type IdentityTransactionPurpose = 'password_reset_request';
+
 export interface IdentityTransactionWork<Result> {
+  readonly purpose?: IdentityTransactionPurpose;
   execute(scope: IdentityTransactionScope): Promise<Result>;
 }
 

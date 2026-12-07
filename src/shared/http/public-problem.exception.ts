@@ -5,6 +5,7 @@ export type PublicProblemCode =
   | 'authentication_required'
   | 'CSRF_INVALID'
   | 'credentials_invalid'
+  | 'password_reset_token_invalid'
   | 'registration_rate_limited'
   | 'login_rate_limited'
   | 'password_work_rate_limited'
