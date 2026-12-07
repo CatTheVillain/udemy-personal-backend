@@ -16,8 +16,14 @@ import { CoursePublicListingEntity } from '../../../../catalog/infrastructure/pe
 import { CoursePublicVisibilityEventAffectedLessonEntity } from '../../../../catalog/infrastructure/persistence/entities/course-public-visibility-event-affected-lesson.entity';
 import { CoursePublicVisibilityEventEntity } from '../../../../catalog/infrastructure/persistence/entities/course-public-visibility-event.entity';
 import { CoursePublicVisibilityStateEntity } from '../../../../catalog/infrastructure/persistence/entities/course-public-visibility-state.entity';
+import { AttemptReservationEntity } from '../../../../commerce/infrastructure/persistence/entities/attempt-reservation.entity';
+import { CartEntity } from '../../../../commerce/infrastructure/persistence/entities/cart.entity';
+import { CartItemEntity } from '../../../../commerce/infrastructure/persistence/entities/cart-item.entity';
 import { CommerceReceiptEntity } from '../../../../commerce/infrastructure/persistence/entities/commerce-receipt.entity';
 import { FundingAccountEntity } from '../../../../commerce/infrastructure/persistence/entities/funding-account.entity';
+import { OrderEntity } from '../../../../commerce/infrastructure/persistence/entities/order.entity';
+import { OrderItemEntity } from '../../../../commerce/infrastructure/persistence/entities/order-item.entity';
+import { SettlementAttemptEntity } from '../../../../commerce/infrastructure/persistence/entities/settlement-attempt.entity';
 import { AddCatalogInitialAuthoring1760918400000 } from '../../../../../migrations/1760918400000-add-catalog-initial-authoring';
 import { AddCatalogInitialModerationPublication1761004800000 } from '../../../../../migrations/1761004800000-add-catalog-initial-moderation-publication';
 import { AddCatalogInitialPublicListing1761091200000 } from '../../../../../migrations/1761091200000-add-catalog-initial-public-listing';
@@ -25,6 +31,7 @@ import { AddCatalogPublicVisibility1761177600000 } from '../../../../../migratio
 import { AddCatalogLaterRevisionPublicationHistory1761264000000 } from '../../../../../migrations/1761264000000-add-catalog-later-revision-publication-history';
 import { AddCommerceReceipts1761350400000 } from '../../../../../migrations/1761350400000-add-commerce-receipts';
 import { AddCommerceFundingLedger1761436800000 } from '../../../../../migrations/1761436800000-add-commerce-funding-ledger';
+import { AddCommerceCartAndOrderItems1761523200000 } from '../../../../../migrations/1761523200000-add-commerce-cart-and-order-items';
 import { AddIdentityAccessAdministration1760832000000 } from '../../../../../migrations/1760832000000-add-identity-access-administration';
 import { InitialIdentityPersistence1760194800000 } from '../../../../../migrations/1760194800000-initial-identity-persistence';
 import { AddIdentityPersistenceInvariants1760194800001 } from '../../../../../migrations/1760194800001-add-identity-persistence-invariants';
@@ -73,6 +80,12 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       CoursePublicVisibilityEventAffectedLessonEntity,
       CommerceReceiptEntity,
       FundingAccountEntity,
+      CartEntity,
+      CartItemEntity,
+      OrderEntity,
+      OrderItemEntity,
+      SettlementAttemptEntity,
+      AttemptReservationEntity,
     ],
     migrations: [
       InitialIdentityPersistence1760194800000,
@@ -88,6 +101,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddCatalogLaterRevisionPublicationHistory1761264000000,
       AddCommerceReceipts1761350400000,
       AddCommerceFundingLedger1761436800000,
+      AddCommerceCartAndOrderItems1761523200000,
     ],
   };
 }
