@@ -295,9 +295,8 @@ export class IdentityAuthenticationService {
           return toDurableThrottleRejection(throttle.expiresAt, now);
         }
         const userId = await scope.users.findIdByNormalizedEmail(canonicalEmail);
-        // Password reset takes the same user lock before changing the hash or revoking sessions.
-        const user =
-          userId === null ? null : ((await scope.users.findLockedByIds([userId]))[0] ?? null);
+        // Shared login reads can proceed together while serializing with the exclusive reset lock.
+        const user = userId === null ? null : await scope.users.findSharedLockedById(userId);
         const passwordWork = this.passwordWorkLimiter.tryStart(passwordWorkSourceKey);
         if (passwordWork.kind !== 'started') return passwordWork;
         let verified: boolean;

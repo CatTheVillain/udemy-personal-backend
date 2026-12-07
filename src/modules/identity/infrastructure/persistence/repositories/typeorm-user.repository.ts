@@ -28,6 +28,13 @@ export class TypeOrmUserRepository implements UserRepositoryPort {
     return entity?.id ?? null;
   }
 
+  public async findSharedLockedById(id: string): Promise<Nullable<User>> {
+    const entity = await this.entityManager
+      .getRepository(UserEntity)
+      .findOne({ where: { id }, lock: { mode: 'pessimistic_read' } });
+    return entity === null ? null : UserPersistenceMapper.toDomain(entity);
+  }
+
   public async findLockedByIds(ids: readonly string[]): Promise<readonly User[]> {
     const distinctIds = [...new Set(ids)].sort();
     if (distinctIds.length === 0) return [];

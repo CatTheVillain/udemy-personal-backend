@@ -41,6 +41,8 @@ export interface UserRepositoryPort {
   findByNormalizedEmail(normalizedEmail: string): Promise<Nullable<User>>;
   findIdByNormalizedEmail(normalizedEmail: string): Promise<Nullable<string>>;
   findById(id: string): Promise<Nullable<User>>;
+  /** Reads the current user under a shared row lock held until the transaction ends. */
+  findSharedLockedById(id: string): Promise<Nullable<User>>;
   findLockedByIds(ids: readonly string[]): Promise<readonly User[]>;
   insert(user: User): Promise<void>;
   insertIfAbsent(user: User): Promise<boolean>;

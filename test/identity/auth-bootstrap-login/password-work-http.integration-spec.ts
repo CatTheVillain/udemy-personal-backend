@@ -1,5 +1,6 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -10,6 +11,8 @@ import { DataSource } from 'typeorm';
 import { AppModule } from '../../../src/app.module';
 import { IdentityAuthConfig } from '../../../src/modules/identity/application/authentication/config/identity-auth.config';
 import { createThrottleKey } from '../../../src/modules/identity/application/authentication/helpers/throttle-key';
+import { PreAuthContext } from '../../../src/modules/identity/application/authentication/contracts/identity-authentication.contracts';
+import { IdentityAuthenticationService } from '../../../src/modules/identity/application/authentication/services/identity-authentication.service';
 import { ScryptPasswordHasher } from '../../../src/modules/identity/application/credentials/services/password-hasher';
 import { PasswordWorkLimiter } from '../../../src/modules/identity/application/credentials/services/password-work-limiter';
 import { RegistrationThrottleEntity } from '../../../src/modules/identity/infrastructure/persistence/entities/registration-throttle.entity';
@@ -147,6 +150,101 @@ describe('Identity password-work HTTP admission', () => {
     } finally {
       held.resolve();
       dummySpy.mockRestore();
+    }
+  });
+
+  it('returns password-work busy for an independent same-user login during active verification', async () => {
+    const email = 'same-user-password-work@example.test';
+    expect((await register(app, await bootstrapCsrf(app), email)).status).toBe(201);
+    const user = await observer
+      .getRepository(UserEntity)
+      .findOneByOrFail({ normalizedEmail: email });
+    const authentication = app.get(IdentityAuthenticationService);
+    const firstSource = '192.0.2.1';
+    const secondSource = '192.0.2.2';
+    const firstKey = requiredThrottleKey('login', email, firstSource);
+    const secondKey = requiredThrottleKey('login', email, secondSource);
+    expect(firstKey).not.toBe(secondKey);
+    const throttles = observer.getRepository(LoginThrottleEntity);
+    const now = Date.now();
+    await throttles.insert(
+      [firstKey, secondKey].map((keyHash) => ({
+        id: randomUUID(),
+        keyHash,
+        windowStartedAt: new Date(now),
+        expiresAt: new Date(now + 60_000),
+        failureCount: 1,
+      })),
+    );
+
+    const first = await bootstrapCsrf(app);
+    const second = await bootstrapCsrf(app);
+    const firstContext = await checkedPreAuth(authentication, first);
+    const secondContext = await checkedPreAuth(authentication, second);
+    expect(firstContext.sessionId).not.toBe(secondContext.sessionId);
+    const held = deferred<void>();
+    const enteredKdf = deferred<void>();
+    const verify = ScryptPasswordHasher.prototype.verify;
+    const verifySpy = jest
+      .spyOn(ScryptPasswordHasher.prototype, 'verify')
+      .mockImplementationOnce(async function (
+        this: ScryptPasswordHasher,
+        password: string,
+        hash: string,
+      ): Promise<boolean> {
+        enteredKdf.resolve();
+        await held.promise;
+        return verify.call(this, password, hash);
+      });
+
+    // The application boundary lets the two test-owned callers use distinct trusted sources.
+    const firstLogin = authentication.login(firstContext, {
+      email,
+      password: PASSWORD,
+      remoteAddress: firstSource,
+    });
+    try {
+      await Promise.race([
+        enteredKdf.promise,
+        firstLogin.then(() => {
+          throw new Error('First login completed before entering verification.');
+        }),
+      ]);
+
+      const secondLogin = authentication.login(secondContext, {
+        email,
+        password: PASSWORD,
+        remoteAddress: secondSource,
+      });
+      const stopObserving = new AbortController();
+      const rowWait = observeWaitingUserRead(observer, stopObserving.signal);
+      try {
+        const outcome = await Promise.race([secondLogin, rowWait]);
+        expect(outcome).toEqual({ kind: 'busy', retryAfterSeconds: 1 });
+        expect(verifySpy).toHaveBeenCalledTimes(1);
+      } finally {
+        stopObserving.abort();
+        held.resolve();
+        await Promise.allSettled([rowWait, secondLogin]);
+      }
+
+      const completed = await firstLogin;
+      if (typeof completed !== 'object' || !('sessionToken' in completed)) {
+        throw new Error('Expected first login to complete successfully after verification.');
+      }
+      const sessions = observer.getRepository(SessionEntity);
+      expect(await sessions.countBy({ userId: user.id, state: 'authenticated' })).toBe(1);
+      expect(await throttles.findOneByOrFail({ keyHash: firstKey })).toMatchObject({
+        failureCount: 0,
+      });
+      expect(await throttles.findOneByOrFail({ keyHash: secondKey })).toMatchObject({
+        failureCount: 1,
+      });
+      await expectPreAuth(observer, second);
+    } finally {
+      held.resolve();
+      await Promise.allSettled([firstLogin]);
+      verifySpy.mockRestore();
     }
   });
 
@@ -425,6 +523,46 @@ type Bootstrap = { readonly cookie: string; readonly csrfToken: string };
 type Deferred<Value> = { readonly promise: Promise<Value>; resolve(value: Value): void };
 type ScopedThrottlePurpose = 'login' | 'registration';
 
+interface UserReadWait {
+  readonly waiting: boolean;
+}
+
+async function observeWaitingUserRead(
+  observer: DataSource,
+  stop: AbortSignal,
+): Promise<'postgres_user_row_wait' | undefined> {
+  const deadline = Date.now() + 8_000;
+  while (!stop.aborted && Date.now() < deadline) {
+    const [result] = await observer.query<UserReadWait[]>(
+      `SELECT EXISTS (
+        SELECT 1 FROM pg_stat_activity AS waiter
+        JOIN pg_stat_activity AS holder ON holder.pid = ANY(pg_blocking_pids(waiter.pid))
+        WHERE waiter.datname = current_database() AND waiter.wait_event_type = 'Lock'
+          AND waiter.query ILIKE '%identity_users%FOR %'
+          AND holder.state = 'idle in transaction' AND holder.query ILIKE '%identity_users%FOR %'
+      ) AS waiting`,
+    );
+    if (result?.waiting) return 'postgres_user_row_wait';
+    await delay(20);
+  }
+  if (!stop.aborted)
+    throw new Error('Observed neither login completion nor a PostgreSQL row wait.');
+  return undefined;
+}
+
+async function checkedPreAuth(
+  authentication: IdentityAuthenticationService,
+  bootstrap: Bootstrap,
+): Promise<PreAuthContext> {
+  const result = await authentication.checkInitialPreAuth({
+    cookieValue: bootstrap.cookie.slice('__Host-session='.length),
+    csrfToken: bootstrap.csrfToken,
+    origin: ORIGIN,
+  });
+  if (result.kind !== 'accepted') throw new Error('Expected a valid pre-auth session.');
+  return result.context;
+}
+
 function deferred<Value>(): Deferred<Value> {
   let resolvePromise: ((value: Value) => void) | undefined;
   const promise = new Promise<Value>((resolve) => {
@@ -550,9 +688,18 @@ function expectSafeInternalError(response: Response, marker: string): void {
   expect(JSON.stringify(response.body)).not.toContain(marker);
 }
 
-function requiredThrottleKey(purpose: ScopedThrottlePurpose, email: string): string {
-  const key = createThrottleKey(IdentityAuthConfig.from(process.env), purpose, email, '127.0.0.1');
-  if (key === null) throw new Error('Expected loopback throttle key.');
+function requiredThrottleKey(
+  purpose: ScopedThrottlePurpose,
+  email: string,
+  remoteAddress = '127.0.0.1',
+): string {
+  const key = createThrottleKey(
+    IdentityAuthConfig.from(process.env),
+    purpose,
+    email,
+    remoteAddress,
+  );
+  if (key === null) throw new Error('Expected a valid test source throttle key.');
   return key;
 }
 

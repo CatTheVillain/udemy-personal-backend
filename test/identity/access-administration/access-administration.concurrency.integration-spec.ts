@@ -367,6 +367,10 @@ class PausingUserRepository implements UserRepositoryPort {
     return this.delegate.findById(id);
   }
 
+  public findSharedLockedById(id: string): Promise<User | null> {
+    return this.delegate.findSharedLockedById(id);
+  }
+
   public async findLockedByIds(ids: readonly string[]): Promise<readonly User[]> {
     const users = await this.delegate.findLockedByIds(ids);
     if (this.pausePoint === 'user-locks') await this.latch.wait();

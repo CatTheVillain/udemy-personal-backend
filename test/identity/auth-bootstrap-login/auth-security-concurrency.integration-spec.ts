@@ -1695,7 +1695,7 @@ interface LoginUserAccessProbe {
 
 function observeLoginUserAccess(): LoginUserAccessProbe {
   const lookup = jest.spyOn(TypeOrmUserRepository.prototype, 'findIdByNormalizedEmail');
-  const lockedRead = jest.spyOn(TypeOrmUserRepository.prototype, 'findLockedByIds');
+  const lockedRead = jest.spyOn(TypeOrmUserRepository.prototype, 'findSharedLockedById');
   return {
     expectNone(): void {
       expect(lookup).not.toHaveBeenCalled();
@@ -1703,7 +1703,7 @@ function observeLoginUserAccess(): LoginUserAccessProbe {
     },
     expectLogin(email, userId): void {
       expect(lookup).toHaveBeenCalledWith(email);
-      expect(lockedRead).toHaveBeenCalledWith([userId]);
+      expect(lockedRead).toHaveBeenCalledWith(userId);
     },
     restore(): void {
       lookup.mockRestore();
