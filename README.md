@@ -66,3 +66,23 @@ For local development:
 ```bash
 npm run start:dev
 ```
+
+## Container image
+
+Build the production image from the repository root:
+
+```bash
+docker build --tag udemy-personal-backend:local .
+```
+
+Run it with an external environment file that supplies the configuration listed above. Do not
+store that file in the repository or image. The selected database and schema must exist and have
+the required forward-only migrations applied before startup.
+
+```bash
+docker run --rm --env-file /path/to/runtime.env -p 127.0.0.1:3000:3000 udemy-personal-backend:local
+```
+
+The image listens on `PORT`, which defaults to `3000`. When `PORT` changes, map the same
+container port, for example `-p 127.0.0.1:8080:8080` with `PORT=8080` in the runtime environment. The
+container health check requests `GET /api/v1/hello` over its loopback interface.
