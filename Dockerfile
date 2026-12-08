@@ -28,6 +28,6 @@ USER node
 
 EXPOSE 3000
 
-HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 CMD ["node", "-e", "const port = Number(process.env.PORT ?? 3000); fetch(`http://127.0.0.1:${port}/api/v1/hello`).then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1));"]
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 CMD ["node", "-e", "const http = require('node:http'); const port = Number(process.env.PORT ?? 3000); const request = http.get({ hostname: '127.0.0.1', port, path: '/api/v1/hello' }, (response) => { response.resume(); process.exit(response.statusCode >= 200 && response.statusCode < 300 ? 0 : 1); }); request.on('error', () => process.exit(1));"]
 
 CMD ["node", "dist/main.js"]
