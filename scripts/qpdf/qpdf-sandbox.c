@@ -26,6 +26,7 @@
 #define INPUT_FD 3
 #define SETUP_FAILURE 125
 #define TIME_LIMIT_SECONDS 15
+#define ADDRESS_SPACE_LIMIT_BYTES (128U * 1024U * 1024U)
 
 #define LOAD_FIELD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
 #define ARG_LO(n) LOAD_FIELD(args[n])
@@ -84,11 +85,13 @@ static int setup_files(void) {
 static int setup_limits(void) {
     const struct rlimit disabled = {0, 0};
     const struct rlimit cpu = {TIME_LIMIT_SECONDS, TIME_LIMIT_SECONDS};
+    const struct rlimit address_space = {ADDRESS_SPACE_LIMIT_BYTES, ADDRESS_SPACE_LIMIT_BYTES};
     const struct sigaction default_alarm = {.sa_handler = SIG_DFL};
     sigset_t alarm_signal;
     if (setrlimit(RLIMIT_CORE, &disabled) == -1 ||
         setrlimit(RLIMIT_FSIZE, &disabled) == -1 ||
         setrlimit(RLIMIT_CPU, &cpu) == -1 ||
+        setrlimit(RLIMIT_AS, &address_space) == -1 ||
         sigemptyset(&alarm_signal) == -1 ||
         sigaddset(&alarm_signal, SIGALRM) == -1 ||
         sigaction(SIGALRM, &default_alarm, NULL) == -1 ||

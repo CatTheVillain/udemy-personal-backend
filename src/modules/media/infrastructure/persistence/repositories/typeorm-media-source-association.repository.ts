@@ -24,7 +24,9 @@ interface MediaBindingVersionRow {
 
 const MAX_BINDING_VERSION = BigInt(Number.MAX_SAFE_INTEGER);
 // Allow JSON keys and separators for the parser's small nodes and escaping of authored text.
-const MAX_STORED_MARKDOWN_BYTES = 64 * MEDIA_DOCUMENT_BYTES;
+export const MAX_STORED_MARKDOWN_BYTES = 64 * MEDIA_DOCUMENT_BYTES;
+export const BOUNDED_STORED_MARKDOWN_SELECTION =
+  'CASE WHEN octet_length(CAST(source.textDocument AS text)) <= :maxTextBytes THEN source.textDocument END';
 
 export class TypeOrmMediaSourceAssociationRepository {
   private readonly associations: Repository<MediaSourceAssociationEntity>;
@@ -68,10 +70,7 @@ export class TypeOrmMediaSourceAssociationRepository {
       .addSelect('source.contentRef', 'contentRef')
       .addSelect('source.bindingVersion', 'bindingVersion')
       .addSelect('source.textDocument IS NOT NULL', 'textPresent')
-      .addSelect(
-        'CASE WHEN octet_length(CAST(source.textDocument AS text)) <= :maxTextBytes THEN source.textDocument END',
-        'textDocument',
-      )
+      .addSelect(BOUNDED_STORED_MARKDOWN_SELECTION, 'textDocument')
       .addSelect('operation.state', 'fileState')
       .addSelect('operation.verifiedAt IS NOT NULL', 'verified')
       .where('source.courseRevisionId = :courseRevisionId', { courseRevisionId })

@@ -13,6 +13,7 @@ import type {
 import {
   MEDIA_INGEST_PERSISTENCE_PORT,
   type MediaAuthorizedEffect,
+  type MediaFileAdmission,
   type MediaIngestDeadline,
   type MediaIngestPersistencePort,
 } from '../interfaces/media-ingest-persistence.port';
@@ -63,7 +64,12 @@ export class MediaIngestService {
 
     try {
       const admissionStarted = performance.now();
-      const admitted = await ingressTime.run(() => this.persistence.admit(command, ingressTime));
+      const admitted = await ingressTime.run(
+        () => this.persistence.admit(command, ingressTime),
+        (late) => {
+          if (late.kind === 'ok') void this.releaseAdmission(late.value);
+        },
+      );
       if (admitted.kind === 'refused') return admitted;
       // Start the DB validity interval before its round trip to include lock waits and commit.
       const validFor = admitted.value.validForMs;
@@ -117,13 +123,20 @@ export class MediaIngestService {
           await foreground.run(() => cleanup).catch(() => undefined);
         }
       } finally {
-        // An expired or unavailable release leaves the durable lane to expire on its own.
-        await foreground
-          .run(() => this.persistence.release(admitted.value, foreground))
-          .catch(() => undefined);
+        // Start cleanup even when foreground work has already been cancelled.
+        const cleanup = this.releaseAdmission(admitted.value);
+        await foreground.run(() => cleanup).catch(() => undefined);
       }
     } catch {
       return UNAVAILABLE;
+    }
+  }
+
+  private async releaseAdmission(admission: MediaFileAdmission): Promise<void> {
+    try {
+      await this.persistence.release(admission);
+    } catch {
+      // If cleanup fails, the durable lease still expires.
     }
   }
 

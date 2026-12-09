@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { DataSource, EntityManager } from 'typeorm';
 
-import type { Nullable } from '#shared/types/absence.types';
+import type { Nullable, Optional } from '#shared/types/absence.types';
 
 import type {
   MediaAdmitFileCommand,
@@ -34,9 +34,17 @@ const HEAD_LIMIT = 6;
 const OPERATION_WINDOW_MS = 86_400_000;
 const LOCK_TIMEOUT_MS = 10_000;
 const STATEMENT_TIMEOUT_MS = 15_000;
+const RELEASE_TIMEOUT_MS = 5_000;
 
 const TRANSACTION_TIMEOUTS = `SELECT set_config('lock_timeout', $1, true),
-  set_config('statement_timeout', $2, true), set_config('transaction_timeout', $3, true)`;
+  set_config('statement_timeout', $2, true),
+  (CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL
+    THEN set_config('transaction_timeout', $3, true)
+  END) IS NOT NULL AS "transactionTimeoutApplied"`;
+
+interface TransactionTimeoutRow {
+  readonly transactionTimeoutApplied: boolean;
+}
 
 type MediaAuthorDraftLock = (
   manager: EntityManager,
@@ -118,7 +126,9 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
     command: MediaAdmitFileCommand,
     deadline: MediaIngestDeadline,
   ): Promise<MediaIngestResult<MediaFileAdmission>> {
-    return this.beforeDeadline(deadline, async (manager) => {
+    const admit = async (
+      manager: EntityManager,
+    ): Promise<MediaIngestResult<MediaFileAdmission>> => {
       const reason = await this.lockAuthorDraft(manager, command);
       remainingTime(deadline);
       if (reason !== null) return refused(reason);
@@ -156,7 +166,10 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
         state: operation.state,
         validForMs: Math.min(operationWorkRemaining, workEndsAt.getTime() - now.getTime()),
       });
-    });
+    };
+    return this.beforeDeadline(deadline, admit, (discarded) =>
+      discarded.kind === 'ok' ? this.release(discarded.value) : undefined,
+    );
   }
 
   public async prepare(
@@ -312,19 +325,24 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
     });
   }
 
-  public async release(
-    admission: MediaFileAdmission,
-    deadline: MediaIngestDeadline,
-  ): Promise<void> {
-    await this.beforeDeadline(deadline, async (manager) => {
-      const leases = new TypeOrmMediaOwnerIngestLeaseRepository(manager);
-      await leases.release(admission.command.actorId, admission.admissionToken);
-    });
+  public async release(admission: MediaFileAdmission): Promise<void> {
+    const expiresAt = performance.now() + RELEASE_TIMEOUT_MS;
+    await this.beforeDeadline(
+      {
+        signal: AbortSignal.timeout(RELEASE_TIMEOUT_MS),
+        remainingMs: () => Math.max(0, Math.floor(expiresAt - performance.now())),
+      },
+      async (manager) => {
+        const leases = new TypeOrmMediaOwnerIngestLeaseRepository(manager);
+        await leases.release(admission.command.actorId, admission.admissionToken);
+      },
+    );
   }
 
   private async beforeDeadline<Result>(
     deadline: MediaIngestDeadline,
     work: TransactionWork<Result>,
+    onDiscardedCommit?: (result: Result) => void | Promise<void>,
   ): Promise<Result> {
     remainingTime(deadline);
     let abort: VoidFunction = () => undefined;
@@ -332,8 +350,21 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
       abort = () => reject(new Error('Media ingest deadline elapsed.'));
       deadline.signal.addEventListener('abort', abort, { once: true });
     });
+    let discardCommit: Optional<() => void | Promise<void>>;
+    const transaction = this.runTransaction(deadline, work, (result) => {
+      if (onDiscardedCommit !== undefined) discardCommit = () => onDiscardedCommit(result);
+    });
     try {
-      return await Promise.race([this.runTransaction(deadline, work), cancelled]);
+      return await Promise.race([transaction, cancelled]);
+    } catch (error) {
+      if (onDiscardedCommit !== undefined) {
+        // Let COMMIT and runner cleanup settle before attempting to remove the exact lease.
+        void transaction
+          .catch(() => undefined)
+          .then(() => discardCommit?.())
+          .catch(() => undefined);
+      }
+      throw error;
     } finally {
       deadline.signal.removeEventListener('abort', abort);
     }
@@ -342,6 +373,7 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
   private async runTransaction<Result>(
     deadline: MediaIngestDeadline,
     work: TransactionWork<Result>,
+    beforeCommit: (result: Result) => void,
   ): Promise<Result> {
     const runner = this.dataSource.createQueryRunner();
     try {
@@ -350,14 +382,18 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
       remainingTime(deadline);
       await runner.startTransaction();
       const remaining = remainingTime(deadline);
-      await runner.query(TRANSACTION_TIMEOUTS, [
+      const rows: TransactionTimeoutRow[] = await runner.query(TRANSACTION_TIMEOUTS, [
         String(Math.min(remaining, LOCK_TIMEOUT_MS)),
         String(Math.min(remaining, STATEMENT_TIMEOUT_MS)),
         String(remaining),
       ]);
+      if (rows[0]?.transactionTimeoutApplied !== true) {
+        throw new Error('Media ingest requires a database transaction timeout.');
+      }
       remainingTime(deadline);
       const result = await work(runner.manager);
       remainingTime(deadline);
+      beforeCommit(result);
       await runner.commitTransaction();
       return result;
     } finally {

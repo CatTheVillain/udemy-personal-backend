@@ -55,7 +55,12 @@ export function ApiPutMediaSource(): MethodDecorator {
     ApiBadRequestResponse(
       problem('The framing, declaration, file structure, or digest is invalid.'),
     ),
-    ApiConflictResponse(problem('The author lane is busy, or the draft or file state conflicts.')),
+    ApiConflictResponse(
+      problem(
+        'The author lane is busy, or the draft or file state conflicts.',
+        'Delay in seconds, included only for MEDIA_SOURCE_BUSY.',
+      ),
+    ),
     ApiPayloadTooLargeResponse(problem('The upload exceeds the byte limit for its declared type.')),
     ApiUnsupportedMediaTypeResponse(
       problem('The media type or transfer representation is unsupported.'),
@@ -74,14 +79,30 @@ function authorScopeProblems(): MethodDecorator {
       problem('The current identity lacks permission or has invalid CSRF proof.'),
     ),
     ApiNotFoundResponse(problem('The scoped resource could not be found.')),
-    ApiServiceUnavailableResponse(problem('The authoritative Media result is unavailable.')),
+    ApiServiceUnavailableResponse(
+      problem(
+        'The authoritative Media result is unavailable.',
+        'Delay in seconds, included only for MEDIA_SOURCE_UNAVAILABLE.',
+      ),
+    ),
   );
 }
 
-function problem(description: string): ApiResponseNoStatusOptions {
+function problem(description: string, retryAfterDescription?: string): ApiResponseNoStatusOptions {
   return {
     description,
-    headers: NO_STORE,
+    headers: {
+      ...NO_STORE,
+      ...(retryAfterDescription === undefined
+        ? {}
+        : {
+            'Retry-After': {
+              description: retryAfterDescription,
+              required: false,
+              schema: { type: 'string', example: '30' },
+            },
+          }),
+    },
     content: { 'application/problem+json': { schema: { $ref: getSchemaPath(ProblemDetailsDto) } } },
   };
 }

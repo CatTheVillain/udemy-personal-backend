@@ -31,6 +31,12 @@ npm run migration:run
 
 Minimal NestJS backend baseline for the Udemy Personal project.
 
+### Optional qualified Media uploads
+
+With `MEDIA_LOCAL_PROFILE=mdi005-qualified-local`, Media file uploads require a PostgreSQL
+server that supports `transaction_timeout`. PostgreSQL introduced this setting in version 17.
+The local Media upload profile was qualified on PostgreSQL 18.4.
+
 ## API
 
 The health-style Hello endpoint is available at `GET /api/v1/hello` and returns the current service greeting.
@@ -69,10 +75,11 @@ npm run start:dev
 
 ## Container image
 
-Build the production image from the repository root:
+Build the production image for `linux/amd64` from the repository root. On an arm64 host, use a
+builder that can execute amd64 build steps on a native amd64 node or through emulation.
 
 ```bash
-docker build --tag udemy-personal-backend:local .
+docker build --platform linux/amd64 --tag udemy-personal-backend:local .
 ```
 
 Run it with an external environment file that supplies the configuration listed above. Do not

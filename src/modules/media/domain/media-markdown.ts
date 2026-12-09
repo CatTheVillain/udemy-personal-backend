@@ -52,11 +52,22 @@ interface MutableMarkdownList {
   readonly items: (readonly MarkdownInline[])[];
 }
 
+interface InlineLinkMatch {
+  readonly endLabel: number;
+  readonly endLink: number;
+}
+
+type InlineLinkReader = (openingIndex: number) => Optional<Nullable<InlineLinkMatch>>;
+
 const LIST_ITEM = /^\s{0,3}([-+*]|\d{1,9}[.)])\s+(.+)$/u;
-const HEADING = /^\s{0,3}(#{1,6})[ \t]+(.+?)\s*#*\s*$/u;
+const HEADING_PREFIX = /^\s{0,3}(#{1,6})[ \t]+(?=.)/u;
 const FENCE = /^\s{0,3}(\x60{3,}|~{3,})([^~\x60]*)$/u;
+const CLOSING_FENCE = /^ {0,3}(\x60{3,}|~{3,})\s*$/u;
 const UNSUPPORTED_BLOCK = /^\s*(?::::|\{[%{]|!include\b|\[[^\]]+\]:)/u;
 const UNSUPPORTED_CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uD800-\uDFFF]/u;
+const INLINE_ESCAPE = /[!#*[\]()_\\\x60<>]/u;
+const HTTPS_PREFIX_LENGTH = 'https://'.length;
+const FORBIDDEN_LINK_CHARACTER = /[\s\\<>\u0000-\u001F]/u;
 const MAX_INLINE_DEPTH = 8;
 
 /** Parses the authored subset into a closed document. Raw HTML stays literal text. */
@@ -82,8 +93,8 @@ export function parseMediaMarkdown(source: string): Nullable<SanitizedMarkdown> 
 
   for (const line of lines) {
     if (fence !== undefined) {
-      const trimmed = line.trim();
-      if (trimmed.length >= fence.length && [...trimmed].every((marker) => marker === fence?.[0])) {
+      const closingFence = CLOSING_FENCE.exec(line)?.[1];
+      if (closingFence?.startsWith(fence)) {
         blocks.push({ kind: 'code_block', value: code.join('\n') });
         fence = undefined;
         code = [];
@@ -95,7 +106,7 @@ export function parseMediaMarkdown(source: string): Nullable<SanitizedMarkdown> 
 
     if (UNSUPPORTED_BLOCK.test(line)) return null;
     const openingFence = FENCE.exec(line)?.[1];
-    const heading = HEADING.exec(line);
+    const heading = HEADING_PREFIX.exec(line);
     const item = LIST_ITEM.exec(line);
     if (openingFence !== undefined || heading !== null || item !== null || line.trim() === '') {
       if (!flushParagraph()) return null;
@@ -115,8 +126,8 @@ export function parseMediaMarkdown(source: string): Nullable<SanitizedMarkdown> 
 
     if (openingFence !== undefined) {
       fence = openingFence;
-    } else if (heading?.[1] !== undefined && heading[2] !== undefined) {
-      const children = parseInline(heading[2]);
+    } else if (heading?.[1] !== undefined) {
+      const children = parseInline(headingContent(line.slice(heading[0].length)));
       if (children === null) return null;
       blocks.push({ kind: 'heading', level: heading[1].length, children });
     } else if (line.trim() !== '') {
@@ -126,6 +137,16 @@ export function parseMediaMarkdown(source: string): Nullable<SanitizedMarkdown> 
   if (fence !== undefined || !flushParagraph()) return null;
   const document: SanitizedMarkdown = { blocks };
   return isSanitizedMediaMarkdown(document, Buffer.byteLength(source)) ? document : null;
+}
+
+function headingContent(source: string): string {
+  const content = source.trimEnd();
+  let closingStart = content.length;
+  while (content.charAt(closingStart - 1) === '#') closingStart -= 1;
+  if (closingStart < content.length && /\s/u.test(content.charAt(closingStart - 1))) {
+    return content.slice(0, closingStart).trimEnd();
+  }
+  return content || source;
 }
 
 /** Checks the closed document and its nonblank content for authoring and persisted readiness. */
@@ -235,6 +256,7 @@ function parseInline(
 ): Nullable<readonly MarkdownInline[]> {
   if (depth > MAX_INLINE_DEPTH) return null;
   const result: MarkdownInline[] = [];
+  const readLink = createInlineLinkReader(source, insideLink);
   let literal = '';
 
   const flushLiteral = (): void => {
@@ -245,7 +267,7 @@ function parseInline(
 
   for (let index = 0; index < source.length;) {
     const character = source.charAt(index);
-    if (character === '\\' && /[!#*[\]()_\\\x60<>]/u.test(source.charAt(index + 1))) {
+    if (character === '\\' && INLINE_ESCAPE.test(source.charAt(index + 1))) {
       literal += source.charAt(index + 1);
       index += 2;
       continue;
@@ -259,8 +281,7 @@ function parseInline(
       return null;
 
     if (character === '\x60') {
-      let endOfDelimiter = index + 1;
-      while (source.charAt(endOfDelimiter) === '\x60') endOfDelimiter += 1;
+      const endOfDelimiter = endOfCodeDelimiter(source, index);
       const delimiter = source.slice(index, endOfDelimiter);
       const close = closeCodeSpan(source, delimiter, endOfDelimiter);
       if (close !== -1) {
@@ -275,17 +296,16 @@ function parseInline(
     }
 
     if (character === '[') {
-      const endLabel = nextUnescaped(source, ']', index + 1);
-      if (endLabel !== -1 && source.charAt(endLabel + 1) === '[') return null;
-      if (endLabel !== -1 && source.charAt(endLabel + 1) === '(') {
-        const endLink = nextUnescaped(source, ')', endLabel + 2);
-        if (insideLink || endLink === -1) return null;
-        const url = safeLink(source.slice(endLabel + 2, endLink));
-        const children = parseInline(source.slice(index + 1, endLabel), depth + 1, true);
-        if (url === null || children === null || children.length === 0) return null;
+      const link = readLink(index);
+      if (link === null) return null;
+      if (link !== undefined) {
+        const href = safeLink(source.slice(link.endLabel + 2, link.endLink));
+        if (href === null) return null;
+        const children = parseInline(source.slice(index + 1, link.endLabel), depth + 1, true);
+        if (children === null || children.length === 0) return null;
         flushLiteral();
-        result.push({ kind: 'link', href: url, children });
-        index = endLink + 1;
+        result.push({ kind: 'link', href, children });
+        index = link.endLink + 1;
         continue;
       }
     }
@@ -293,12 +313,10 @@ function parseInline(
     if (character === '*' || character === '_') {
       const delimiter = source.charAt(index + 1) === character ? character.repeat(2) : character;
       const start = index + delimiter.length;
-      const close = nextUnescaped(source, delimiter, start);
-      if (
-        close > start &&
-        !/\s/u.test(source.charAt(start)) &&
-        !/\s/u.test(source.charAt(close - 1))
-      ) {
+      const close = /\s/u.test(source.charAt(start))
+        ? -1
+        : closeEmphasis(source, delimiter, start, readLink);
+      if (close > start && !/\s/u.test(source.charAt(close - 1))) {
         const children = parseInline(source.slice(start, close), depth + 1, insideLink);
         if (children === null) return null;
         flushLiteral();
@@ -315,15 +333,126 @@ function parseInline(
   return result;
 }
 
-function nextUnescaped(source: string, delimiter: string, start: number): number {
-  let position = source.indexOf(delimiter, start);
-  while (position !== -1) {
-    let escapes = 0;
-    while (source.charAt(position - escapes - 1) === '\\') escapes += 1;
-    if (escapes % 2 === 0) return position;
-    position = source.indexOf(delimiter, position + delimiter.length);
+function createInlineLinkReader(source: string, insideLink: boolean): InlineLinkReader {
+  let closingBrackets: Optional<Int32Array>;
+  let closingDestinations: Optional<Int32Array>;
+  const matches = new Map<number, Nullable<InlineLinkMatch>>();
+
+  return (openingIndex) => {
+    closingBrackets ??= indexClosingBrackets(source);
+    const endLabel = closingBrackets[openingIndex + 1] ?? -1;
+    if (endLabel === -1) return undefined;
+    const next = source.charAt(endLabel + 1);
+    if (next === '[') return null;
+    if (next !== '(') return undefined;
+    if (insideLink) return null;
+
+    const known = matches.get(endLabel);
+    if (known !== undefined) return known;
+    closingDestinations ??= indexClosingLinkDestinations(source);
+    const endLink = closingDestinations[endLabel + 1] ?? 0;
+    const match =
+      endLink !== 0 && hasSafeLinkAuthority(source, endLabel + 2, endLink)
+        ? { endLabel, endLink }
+        : null;
+    matches.set(endLabel, match);
+    return match;
+  };
+}
+
+function hasSafeLinkAuthority(source: string, start: number, end: number): boolean {
+  const authorityStart = start + HTTPS_PREFIX_LENGTH;
+  if (authorityStart >= end || !/^https:\/\/$/i.test(source.slice(start, authorityStart))) {
+    return false;
+  }
+
+  let authorityEnd = authorityStart;
+  while (authorityEnd < end && !/[/?#]/u.test(source.charAt(authorityEnd))) authorityEnd += 1;
+  // The destination index already screened the suffix. Leave its normalization to the parser.
+  return safeLink(source.slice(start, authorityEnd)) !== null;
+}
+
+function indexClosingBrackets(source: string): Int32Array {
+  const closingBrackets = new Int32Array(source.length);
+  let start = 0;
+  let escaped = false;
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source.charAt(index);
+    if (character === '\\') {
+      escaped = !escaped;
+      continue;
+    }
+    if (character === ']' && !escaped) {
+      closingBrackets.fill(index, start, index + 1);
+      start = index + 1;
+    }
+    escaped = false;
+  }
+  closingBrackets.fill(-1, start);
+  return closingBrackets;
+}
+
+function indexClosingLinkDestinations(source: string): Int32Array {
+  const closingDestinations = new Int32Array(source.length);
+  const openingParentheses: number[] = [];
+  let lastForbidden = -1;
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source.charAt(index);
+    if (character === '(') {
+      openingParentheses.push(index);
+    } else if (character === ')') {
+      const opening = openingParentheses.pop();
+      // A closing index of zero represents an unmatched or already-invalid destination.
+      if (opening !== undefined && lastForbidden < opening) closingDestinations[opening] = index;
+    } else if (FORBIDDEN_LINK_CHARACTER.test(character)) {
+      lastForbidden = index;
+    }
+  }
+  return closingDestinations;
+}
+
+function closeEmphasis(
+  source: string,
+  delimiter: string,
+  start: number,
+  readLink: InlineLinkReader,
+): number {
+  for (let index = start; index < source.length;) {
+    const character = source.charAt(index);
+    if (character === '\\') {
+      if (source.startsWith(delimiter, index + 1)) {
+        index += delimiter.length + 1;
+        continue;
+      }
+      if (INLINE_ESCAPE.test(source.charAt(index + 1))) {
+        index += 2;
+        continue;
+      }
+    }
+    if (character === '[') {
+      const link = readLink(index);
+      if (link !== undefined && link !== null) {
+        index = link.endLink + 1;
+        continue;
+      }
+    }
+    if (character === '\x60') {
+      const end = endOfCodeDelimiter(source, index);
+      const codeDelimiter = source.slice(index, end);
+      const close = closeCodeSpan(source, codeDelimiter, end);
+      index = close === -1 ? end : close + codeDelimiter.length;
+      continue;
+    }
+    if (source.startsWith(delimiter, index)) return index;
+    index += 1;
   }
   return -1;
+}
+
+function endOfCodeDelimiter(source: string, start: number): number {
+  let end = start + 1;
+  while (source.charAt(end) === '\x60') end += 1;
+  return end;
 }
 
 function closeCodeSpan(source: string, delimiter: string, start: number): number {
@@ -344,7 +473,7 @@ function safeLink(destination: string): Nullable<string> {
   if (
     authority === undefined ||
     authority.includes('@') ||
-    /[\s\\<>\u0000-\u001F]/u.test(destination)
+    FORBIDDEN_LINK_CHARACTER.test(destination)
   ) {
     return null;
   }

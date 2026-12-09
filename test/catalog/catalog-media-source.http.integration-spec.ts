@@ -8,12 +8,13 @@ import { inflateSync } from 'node:zlib';
 import type { INestApplication } from '@nestjs/common';
 import { Test as NestTest } from '@nestjs/testing';
 import request, { type Response, type Test } from 'supertest';
-import type { DataSource } from 'typeorm';
+import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../src/app.module';
 import { configureApplication } from '../../src/main';
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import type {
+  MediaAdmitFileCommand,
   MediaFileKind,
   MediaIngestResult,
   MediaValidatedFile,
@@ -34,7 +35,14 @@ import {
   type MediaStorageReceipt,
   type MediaStorageVerification,
 } from '../../src/modules/media/application/interfaces/media-storage.port';
+import { MediaIngestService } from '../../src/modules/media/application/services/media-ingest.service';
 import { Mp4StructureValidator } from '../../src/modules/media/infrastructure/ingress/mp4-structure-validator';
+import { TypeOrmMediaOwnerIngestLeaseRepository } from '../../src/modules/media/infrastructure/persistence/repositories/typeorm-media-owner-ingest-lease.repository';
+import {
+  EMPTY_VIDEO_WITH_AUDIO,
+  FRAGMENTED_VIDEO,
+  ORDINARY_VIDEO,
+} from '../fixtures/catalog-media-mp4.fixture';
 import { readMediaMemberships } from '../fixtures/catalog-media-source.fixture';
 import {
   createIsolatedPostgresDatabaseOptions,
@@ -102,6 +110,17 @@ interface OperationFacts {
   readonly storage_marker: string;
   readonly get_authorized: boolean;
 }
+
+interface OwnerLease {
+  readonly admission_token: string;
+}
+
+interface AdmissionCommitBarrier {
+  readonly reached: Promise<void>;
+  finish(): Promise<void>;
+}
+
+type AdmissionCommitOutcome = 'commit' | 'rollback' | 'release-error';
 
 function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -373,6 +392,61 @@ describe('Mounted Catalog Media source ingest', () => {
         "expires_at = now() - interval '1 second' WHERE owner_id = $1",
       [owner.userId],
     );
+  }
+
+  async function ownerLeases(lock = false): Promise<readonly OwnerLease[]> {
+    return observer.query(
+      'SELECT admission_token FROM "' +
+        plan.schemaName +
+        '".media_owner_ingest_leases WHERE owner_id = $1' +
+        (lock ? ' FOR UPDATE' : ''),
+      [owner.userId],
+    );
+  }
+
+  function admissionCommand(target: FileTarget): MediaAdmitFileCommand {
+    return {
+      actorId: owner.userId,
+      courseId: target.courseId,
+      revisionId: target.revisionId,
+      stableLessonId: target.stableLessonId,
+      operationLocator: target.operationLocator,
+      contentKind: 'VIDEO',
+      byteLength: VIDEO.length,
+    };
+  }
+
+  function holdAdmissionCommit(outcome: AdmissionCommitOutcome): AdmissionCommitBarrier {
+    const appDataSource = primary.get(DataSource);
+    const runner = appDataSource.createQueryRunner();
+    const nextRunner = jest.spyOn(appDataSource, 'createQueryRunner').mockReturnValueOnce(runner);
+    const commit = runner.commitTransaction.bind(runner);
+    const release = runner.release.bind(runner);
+    const reached = latch();
+    const acknowledge = latch();
+    const released = latch();
+    jest.spyOn(runner, 'release').mockImplementationOnce(async () => {
+      try {
+        await release();
+        if (outcome === 'release-error') throw new Error('Injected failure after driver release.');
+      } finally {
+        released.open();
+      }
+    });
+    jest.spyOn(runner, 'commitTransaction').mockImplementationOnce(async () => {
+      if (outcome !== 'rollback') await commit();
+      reached.open();
+      await acknowledge.reached;
+      if (outcome === 'rollback') throw new Error('Injected failure before COMMIT.');
+    });
+    return {
+      reached: reached.reached,
+      finish: async (): Promise<void> => {
+        acknowledge.open();
+        nextRunner.mockRestore();
+        await within(released.reached);
+      },
+    };
   }
 
   async function revisionState(target: Draft): Promise<CatalogRevisionState> {
@@ -684,8 +758,57 @@ describe('Mounted Catalog Media source ingest', () => {
     await post(primary, owner, draftPath(target) + '/submit')
       .send({})
       .expect(200);
-    expectProblem(await put(primary, owner, target, VIDEO), 409, 'MEDIA_SOURCE_DRAFT_CONFLICT');
+    const conflict = await put(primary, owner, target, VIDEO);
+    expectProblem(conflict, 409, 'MEDIA_SOURCE_DRAFT_CONFLICT');
+    expect(conflict.headers['retry-after']).toBeUndefined();
     expect(storage.events).toEqual(['PUT', 'HEAD', 'GET']);
+  });
+
+  it.each([
+    ['ordinary video', ORDINARY_VIDEO],
+    ['self-contained fragmented video', FRAGMENTED_VIDEO],
+  ])('accepts MP4 with linked samples: %s', async (_label, bytes) => {
+    const target = await createTarget(bytes);
+
+    expectReady(await put(primary, owner, target, bytes), target);
+    expect(await facts(target)).toMatchObject({
+      state: 'READY',
+      receipt_kind: 'VIDEO',
+      receipt_sha256: sha256(bytes),
+      receipt_byte_length: bytes.length,
+      verified_at: expect.any(Date),
+    });
+    expect(storage.events).toEqual(['PUT', 'HEAD', 'GET']);
+  });
+
+  it('rejects MP4 with audio samples but no video samples even when the declaration matches', async () => {
+    const target = await createTarget(EMPTY_VIDEO_WITH_AUDIO);
+    const response = await put(primary, owner, target, EMPTY_VIDEO_WITH_AUDIO);
+
+    expect(ingress.validations).toBe(1);
+    expect({
+      status: response.status,
+      events: storage.events,
+      operation: await facts(target),
+    }).toEqual({
+      status: 400,
+      events: [],
+      operation: expect.objectContaining({
+        state: 'PENDING',
+        receipt_kind: null,
+        receipt_byte_length: null,
+        receipt_sha256: null,
+        receipt_marker: null,
+        receipt_accepted_at: null,
+        fence: null,
+        put_count: 0,
+        head_count: 0,
+        get_authorized: false,
+        verified_at: null,
+      }),
+    });
+    expectProblem(response, 400, 'REQUEST_INVALID');
+    expect(response.body.detail).toBe('The request is invalid.');
   });
 
   it('rejects missing auth/CSRF, foreign/forged scope, raw framing, bad MP4 and unavailable storage', async () => {
@@ -1005,6 +1128,186 @@ describe('Mounted Catalog Media source ingest', () => {
     expect(storage.events).toEqual(['PUT', 'HEAD']);
   });
 
+  it.each(['commit', 'release-error'] as const)(
+    'removes a committed admission when the upload is cancelled before commit acknowledgement (%s)',
+    async (outcome) => {
+      const target = await createTarget();
+      const pending = await facts(target);
+      const barrier = holdAdmissionCommit(outcome);
+      const controller = new AbortController();
+      const upload = primary
+        .get(MediaIngestService)
+        .upload(admissionCommand(target), Readable.from([VIDEO]), controller.signal);
+      const debited = { ...pending, admission_count: pending.admission_count + 1 };
+      try {
+        await within(barrier.reached);
+        expect(await ownerLeases()).toEqual([{ admission_token: expect.any(String) }]);
+        expect(await facts(target)).toEqual(debited);
+        controller.abort();
+        await expect(within(upload, 2000)).resolves.toEqual({
+          kind: 'refused',
+          reason: 'UNAVAILABLE',
+        });
+        expect(ingress.reservations).toBe(0);
+        expect(storage.events).toEqual([]);
+      } finally {
+        controller.abort();
+        await barrier.finish();
+        await within(upload);
+      }
+
+      await expect(
+        waitFor(async () => (await ownerLeases()).length === 0),
+      ).resolves.toBeUndefined();
+      expect(await facts(target)).toEqual(debited);
+      expect(ingress.reservations).toBe(0);
+      expect(storage.events).toEqual([]);
+    },
+  );
+
+  it('preserves the admission budget when the cancelled admission rolls back before commit', async () => {
+    const target = await createTarget();
+    const pending = await facts(target);
+    const barrier = holdAdmissionCommit('rollback');
+    const controller = new AbortController();
+    const upload = primary
+      .get(MediaIngestService)
+      .upload(admissionCommand(target), Readable.from([VIDEO]), controller.signal);
+    try {
+      await within(barrier.reached);
+      expect(await ownerLeases()).toEqual([]);
+      expect(await facts(target)).toEqual(pending);
+      controller.abort();
+      await expect(within(upload, 2000)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'UNAVAILABLE',
+      });
+    } finally {
+      controller.abort();
+      await barrier.finish();
+      await within(upload);
+    }
+    expect(await ownerLeases()).toEqual([]);
+    expect(await facts(target)).toEqual(pending);
+    expect(ingress.reservations).toBe(0);
+    expect(storage.events).toEqual([]);
+    expectReady(await put(primary, owner, target, VIDEO), target);
+  });
+
+  it('releases a successful admission delivered after the upload ingress deadline', async () => {
+    const target = await createTarget();
+    const pending = await facts(target);
+    const persistence = primary.get<MediaIngestPersistencePort>(MEDIA_INGEST_PERSISTENCE_PORT);
+    const admit = persistence.admit.bind(persistence);
+    const admitted = latch();
+    const deliver = latch();
+    const delivered = latch();
+    const admissionSpy = jest
+      .spyOn(persistence, 'admit')
+      .mockImplementationOnce(async (...args) => {
+        const result = await admit(...args);
+        if (result.kind !== 'ok') throw new Error('The real admission was refused.');
+        admitted.open();
+        await deliver.reached;
+        delivered.open();
+        return result;
+      });
+    const ingressDeadline = new AbortController();
+    const disconnected = new AbortController();
+    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+    // Advance the ingress timer alone once the real persistence call has committed and fulfilled.
+    const timeout = jest
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementationOnce(nativeTimeout)
+      .mockReturnValueOnce(ingressDeadline.signal);
+    const upload = primary
+      .get(MediaIngestService)
+      .upload(admissionCommand(target), Readable.from([VIDEO]), disconnected.signal);
+    const timerCalls = timeout.mock.calls.length;
+    timeout.mockRestore();
+    const debited = { ...pending, admission_count: pending.admission_count + 1 };
+    try {
+      expect(timerCalls).toBe(2);
+      await within(admitted.reached);
+      expect(await ownerLeases()).toEqual([{ admission_token: expect.any(String) }]);
+      expect(await facts(target)).toEqual(debited);
+      ingressDeadline.abort();
+      await expect(within(upload, 2000)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'UNAVAILABLE',
+      });
+      expect(disconnected.signal.aborted).toBe(false);
+    } finally {
+      ingressDeadline.abort();
+      deliver.open();
+      admissionSpy.mockRestore();
+      await within(upload);
+      await within(delivered.reached);
+    }
+    await expect(waitFor(async () => (await ownerLeases()).length === 0)).resolves.toBeUndefined();
+    expect(await facts(target)).toEqual(debited);
+    expect(ingress.reservations).toBe(0);
+    expect(storage.events).toEqual([]);
+  });
+
+  it('preserves the next owner lease when the cancelled admission is acknowledged late', async () => {
+    const target = await createTarget();
+    const pending = await facts(target);
+    const persistence = primary.get<MediaIngestPersistencePort>(MEDIA_INGEST_PERSISTENCE_PORT);
+    const barrier = holdAdmissionCommit('commit');
+    const controller = new AbortController();
+    const upload = primary
+      .get(MediaIngestService)
+      .upload(admissionCommand(target), Readable.from([VIDEO]), controller.signal);
+    const repository = TypeOrmMediaOwnerIngestLeaseRepository.prototype;
+    const realRelease = repository.release;
+    const releaseCompleted = latch();
+    const releaseSpy = jest.spyOn(repository, 'release').mockImplementation(async function (
+      this: TypeOrmMediaOwnerIngestLeaseRepository,
+      ownerId,
+      token,
+    ) {
+      await realRelease.call(this, ownerId, token);
+      releaseCompleted.open();
+    });
+    try {
+      try {
+        await within(barrier.reached);
+        const [oldLease] = await ownerLeases();
+        if (oldLease === undefined) throw new Error('The original lease did not commit.');
+        controller.abort();
+        await expect(within(upload, 2000)).resolves.toEqual({
+          kind: 'refused',
+          reason: 'UNAVAILABLE',
+        });
+        await expireOwnerLease();
+        const deadline = { signal: AbortSignal.timeout(5000), remainingMs: () => 5000 };
+        const replacement = await persistence.admit(admissionCommand(target), deadline);
+        if (replacement.kind !== 'ok') throw new Error('The replacement admission was refused.');
+        expect(replacement.value.admissionToken).not.toBe(oldLease.admission_token);
+        await barrier.finish();
+        await within(releaseCompleted.reached);
+        expect(releaseSpy).toHaveBeenCalledWith(owner.userId, oldLease.admission_token);
+        // A wrong owner-only DELETE would hold the replacement row until its transaction ends.
+        expect(await ownerLeases(true)).toEqual([
+          { admission_token: replacement.value.admissionToken },
+        ]);
+        expect(await facts(target)).toEqual({
+          ...pending,
+          admission_count: pending.admission_count + 2,
+        });
+        expect(ingress.reservations).toBe(0);
+        expect(storage.events).toEqual([]);
+      } finally {
+        controller.abort();
+        await barrier.finish();
+        await within(upload);
+      }
+    } finally {
+      releaseSpy.mockRestore();
+    }
+  });
+
   it('limits a PostgreSQL Course lock wait without leaving a durable late admission', async () => {
     const target = await createTarget();
     const pending = await facts(target);
@@ -1086,12 +1389,19 @@ describe('Mounted Catalog Media source ingest', () => {
   it('fails closed before storage when the mounted runtime has no PDF validator', async () => {
     const bytes = Buffer.from('%PDF-1.7\n%%EOF\n');
     const target = await createTarget(bytes, 'PDF');
-    // Use the real runtime ingress for this refusal, not the Windows VIDEO test substitute.
-    const module = await NestTest.createTestingModule({ imports: [AppModule] })
+    const moduleBuilder = NestTest.createTestingModule({ imports: [AppModule] })
       .overrideProvider(MEDIA_STORAGE_PORT)
-      .useValue(storage)
-      .compile();
-    secondary = module.createNestApplication({ logger: false });
+      .useValue(storage);
+    const previousProfile = process.env.MEDIA_LOCAL_PROFILE;
+    // Nest selects the real ingress while compiling the module.
+    delete process.env.MEDIA_LOCAL_PROFILE;
+    try {
+      const module = await moduleBuilder.compile();
+      secondary = module.createNestApplication({ logger: false });
+    } finally {
+      if (previousProfile === undefined) delete process.env.MEDIA_LOCAL_PROFILE;
+      else process.env.MEDIA_LOCAL_PROFILE = previousProfile;
+    }
     configureApplication(secondary);
     await secondary.init();
     expectProblem(await put(secondary, owner, target, bytes), 503, 'MEDIA_SOURCE_UNAVAILABLE');

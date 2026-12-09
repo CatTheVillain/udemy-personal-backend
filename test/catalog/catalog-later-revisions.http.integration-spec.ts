@@ -75,6 +75,7 @@ interface OpenApiSchema {
   readonly items?: OpenApiSchema;
   readonly oneOf?: readonly OpenApiSchema[];
   readonly discriminator?: OpenApiDiscriminator;
+  readonly not?: OpenApiSchema;
 }
 
 interface OpenApiDiscriminator {
@@ -84,6 +85,7 @@ interface OpenApiDiscriminator {
 
 interface OpenApiResponse {
   readonly content?: Record<string, unknown>;
+  readonly headers?: Record<string, unknown>;
 }
 
 interface OpenApiOperation {
@@ -353,12 +355,14 @@ describe('Catalog later revisions HTTP', () => {
       '/api/v1/courses/{courseId}/initial-candidates/{revisionId}/replace',
       '/api/v1/courses/{courseId}/revisions',
     ];
-    const declarations = authoringPaths.map((path) => {
+    const lessons = authoringPaths.map((path) => {
       const requestSchema = paths[path]?.post?.requestBody?.content?.['application/json']?.schema;
-      const lesson = requestSchema?.properties?.lessons?.items;
-      expect(lesson).toMatchObject({
-        not: { required: expect.arrayContaining(['mediaSource', 'contentProvenanceId']) },
-      });
+      return requestSchema?.properties?.lessons?.items;
+    });
+    expect(lessons.map((lesson) => [...(lesson?.not?.required ?? [])].sort())).toEqual(
+      authoringPaths.map(() => ['contentProvenanceId', 'mediaSource']),
+    );
+    const declarations = lessons.map((lesson) => {
       expect(lesson?.required).not.toContain('mediaSource');
       return lesson?.properties?.mediaSource;
     });
@@ -400,6 +404,42 @@ describe('Catalog later revisions HTTP', () => {
         maxLength: 16384,
         description: expect.stringMatching(/16,384 UTF-8 bytes/),
       },
+    });
+  });
+
+  it('documents Retry-After for Media unavailability and only busy upload conflicts', async () => {
+    const document = await request(app.getHttpServer()).get('/api/v1/docs-json').expect(200);
+    const paths = document.body.paths as Record<string, Record<string, OpenApiOperation>>;
+    const listPath = '/api/v1/courses/{courseId}/revisions/{revisionId}/media-sources';
+    const list = paths[listPath]?.get?.responses;
+    const upload = paths[`${listPath}/{stableLessonId}/content`]?.put?.responses;
+    const noStore = { schema: { type: 'string', example: 'no-store' } };
+    const retryAfter = { required: false, schema: { type: 'string', example: '30' } };
+    const unavailableRetryAfter = {
+      ...retryAfter,
+      description: expect.stringMatching(/\bonly for MEDIA_SOURCE_UNAVAILABLE\b/iu),
+    };
+    const problem = { schema: { $ref: '#/components/schemas/ProblemDetailsDto' } };
+    for (const responses of [list, upload]) {
+      expect(responses?.['200']?.headers?.['Cache-Control']).toEqual(noStore);
+      for (const status of ['409', '503']) {
+        expect(responses?.[status]?.headers?.['Cache-Control']).toEqual(noStore);
+        expect(responses?.[status]?.content?.['application/problem+json']).toEqual(problem);
+      }
+    }
+    expect({
+      listConflict: list?.['409']?.headers?.['Retry-After'],
+      uploadConflict: upload?.['409']?.headers?.['Retry-After'],
+      listUnavailable: list?.['503']?.headers?.['Retry-After'],
+      uploadUnavailable: upload?.['503']?.headers?.['Retry-After'],
+    }).toEqual({
+      listConflict: undefined,
+      uploadConflict: {
+        ...retryAfter,
+        description: expect.stringMatching(/\bonly for MEDIA_SOURCE_BUSY\b/iu),
+      },
+      listUnavailable: unavailableRetryAfter,
+      uploadUnavailable: unavailableRetryAfter,
     });
   });
 

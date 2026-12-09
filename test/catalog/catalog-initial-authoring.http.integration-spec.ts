@@ -719,6 +719,128 @@ describe('Catalog initial authoring HTTP', () => {
     });
   });
 
+  it('lists a mixed draft only when its durable TEXT forms a bounded Markdown document', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const schema = `"${plan.schemaName}"`;
+    const list = (draft: InitialCourseResponse): Test =>
+      request(app.getHttpServer())
+        .get(
+          `/api/v1/courses/${draft.courseId}/revisions/${draft.currentInitialCandidateId}/media-sources`,
+        )
+        .set('Cookie', owner.cookie);
+    const createDraft = async (markdown: string): Promise<InitialCourseResponse> => {
+      const response = await postMediaAuthoring(app, owner, '/api/v1/courses', [
+        ...MEDIA_SOURCE_LESSONS.slice(0, 2),
+        { ...TEXT_SOURCE_LESSON, mediaSource: { kind: 'NEW_TEXT', markdown } },
+        { title: 'Legacy lesson', order: 3, contentProvenanceId: null },
+      ]).expect(201);
+      return response.body.data;
+    };
+    const control = await createDraft('Valid text');
+    const members = await readMediaMemberships(
+      observer,
+      plan.schemaName,
+      control.currentInitialCandidateId,
+    );
+    expect(members).toHaveLength(4);
+    const listed = await list(control).expect(200).expect('Cache-Control', 'no-store');
+    expect(listed.body.data).toHaveLength(3);
+    expect(listed.body.data).toEqual(
+      expect.arrayContaining([
+        {
+          stableLessonId: members[0]?.stable_lesson_id,
+          kind: 'VIDEO',
+          state: 'NOT_READY',
+          operationLocator: expect.stringMatching(/^[A-Za-z0-9_-]{1,128}$/u),
+        },
+        {
+          stableLessonId: members[1]?.stable_lesson_id,
+          kind: 'PDF',
+          state: 'NOT_READY',
+          operationLocator: expect.stringMatching(/^[A-Za-z0-9_-]{1,128}$/u),
+        },
+        { stableLessonId: members[2]?.stable_lesson_id, kind: 'TEXT', state: 'READY' },
+      ]),
+    );
+
+    // Change only the inserted fixture rows; the normal immutable-update guard stays enabled.
+    await observer.query(`
+      CREATE FUNCTION ${schema}.store_readback_fixtures() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        CASE NEW.text_document #>> '{blocks,0,children,0,value}'
+          WHEN 'Malformed TEXT fixture' THEN
+            NEW.text_document := NEW.text_document || '{"fixtureMarker":"private-readback-marker"}'::jsonb;
+          WHEN 'Oversized TEXT fixture' THEN
+            NEW.text_document := jsonb_set(NEW.text_document, '{blocks,0,children,0,value}',
+              to_jsonb(repeat('a', 16385)));
+          ELSE NULL;
+        END CASE;
+        RETURN NEW;
+      END;
+      $$;
+      CREATE TRIGGER trg_store_readback_fixtures BEFORE INSERT ON ${schema}.media_source_associations
+        FOR EACH ROW EXECUTE FUNCTION ${schema}.store_readback_fixtures()
+    `);
+    let malformed: InitialCourseResponse;
+    let oversized: InitialCourseResponse;
+    try {
+      malformed = await createDraft('Malformed TEXT fixture');
+      oversized = await createDraft('Oversized TEXT fixture');
+    } finally {
+      await observer.query(`
+        DROP TRIGGER trg_store_readback_fixtures ON ${schema}.media_source_associations;
+        DROP FUNCTION ${schema}.store_readback_fixtures()
+      `);
+    }
+
+    const readStored = async (): Promise<unknown> =>
+      observer.query(
+        `SELECT source.course_revision_id, source.content_kind, source.text_document,
+                to_jsonb(operation) AS operation
+         FROM ${schema}.media_source_associations source
+         LEFT JOIN ${schema}.media_file_operations operation ON operation.association_id = source.id
+         WHERE source.course_revision_id IN ($1, $2, $3)
+         ORDER BY source.course_revision_id, source.content_kind`,
+        [
+          control.currentInitialCandidateId,
+          malformed.currentInitialCandidateId,
+          oversized.currentInitialCandidateId,
+        ],
+      );
+    const rowCounts = await readMediaAuthoringRowCounts(observer, plan.schemaName);
+    const stored = await readStored();
+    expect(stored).toHaveLength(9);
+    expect(stored).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          course_revision_id: malformed.currentInitialCandidateId,
+          content_kind: 'TEXT',
+          text_document: expect.objectContaining({ fixtureMarker: 'private-readback-marker' }),
+        }),
+        expect.objectContaining({
+          course_revision_id: oversized.currentInitialCandidateId,
+          content_kind: 'TEXT',
+          text_document: {
+            blocks: [
+              { kind: 'paragraph', children: [{ kind: 'text', value: 'a'.repeat(16_385) }] },
+            ],
+          },
+        }),
+      ]),
+    );
+
+    const refusals = [await list(malformed), await list(oversized)];
+    expect(await readMediaAuthoringRowCounts(observer, plan.schemaName)).toEqual(rowCounts);
+    expect(await readStored()).toEqual(stored);
+    expect(refusals.map((response) => response.status)).toEqual([503, 503]);
+    for (const response of refusals) {
+      expect(response.headers['content-type']).toMatch(/^application\/problem\+json/u);
+      expect(response.body).toMatchObject({ status: 503, code: 'MEDIA_SOURCE_UNAVAILABLE' });
+      expect(response.body).not.toHaveProperty('data');
+      expect(response.text).not.toMatch(/private-readback-marker|operationLocator|text_document/u);
+    }
+  });
+
   it('C1 rejects server-owned fields through the real validation boundary', async () => {
     const instructor = await createInstructor(app, observer, plan);
     const response = await request(app.getHttpServer())

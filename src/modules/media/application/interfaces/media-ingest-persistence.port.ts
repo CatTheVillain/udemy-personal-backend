@@ -68,5 +68,6 @@ export interface MediaIngestPersistencePort {
     proof: MediaCompletionProof,
     deadline: MediaIngestDeadline,
   ): Promise<MediaIngestResult<void>>;
-  release(admission: MediaFileAdmission, deadline: MediaIngestDeadline): Promise<void>;
+  /** Deletes the exact lease in a separately bounded transaction, including after cancellation. */
+  release(admission: MediaFileAdmission): Promise<void>;
 }

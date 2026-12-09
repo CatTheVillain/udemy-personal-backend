@@ -2,13 +2,8 @@ import type {
   MediaFileStructureValidator,
   MediaRandomAccessFile,
 } from '../../application/interfaces/media-source-ingress.port';
+import { InvalidMp4, Mp4SampleLayout, type Mp4Box, type Mp4Source } from './mp4-sample-layout';
 import type { Optional } from '#shared/types/absence.types';
-
-interface Mp4Box {
-  readonly type: string;
-  readonly payload: number;
-  readonly end: number;
-}
 
 const MP4_BRANDS = new Set([
   'isom',
@@ -31,8 +26,6 @@ const MP4_BRANDS = new Set([
 const MAX_BOXES = 16_384;
 const MAX_BRAND_BYTES = 4096;
 
-class InvalidMp4 extends Error {}
-
 export class Mp4StructureValidator implements MediaFileStructureValidator {
   public async accepts(file: MediaRandomAccessFile, signal: AbortSignal): Promise<boolean> {
     try {
@@ -44,7 +37,7 @@ export class Mp4StructureValidator implements MediaFileStructureValidator {
   }
 }
 
-class Mp4Structure {
+class Mp4Structure implements Mp4Source {
   private remainingBoxes = MAX_BOXES;
 
   public constructor(
@@ -52,25 +45,35 @@ class Mp4Structure {
     private readonly signal: AbortSignal,
   ) {}
 
+  public get byteLength(): number {
+    return this.file.byteLength;
+  }
+
   public async isVideo(): Promise<boolean> {
-    const topLevel = this.boxes(0, this.file.byteLength);
-    let hasMovie = false;
-    let hasMedia = false;
+    let movie: Optional<Mp4Box>;
     let hasFileType = false;
-    for await (const box of topLevel) {
+    const fragments: Mp4Box[] = [];
+    const media: Mp4Box[] = [];
+    for await (const box of this.boxes(0, this.byteLength)) {
       if (!hasFileType) {
         if (box.type !== 'ftyp' || !(await this.hasMp4Brand(box))) return false;
         hasFileType = true;
       } else if (box.type === 'ftyp') {
         return false;
       } else if (box.type === 'moov') {
-        if (hasMovie || !(await this.hasVideoMetadata(box))) return false;
-        hasMovie = true;
-      } else if (box.type === 'mdat') {
-        hasMedia ||= box.end > box.payload;
+        if (movie !== undefined) return false;
+        movie = box;
+      } else if (box.type === 'moof') {
+        fragments.push(box);
+      } else if (box.type === 'mdat' && box.payload < box.end) {
+        media.push(box);
       }
     }
-    return hasFileType && hasMovie && hasMedia;
+    return (
+      movie !== undefined &&
+      media.length !== 0 &&
+      new Mp4SampleLayout(this, media).hasVideoSamples(movie, fragments)
+    );
   }
 
   private async hasMp4Brand(box: Mp4Box): Promise<boolean> {
@@ -84,49 +87,7 @@ class Mp4Structure {
     return false;
   }
 
-  private async hasVideoMetadata(movie: Mp4Box): Promise<boolean> {
-    let hasMovieHeader = false;
-    let hasVideoTrack = false;
-    for await (const box of this.boxes(movie.payload, movie.end)) {
-      if (box.type === 'mvhd') {
-        if (hasMovieHeader || box.payload === box.end) return false;
-        const version = (await this.read(box.payload, 1))[0];
-        const payloadLength = box.end - box.payload;
-        if (!(
-          (version === 0 && payloadLength === 100) ||
-          (version === 1 && payloadLength === 112)
-        )) {
-          return false;
-        }
-        hasMovieHeader = true;
-      } else if (box.type === 'trak') {
-        hasVideoTrack = (await this.isVideoTrack(box)) || hasVideoTrack;
-      }
-    }
-    return hasMovieHeader && hasVideoTrack;
-  }
-
-  private async isVideoTrack(track: Mp4Box): Promise<boolean> {
-    let media: Optional<Mp4Box>;
-    for await (const box of this.boxes(track.payload, track.end)) {
-      if (box.type !== 'mdia') continue;
-      if (media !== undefined) throw new InvalidMp4();
-      media = box;
-    }
-    if (media === undefined) throw new InvalidMp4();
-    let handler: Optional<string>;
-    for await (const box of this.boxes(media.payload, media.end)) {
-      if (box.type !== 'hdlr') continue;
-      if (handler !== undefined || box.end - box.payload < 24) throw new InvalidMp4();
-      const bytes = await this.read(box.payload, 12);
-      if (bytes.readUInt32BE(0) !== 0) throw new InvalidMp4();
-      handler = bytes.toString('latin1', 8, 12);
-    }
-    if (handler === undefined) throw new InvalidMp4();
-    return handler === 'vide';
-  }
-
-  private async *boxes(start: number, end: number): AsyncGenerator<Mp4Box> {
+  public async *boxes(start: number, end: number): AsyncGenerator<Mp4Box> {
     let cursor = start;
     while (cursor < end) {
       if (this.remainingBoxes-- === 0 || end - cursor < 8) throw new InvalidMp4();
@@ -146,12 +107,12 @@ class Mp4Structure {
         size = end - cursor;
       }
       if (size < headerLength || size > end - cursor) throw new InvalidMp4();
-      yield { type, payload: cursor + headerLength, end: cursor + size };
+      yield { type, start: cursor, payload: cursor + headerLength, end: cursor + size };
       cursor += size;
     }
   }
 
-  private async read(position: number, length: number): Promise<Buffer> {
+  public async read(position: number, length: number): Promise<Buffer> {
     this.signal.throwIfAborted();
     const value = await this.file.read(position, length);
     this.signal.throwIfAborted();

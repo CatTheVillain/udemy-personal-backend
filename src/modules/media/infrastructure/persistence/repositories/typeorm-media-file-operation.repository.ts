@@ -7,17 +7,24 @@ import type {
   MediaAuthorSource,
   MediaSourceKind,
 } from '../../../application/contracts/media-ingest.contracts';
+import { MEDIA_DOCUMENT_BYTES } from '../../../application/contracts/media-source.contracts';
+import { isSanitizedMediaMarkdown } from '../../../domain/media-markdown';
 import {
   MediaFileOperationEntity,
   type MediaFileOperationState,
 } from '../entities/media-file-operation.entity';
 import { MediaSourceAssociationEntity } from '../entities/media-source-association.entity';
+import {
+  BOUNDED_STORED_MARKDOWN_SELECTION,
+  MAX_STORED_MARKDOWN_BYTES,
+} from './typeorm-media-source-association.repository';
 
 interface MediaAuthorSourceRow {
   readonly stableLessonId: string;
   readonly kind: MediaSourceKind;
   readonly operationLocator: Nullable<string>;
   readonly state: Nullable<MediaFileOperationState>;
+  readonly textDocument: unknown;
 }
 
 export class TypeOrmMediaFileOperationRepository {
@@ -82,16 +89,19 @@ export class TypeOrmMediaFileOperationRepository {
       .addSelect('source.contentKind', 'kind')
       .addSelect('operation.locator', 'operationLocator')
       .addSelect('operation.state', 'state')
+      .addSelect(BOUNDED_STORED_MARKDOWN_SELECTION, 'textDocument')
       .where('source.courseId = :courseId AND source.courseRevisionId = :revisionId', {
         courseId: scope.courseId,
         revisionId: scope.revisionId,
       })
+      .setParameter('maxTextBytes', MAX_STORED_MARKDOWN_BYTES)
       .orderBy('source.stableLessonId', 'ASC')
       .getRawMany<MediaAuthorSourceRow>();
 
     const sources: MediaAuthorSource[] = [];
     for (const row of rows) {
       if (row.kind === 'TEXT') {
+        if (!isSanitizedMediaMarkdown(row.textDocument, MEDIA_DOCUMENT_BYTES)) return null;
         sources.push({ stableLessonId: row.stableLessonId, kind: row.kind, state: 'READY' });
         continue;
       }
