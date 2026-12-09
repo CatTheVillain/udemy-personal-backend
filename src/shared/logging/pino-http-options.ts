@@ -39,6 +39,7 @@ export function createPinoHttpOptions(): Options<IncomingMessage, ServerResponse
       paths: [
         'req.headers.authorization',
         'req.headers.cookie',
+        'req.headers["x-media-upload-operation"]',
         'res.headers.set-cookie',
         'password',
         'passwordHash',

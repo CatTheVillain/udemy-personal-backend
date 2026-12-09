@@ -1,12 +1,10 @@
 import {
+  CatalogAuthoringSnapshotInput,
+  CatalogLaterAuthoringSnapshotInput,
   CreateCourseCommand,
   ReplaceInitialCandidateCommand,
   RequestLaterRevisionCommand,
 } from '../../../application/contracts/catalog-authoring.contracts';
-import {
-  CatalogAuthoredSnapshot,
-  CatalogLaterAuthoredSnapshot,
-} from '../../../domain/catalog.types';
 import {
   CreateCourseDto,
   ReplaceInitialCandidateDto,
@@ -42,7 +40,7 @@ export class CatalogAuthoringRequestMapper {
 
   private static toSnapshot(
     body: CreateCourseDto | ReplaceInitialCandidateDto | RequestLaterRevisionDto,
-  ): CatalogAuthoredSnapshot {
+  ): CatalogAuthoringSnapshotInput {
     return {
       title: body.title,
       description: body.description ?? null,
@@ -52,11 +50,14 @@ export class CatalogAuthoringRequestMapper {
         title: lesson.title,
         order: lesson.order,
         contentProvenanceId: lesson.contentProvenanceId ?? null,
+        ...(lesson.mediaSource === undefined ? {} : { mediaSource: lesson.mediaSource }),
       })),
     };
   }
 
-  private static toLaterSnapshot(body: RequestLaterRevisionDto): CatalogLaterAuthoredSnapshot {
+  private static toLaterSnapshot(
+    body: RequestLaterRevisionDto,
+  ): CatalogLaterAuthoringSnapshotInput {
     return {
       title: body.title,
       description: body.description ?? null,
@@ -67,6 +68,7 @@ export class CatalogAuthoringRequestMapper {
         title: lesson.title,
         order: lesson.order,
         contentProvenanceId: lesson.contentProvenanceId ?? null,
+        ...(lesson.mediaSource === undefined ? {} : { mediaSource: lesson.mediaSource }),
       })),
     };
   }

@@ -13,6 +13,14 @@ import { createIdentityDataSource } from '../../src/modules/identity/infrastruct
 import { TypeOrmEffectiveMinorRevisionRepository } from '../../src/modules/catalog/infrastructure/persistence/repositories/typeorm-effective-minor-revision.repository';
 import { configureApplication } from '../../src/main';
 import {
+  expectCatalogMediaSources,
+  INVALID_MEDIA_SOURCE_LESSONS,
+  MEDIA_SOURCE_LESSONS,
+  TEXT_SOURCE_LESSON,
+  readMediaMemberships,
+  readMediaAuthoringRowCounts,
+} from '../fixtures/catalog-media-source.fixture';
+import {
   createIsolatedPostgresDatabaseOptions,
   createIsolatedPostgresEnvironment,
   createIsolatedPostgresPlan,
@@ -65,6 +73,13 @@ interface OpenApiSchema {
   readonly required?: readonly string[];
   readonly properties?: Record<string, OpenApiSchema>;
   readonly items?: OpenApiSchema;
+  readonly oneOf?: readonly OpenApiSchema[];
+  readonly discriminator?: OpenApiDiscriminator;
+}
+
+interface OpenApiDiscriminator {
+  readonly propertyName: string;
+  readonly mapping?: Record<string, string>;
 }
 
 interface OpenApiResponse {
@@ -185,6 +200,207 @@ describe('Catalog later revisions HTTP', () => {
       [published.courseId],
     );
     expect(historyRows).toEqual([{ count: 1 }]);
+  });
+
+  it('later authoring associates retained and fresh IDs in its exact revision and gates submit', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const published = await createPublishedInitial(app, instructor, moderator);
+    const original = await readMediaMemberships(
+      observer,
+      plan.schemaName,
+      published.publishedRevisionId,
+    );
+    const retained = original[0];
+    if (retained === undefined) throw new Error('Expected the published legacy membership.');
+    expect(retained.content_provenance_id).toBeNull();
+
+    const created = await requestLaterMediaRevision(
+      app,
+      instructor,
+      published,
+      MEDIA_SOURCE_LESSONS.map((lesson) =>
+        lesson.order === 0 ? { ...lesson, stableLessonId: retained.stable_lesson_id } : lesson,
+      ),
+    ).expect(201);
+    const revisionId = readRevisionId(created);
+    expect(created.body.data).toEqual(
+      expect.objectContaining({ courseId: published.courseId, lifecycle: 'DRAFT' }),
+    );
+    const members = await readMediaMemberships(observer, plan.schemaName, revisionId);
+    expect(members.map((member) => member.stable_lesson_id)).toEqual([
+      retained.stable_lesson_id,
+      expect.any(String),
+      expect.any(String),
+    ]);
+    expect(new Set(members.map((member) => member.stable_lesson_id)).size).toBe(3);
+    expect(new Set(members.map((member) => member.content_provenance_id)).size).toBe(3);
+    await expectCatalogMediaSources(observer, plan.schemaName, {
+      courseId: published.courseId,
+      revisionId,
+    });
+    const blocked = await submitLaterMediaRevision(app, instructor, published, revisionId).expect(
+      409,
+    );
+    expect(blocked.body.code).toBe('MEDIA_SOURCE_NOT_READY');
+    expect(
+      await observer.query(
+        `SELECT lifecycle, submitted_at FROM "${plan.schemaName}".catalog_course_revisions WHERE id = $1`,
+        [revisionId],
+      ),
+    ).toEqual([{ lifecycle: 'DRAFT', submitted_at: null }]);
+
+    const ready = await requestLaterMediaRevision(app, instructor, published, [
+      { ...TEXT_SOURCE_LESSON, order: 0 },
+    ]).expect(201);
+    const textRevisionId = readRevisionId(ready);
+    const submitted = await submitLaterMediaRevision(
+      app,
+      instructor,
+      published,
+      textRevisionId,
+    ).expect(200);
+    expect(Object.keys(submitted.body.data).sort()).toEqual([
+      'courseId',
+      'courseVersion',
+      'lifecycle',
+      'resolvedClassification',
+      'reviewedAt',
+      'revisionId',
+      'submittedAt',
+    ]);
+    expect(submitted.body.data).toEqual(
+      expect.objectContaining({
+        courseId: published.courseId,
+        revisionId: textRevisionId,
+        lifecycle: 'SUBMITTED',
+      }),
+    );
+    expect(
+      await readMediaMemberships(observer, plan.schemaName, published.publishedRevisionId),
+    ).toEqual(original);
+    expect(
+      await observer.query(
+        `SELECT current_published_revision_id, course_version
+         FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
+        [published.courseId],
+      ),
+    ).toEqual([
+      {
+        current_published_revision_id: published.publishedRevisionId,
+        course_version: published.courseVersion,
+      },
+    ]);
+  });
+
+  it('later authoring rejects malformed or foreign declarations without durable writes', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const otherInstructor = await createInstructor(app, observer, plan);
+    const moderator = await createModerator(app, observer, plan);
+    const published = await createPublishedInitial(app, instructor, moderator);
+    const foreign = await createPublishedInitial(app, otherInstructor, moderator);
+    const foreignMembers = await readMediaMemberships(
+      observer,
+      plan.schemaName,
+      foreign.publishedRevisionId,
+    );
+    const foreignLesson = foreignMembers[0];
+    if (foreignLesson === undefined) throw new Error('Expected a foreign legacy membership.');
+    const legacy = await requestLaterMediaRevision(app, instructor, published, [
+      { title: 'Omitted provenance', order: 0 },
+      { title: 'Explicit null provenance', order: 1, contentProvenanceId: null },
+      { title: 'Legacy opaque', order: 2, contentProvenanceId: 'Legacy-Opaque' },
+    ]).expect(201);
+    const legacyRevisionId = readRevisionId(legacy);
+    const legacyMembers = await readMediaMemberships(observer, plan.schemaName, legacyRevisionId);
+    expect(legacyMembers.map((member) => member.content_provenance_id)).toEqual([
+      null,
+      null,
+      'Legacy-Opaque',
+    ]);
+    const before = await readMediaAuthoringRowCounts(observer, plan.schemaName);
+    await requestLaterMediaRevision(app, otherInstructor, published, MEDIA_SOURCE_LESSONS).expect(
+      403,
+    );
+    const foreignIdentity = await requestLaterMediaRevision(app, instructor, published, [
+      { ...TEXT_SOURCE_LESSON, order: 0, stableLessonId: foreignLesson.stable_lesson_id },
+      { ...TEXT_SOURCE_LESSON, order: 1 },
+    ]).expect(409);
+    expect(foreignIdentity.body.code).toBe('STALE_SOURCE');
+    for (const invalid of INVALID_MEDIA_SOURCE_LESSONS) {
+      const response = await requestLaterMediaRevision(app, instructor, published, [
+        ...MEDIA_SOURCE_LESSONS,
+        invalid,
+      ]).expect(400);
+      expect(response.headers['content-type']).toMatch(/^application\/problem\+json/);
+      expect(response.body.code).toBe('validation_error');
+    }
+    expect(await readMediaAuthoringRowCounts(observer, plan.schemaName)).toEqual(before);
+    expect(await readMediaMemberships(observer, plan.schemaName, legacyRevisionId)).toEqual(
+      legacyMembers,
+    );
+    expect(
+      await readMediaMemberships(observer, plan.schemaName, foreign.publishedRevisionId),
+    ).toEqual(foreignMembers);
+  });
+
+  it('documents the same closed source union on all three authoring routes', async () => {
+    const document = await request(app.getHttpServer()).get('/api/v1/docs-json').expect(200);
+    const paths = document.body.paths as Record<string, Record<string, OpenApiOperation>>;
+    const components = document.body.components.schemas as Record<string, OpenApiSchema>;
+    const authoringPaths = [
+      '/api/v1/courses',
+      '/api/v1/courses/{courseId}/initial-candidates/{revisionId}/replace',
+      '/api/v1/courses/{courseId}/revisions',
+    ];
+    const declarations = authoringPaths.map((path) => {
+      const requestSchema = paths[path]?.post?.requestBody?.content?.['application/json']?.schema;
+      const lesson = requestSchema?.properties?.lessons?.items;
+      expect(lesson).toMatchObject({
+        not: { required: expect.arrayContaining(['mediaSource', 'contentProvenanceId']) },
+      });
+      expect(lesson?.required).not.toContain('mediaSource');
+      return lesson?.properties?.mediaSource;
+    });
+    const [shared] = declarations;
+    expect(declarations).toEqual([shared, shared, shared]);
+    const declaration =
+      shared?.$ref === undefined ? shared : resolveSourceSchemaReference(components, shared.$ref);
+    expect(declaration?.discriminator?.propertyName).toBe('kind');
+    const mapping = declaration?.discriminator?.mapping;
+    expect(Object.keys(mapping ?? {}).sort()).toEqual(['NEW_FILE', 'NEW_TEXT']);
+    const fileRef = mapping?.NEW_FILE;
+    const textRef = mapping?.NEW_TEXT;
+    expect(fileRef).not.toBe(textRef);
+    expect(declaration?.oneOf).toHaveLength(2);
+    expect(declaration?.oneOf).toEqual(
+      expect.arrayContaining([{ $ref: fileRef }, { $ref: textRef }]),
+    );
+
+    const file = resolveSourceSchemaReference(components, fileRef);
+    expectClosedSourceSchema(file, ['contentKind', 'expectedByteLength', 'expectedSha256', 'kind']);
+    expect(file.properties).toMatchObject({
+      kind: { type: 'string', enum: ['NEW_FILE'] },
+      contentKind: { type: 'string', enum: ['VIDEO', 'PDF'] },
+      expectedSha256: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      expectedByteLength: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 268435456,
+        description: expect.stringMatching(/PDF.*25 MiB/),
+      },
+    });
+    const text = resolveSourceSchemaReference(components, textRef);
+    expectClosedSourceSchema(text, ['kind', 'markdown']);
+    expect(text.properties).toMatchObject({
+      kind: { type: 'string', enum: ['NEW_TEXT'] },
+      markdown: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 16384,
+        description: expect.stringMatching(/16,384 UTF-8 bytes/),
+      },
+    });
   });
 
   it('L2 through L4 publish an accepted MINOR and R2 restores its immediate source', async () => {
@@ -1293,6 +1509,58 @@ function assertNulFreeOpenApiString(schema: OpenApiSchema | undefined, nullable:
   const pattern = new RegExp(schema?.pattern ?? NUL_FREE_PATTERN);
   expect(pattern.test('first line\nsecond line')).toBe(true);
   expect(pattern.test('not postgres-safe\u0000text')).toBe(false);
+}
+
+function resolveSourceSchemaReference(
+  components: Record<string, OpenApiSchema>,
+  reference: string | undefined,
+): OpenApiSchema {
+  const name = /^#\/components\/schemas\/([A-Za-z0-9_.-]+)$/.exec(reference ?? '')?.[1];
+  const schema = name === undefined ? undefined : components[name];
+  if (schema === undefined)
+    throw new Error('Expected a reference to a named local OpenAPI schema.');
+  return schema;
+}
+
+function expectClosedSourceSchema(schema: OpenApiSchema, keys: readonly string[]): void {
+  expect(schema.type).toBe('object');
+  expect(schema.additionalProperties).toBe(false);
+  expect([...(schema.required ?? [])].sort()).toEqual(keys);
+  expect(Object.keys(schema.properties ?? {}).sort()).toEqual(keys);
+}
+
+function requestLaterMediaRevision(
+  application: INestApplication,
+  instructor: AuthenticatedActor,
+  published: PublishedCourse,
+  lessons: readonly object[],
+): Test {
+  return request(application.getHttpServer())
+    .post(`/api/v1/courses/${published.courseId}/revisions`)
+    .set('Origin', ORIGIN)
+    .set('Cookie', instructor.cookie)
+    .set('X-CSRF-Token', instructor.csrfToken)
+    .send({
+      basePublishedRevisionId: published.publishedRevisionId,
+      title: 'Media supplier correction',
+      description: null,
+      price: { amount: 0, currency: 'USD' },
+      lessons,
+    });
+}
+
+function submitLaterMediaRevision(
+  application: INestApplication,
+  instructor: AuthenticatedActor,
+  published: PublishedCourse,
+  revisionId: string,
+): Test {
+  return request(application.getHttpServer())
+    .post(`/api/v1/courses/${published.courseId}/revisions/${revisionId}/submit`)
+    .set('Origin', ORIGIN)
+    .set('Cookie', instructor.cookie)
+    .set('X-CSRF-Token', instructor.csrfToken)
+    .send({});
 }
 
 async function requestLaterRevision(

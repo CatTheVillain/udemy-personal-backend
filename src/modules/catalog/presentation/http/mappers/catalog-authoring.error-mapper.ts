@@ -1,10 +1,12 @@
-import { HttpStatus } from '@nestjs/common';
+import { BadRequestException, HttpStatus } from '@nestjs/common';
 
 import { CatalogAuthoringFailure } from '../../../application/contracts/catalog-authoring.contracts';
 import { PublicProblemException } from '#shared/http/public-problem.exception';
 
 export function throwCatalogAuthoringFailure(outcome: CatalogAuthoringFailure): never {
   switch (outcome.kind) {
+    case 'media_source_invalid':
+      throw new BadRequestException();
     case 'instructor_required':
       throw new PublicProblemException(HttpStatus.FORBIDDEN, 'catalog_instructor_required');
     case 'not_owner':

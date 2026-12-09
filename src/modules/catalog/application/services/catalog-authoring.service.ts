@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 
+import { prepareMediaDeclarations } from '../../../media/application/services/prepare-media-declarations';
 import { CATALOG_TRANSACTION_PORT, CatalogTransactionPort } from '../interfaces/catalog.ports';
 import {
   CreateCourseCommand,
@@ -33,12 +34,17 @@ export class CatalogAuthoringService {
   ) {}
 
   public async create(command: CreateCourseCommand): Promise<CreateCourseOutcome> {
+    const media = prepareMediaDeclarations(command.snapshot.lessons);
+    if (media.kind === 'invalid') return { kind: 'media_source_invalid' };
     return this.transactions.run({
       execute: async (scope) => {
         if (!(await scope.instructorAuthorization.hasInstructorRight(command.actorId))) {
           return { kind: 'instructor_required' };
         }
-        return { kind: 'created', course: await scope.authoring.createInitial(command) };
+        return {
+          kind: 'created',
+          course: await scope.authoring.createInitial(command, media.sources),
+        };
       },
     });
   }
@@ -46,12 +52,14 @@ export class CatalogAuthoringService {
   public async replace(
     command: ReplaceInitialCandidateCommand,
   ): Promise<ReplaceInitialCandidateOutcome> {
+    const media = prepareMediaDeclarations(command.snapshot.lessons);
+    if (media.kind === 'invalid') return { kind: 'media_source_invalid' };
     return this.transactions.run({
       execute: async (scope) => {
         if (!(await scope.instructorAuthorization.hasInstructorRight(command.actorId))) {
           return { kind: 'instructor_required' };
         }
-        return scope.authoring.replaceInitial(command);
+        return scope.authoring.replaceInitial(command, media.sources);
       },
     });
   }
@@ -117,12 +125,14 @@ export class CatalogAuthoringService {
   public async requestLater(
     command: RequestLaterRevisionCommand,
   ): Promise<RequestLaterRevisionOutcome> {
+    const media = prepareMediaDeclarations(command.snapshot.lessons);
+    if (media.kind === 'invalid') return { kind: 'media_source_invalid' };
     return this.transactions.run({
       execute: async (scope) => {
         if (!(await scope.instructorAuthorization.hasInstructorRight(command.actorId))) {
           return { kind: 'instructor_required' };
         }
-        return scope.authoring.requestLater(command);
+        return scope.authoring.requestLater(command, media.sources);
       },
     });
   }

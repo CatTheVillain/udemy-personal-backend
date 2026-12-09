@@ -1,14 +1,28 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 
 import { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import request, { Response } from 'supertest';
+import request, { Response, Test } from 'supertest';
 import { DataSource, QueryRunner } from 'typeorm';
 
 import { AppModule } from '../../src/app.module';
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
+import type {
+  MediaCatalogBindingBatchEntry,
+  MediaCatalogBindingBatchResult,
+  MediaCatalogBindingBridge,
+} from '../../src/modules/media/application/contracts/media-catalog-binding.contracts';
+import { TypeOrmMediaCatalogBindingFactory } from '../../src/modules/media/infrastructure/persistence/typeorm-media-catalog-binding.factory';
 import { configureApplication } from '../../src/main';
+import {
+  expectCatalogMediaSources,
+  INVALID_MEDIA_SOURCE_LESSONS,
+  MEDIA_SOURCE_LESSONS,
+  TEXT_SOURCE_LESSON,
+  readMediaMemberships,
+  readMediaAuthoringRowCounts,
+} from '../fixtures/catalog-media-source.fixture';
 import {
   createIsolatedPostgresDatabaseOptions,
   createIsolatedPostgresEnvironment,
@@ -123,6 +137,586 @@ describe('Catalog initial authoring HTTP', () => {
       instructor.userId,
       'First immutable course',
     );
+  });
+
+  it('accepts a valid NEW_FILE declaration on the mounted initial authoring route', async () => {
+    const instructor = await createInstructor(app, observer, plan);
+    const legacy = await createInitialCourse(app, instructor, 'Legacy authoring control');
+    await expectInitialSnapshot(
+      observer,
+      plan,
+      legacy,
+      instructor.userId,
+      'Legacy authoring control',
+    );
+
+    const response = await request(app.getHttpServer())
+      .post('/api/v1/courses')
+      .set('Origin', ORIGIN)
+      .set('Cookie', instructor.cookie)
+      .set('X-CSRF-Token', instructor.csrfToken)
+      .send({
+        ...createCourseInput(),
+        title: 'File declaration draft',
+        lessons: [
+          {
+            title: 'Video lesson',
+            order: 0,
+            mediaSource: {
+              kind: 'NEW_FILE',
+              contentKind: 'VIDEO',
+              expectedSha256: 'a'.repeat(64),
+              expectedByteLength: 4096,
+            },
+          },
+        ],
+      });
+
+    expect({
+      status: response.status,
+      problem: response.type === 'application/problem+json' ? response.body : undefined,
+    }).toEqual({ status: 201, problem: undefined });
+    expect(response.body.data).toEqual(
+      expect.objectContaining({
+        courseId: expect.any(String),
+        ownerId: instructor.userId,
+        currentInitialCandidateId: expect.any(String),
+        currentPublishedRevisionId: null,
+      }),
+    );
+    const membership = await observer.query(
+      `SELECT revision.lifecycle, lesson.stable_lesson_id, lesson.content_provenance_id
+       FROM "${plan.schemaName}".catalog_course_revision_lessons lesson
+       JOIN "${plan.schemaName}".catalog_course_revisions revision ON revision.id = lesson.course_revision_id
+       WHERE revision.id = $1 AND revision.course_id = $2`,
+      [response.body.data.currentInitialCandidateId, response.body.data.courseId],
+    );
+    expect(membership).toEqual([
+      {
+        lifecycle: 'DRAFT',
+        stable_lesson_id: expect.stringMatching(/.+/),
+        content_provenance_id: expect.stringMatching(/.+/),
+      },
+    ]);
+  });
+
+  it('persists fresh exact VIDEO, PDF and TEXT identities on create and replacement', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const otherInstructor = await createInstructor(app, observer, plan);
+    const create = await postMediaAuthoring(
+      app,
+      owner,
+      '/api/v1/courses',
+      MEDIA_SOURCE_LESSONS,
+    ).expect(201);
+    const original: InitialCourseResponse = create.body.data;
+    await expectCatalogMediaSources(observer, plan.schemaName, {
+      courseId: original.courseId,
+      revisionId: original.currentInitialCandidateId,
+    });
+    const originalLessons = await readMediaMemberships(
+      observer,
+      plan.schemaName,
+      original.currentInitialCandidateId,
+    );
+    const replacementUrl = `/api/v1/courses/${original.courseId}/initial-candidates/${original.currentInitialCandidateId}/replace`;
+    const beforeForeign = await readMediaAuthoringRowCounts(observer, plan.schemaName);
+    await postMediaAuthoring(app, otherInstructor, replacementUrl, MEDIA_SOURCE_LESSONS).expect(
+      403,
+    );
+    expect(await readMediaAuthoringRowCounts(observer, plan.schemaName)).toEqual(beforeForeign);
+
+    const replaced = await postMediaAuthoring(
+      app,
+      owner,
+      replacementUrl,
+      MEDIA_SOURCE_LESSONS,
+    ).expect(201);
+    expect(replaced.body.data.courseId).toBe(original.courseId);
+    const newRevisionId = replaced.body.data.currentInitialCandidateId;
+    expect(newRevisionId).not.toBe(original.currentInitialCandidateId);
+    await expectCatalogMediaSources(observer, plan.schemaName, {
+      courseId: original.courseId,
+      revisionId: newRevisionId,
+    });
+    const replacementLessons = await readMediaMemberships(observer, plan.schemaName, newRevisionId);
+    for (const member of replacementLessons) {
+      expect(originalLessons.map((lesson) => lesson.stable_lesson_id)).not.toContain(
+        member.stable_lesson_id,
+      );
+      expect(originalLessons.map((lesson) => lesson.content_provenance_id)).not.toContain(
+        member.content_provenance_id,
+      );
+    }
+    expect(
+      await readMediaMemberships(observer, plan.schemaName, original.currentInitialCandidateId),
+    ).toEqual(originalLessons);
+    await expectCatalogMediaSources(observer, plan.schemaName, {
+      courseId: original.courseId,
+      revisionId: original.currentInitialCandidateId,
+    });
+  });
+
+  it('rejects malformed mixed declarations on create and replace without changing legacy rows', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const legacy = await postMediaAuthoring(app, owner, '/api/v1/courses', [
+      { title: 'Omitted provenance', order: 0 },
+      { title: 'Explicit null provenance', order: 1, contentProvenanceId: null },
+      { title: 'Opaque provenance', order: 2, contentProvenanceId: 'Legacy-Opaque' },
+    ]).expect(201);
+    const original: InitialCourseResponse = legacy.body.data;
+    const readOriginal = async (): Promise<unknown> =>
+      readMediaMemberships(observer, plan.schemaName, original.currentInitialCandidateId);
+    const originalLessons = await readOriginal();
+    expect(originalLessons).toEqual(
+      [null, null, 'Legacy-Opaque'].map((content_provenance_id) =>
+        expect.objectContaining({ content_provenance_id }),
+      ),
+    );
+    const paths = [
+      '/api/v1/courses',
+      `/api/v1/courses/${original.courseId}/initial-candidates/${original.currentInitialCandidateId}/replace`,
+    ];
+    const before = await readMediaAuthoringRowCounts(observer, plan.schemaName);
+    for (const path of paths) {
+      for (const invalid of INVALID_MEDIA_SOURCE_LESSONS) {
+        const response = await postMediaAuthoring(app, owner, path, [
+          ...MEDIA_SOURCE_LESSONS,
+          invalid,
+        ]).expect(400);
+        expect(response.headers['content-type']).toMatch(/^application\/problem\+json/);
+        expect(response.body.code).toBe('REQUEST_INVALID');
+      }
+    }
+    expect(await readMediaAuthoringRowCounts(observer, plan.schemaName)).toEqual(before);
+    expect(await readOriginal()).toEqual(originalLessons);
+    expect(
+      await observer.query(
+        `SELECT current_initial_candidate_id FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
+        [original.courseId],
+      ),
+    ).toEqual([{ current_initial_candidate_id: original.currentInitialCandidateId }]);
+  });
+
+  it('rolls back the whole snapshot when Media association commit fails', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const before = await readMediaAuthoringRowCounts(observer, plan.schemaName);
+    await observer.query(`CREATE SEQUENCE "${plan.schemaName}".media_commit_reached`);
+    try {
+      await observer.query(
+        `CREATE FUNCTION "${plan.schemaName}".force_media_commit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM nextval('"${plan.schemaName}".media_commit_reached');
+           RAISE EXCEPTION 'forced Media association commit failure';
+         END;
+         $$`,
+      );
+      await observer.query(
+        `CREATE CONSTRAINT TRIGGER media_commit_failure AFTER INSERT ON "${plan.schemaName}".media_source_associations
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         EXECUTE FUNCTION "${plan.schemaName}".force_media_commit_failure()`,
+      );
+      await postMediaAuthoring(app, owner, '/api/v1/courses', MEDIA_SOURCE_LESSONS).expect(500);
+      expect(
+        await observer.query(`SELECT is_called FROM "${plan.schemaName}".media_commit_reached`),
+      ).toEqual([{ is_called: true }]);
+      expect(await readMediaAuthoringRowCounts(observer, plan.schemaName)).toEqual(before);
+    } finally {
+      await observer.query(
+        `DROP TRIGGER IF EXISTS media_commit_failure ON "${plan.schemaName}".media_source_associations`,
+      );
+      await observer.query(
+        `DROP FUNCTION IF EXISTS "${plan.schemaName}".force_media_commit_failure()`,
+      );
+      await observer.query(`DROP SEQUENCE "${plan.schemaName}".media_commit_reached`);
+    }
+  });
+
+  it('initial submit blocks pending files and preserves the lifecycle response for ready TEXT', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const create = await postMediaAuthoring(
+      app,
+      owner,
+      '/api/v1/courses',
+      MEDIA_SOURCE_LESSONS,
+    ).expect(201);
+    const draft: InitialCourseResponse = create.body.data;
+    const submitUrl = `/api/v1/courses/${draft.courseId}/revisions/${draft.currentInitialCandidateId}/submit`;
+    const blocked = await postMediaAuthoring(app, owner, submitUrl).expect(409);
+    expect(blocked.body.code).toBe('MEDIA_SOURCE_NOT_READY');
+    expect(
+      await observer.query(
+        `SELECT lifecycle, submitted_at FROM "${plan.schemaName}".catalog_course_revisions WHERE id = $1`,
+        [draft.currentInitialCandidateId],
+      ),
+    ).toEqual([{ lifecycle: 'DRAFT', submitted_at: null }]);
+
+    const ready = await postMediaAuthoring(app, owner, '/api/v1/courses', [
+      { ...TEXT_SOURCE_LESSON, order: 0 },
+    ]).expect(201);
+    const textDraft: InitialCourseResponse = ready.body.data;
+    const submitted = await postMediaAuthoring(
+      app,
+      owner,
+      `/api/v1/courses/${textDraft.courseId}/revisions/${textDraft.currentInitialCandidateId}/submit`,
+    ).expect(200);
+    expect(submitted.body.data).toEqual(
+      expect.objectContaining({
+        courseId: textDraft.courseId,
+        revisionId: textDraft.currentInitialCandidateId,
+        lifecycle: 'SUBMITTED',
+      }),
+    );
+  });
+
+  it('supplier correlates the historical revision with a different or null current pointer', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const first = await postMediaAuthoring(app, owner, '/api/v1/courses', [
+      ...MEDIA_SOURCE_LESSONS,
+      { title: 'Legacy empty provenance', order: 3, contentProvenanceId: '' },
+    ]).expect(201);
+    const original: InitialCourseResponse = first.body.data;
+    const replacement = await postMediaAuthoring(
+      app,
+      owner,
+      `/api/v1/courses/${original.courseId}/initial-candidates/${original.currentInitialCandidateId}/replace`,
+      MEDIA_SOURCE_LESSONS,
+    ).expect(201);
+    const current: InitialCourseResponse = replacement.body.data;
+    expect(current.currentInitialCandidateId).not.toBe(original.currentInitialCandidateId);
+    const [video, pdf, text, empty] = await readMediaBindingEntries(
+      observer,
+      plan,
+      original.currentInitialCandidateId,
+    );
+    const [other] = await readMediaBindingEntries(
+      observer,
+      plan,
+      current.currentInitialCandidateId,
+    );
+    if (
+      video === undefined ||
+      pdf === undefined ||
+      text === undefined ||
+      empty === undefined ||
+      other === undefined
+    ) {
+      throw new Error('Expected original and replacement producer memberships.');
+    }
+    expect(empty.contentProvenanceId).toBe('');
+    const stored = await observer.query(
+      `SELECT content_ref FROM "${plan.schemaName}".media_source_associations
+       WHERE course_revision_id = $1 AND stable_lesson_id = $2`,
+      [original.currentInitialCandidateId, text.stableLessonId],
+    );
+    expect(stored).toEqual([{ content_ref: expect.stringMatching(/^.{1,512}$/) }]);
+    const ready = {
+      ...text,
+      kind: 'READY',
+      contentKind: 'TEXT',
+      contentRef: stored[0]?.content_ref,
+      lessonContentVersion: 0,
+    };
+    const absent = { stableLessonId: video.stableLessonId, contentProvenanceId: null };
+    const emptyAsNull = { ...empty, contentProvenanceId: null };
+    const wrongRevision = { ...other };
+    const wrongLesson = {
+      stableLessonId: video.stableLessonId,
+      contentProvenanceId: text.contentProvenanceId,
+    };
+    const remaining = Array.from({ length: 257 }, () => ({
+      stableLessonId: randomUUID(),
+      contentProvenanceId: null,
+    }));
+    const requestEntries = [
+      pdf,
+      absent,
+      text,
+      wrongRevision,
+      empty,
+      emptyAsNull,
+      wrongLesson,
+      video,
+      ...remaining,
+    ];
+    const observation = {
+      kind: 'RESOLVED',
+      observations: [
+        { ...pdf, kind: 'NOT_READY' },
+        { ...absent, kind: 'ABSENT' },
+        ready,
+        { ...wrongRevision, kind: 'TYPE_MISMATCH' },
+        { ...empty, kind: 'TYPE_MISMATCH' },
+        { ...emptyAsNull, kind: 'ABSENT' },
+        { ...wrongLesson, kind: 'TYPE_MISMATCH' },
+        { ...video, kind: 'NOT_READY' },
+        ...remaining.map((entry) => ({ ...entry, kind: 'ABSENT' })),
+      ],
+    };
+    const before = await readMediaAuthoringRowCounts(observer, plan.schemaName);
+    const runner = observer.createQueryRunner();
+    try {
+      await runner.startTransaction();
+      await runner.query('SET TRANSACTION READ ONLY');
+      const bridge = mediaBindingBridge(runner, original.currentInitialCandidateId);
+      expect(await bridge.resolveBatch({ entries: requestEntries })).toEqual(observation);
+      expect(await bridge.resolveBatch({ entries: [text] })).toEqual({
+        kind: 'RESOLVED',
+        observations: [ready],
+      });
+      await runner.rollbackTransaction();
+      expect(await bridge.resolveBatch({ entries: [text] })).toEqual({ kind: 'UNAVAILABLE' });
+
+      await runner.startTransaction();
+      await runner.query(
+        `UPDATE "${plan.schemaName}".catalog_courses
+         SET current_initial_candidate_id = NULL WHERE id = $1`,
+        [original.courseId],
+      );
+      const pointer = await runner.query(
+        `SELECT current_initial_candidate_id FROM "${plan.schemaName}".catalog_courses WHERE id = $1`,
+        [original.courseId],
+      );
+      expect(pointer).toEqual([{ current_initial_candidate_id: null }]);
+      expect(
+        await mediaBindingBridge(runner, original.currentInitialCandidateId).resolveBatch({
+          entries: requestEntries,
+        }),
+      ).toEqual(observation);
+    } finally {
+      await closeMediaQueryRunner(runner);
+    }
+    await expectCurrentCandidate(
+      observer,
+      plan,
+      original.courseId,
+      current.currentInitialCandidateId,
+    );
+    expect(await readMediaAuthoringRowCounts(observer, plan.schemaName)).toEqual(before);
+  });
+
+  it('supplier uses the supplied transaction and checks case and safe binding versions', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const draft = await createUnattachedDraft(observer, plan, owner.userId);
+    const before = await readMediaAuthoringRowCounts(observer, plan.schemaName);
+    const writer = observer.createQueryRunner();
+    const reader = observer.createQueryRunner();
+    try {
+      await writer.startTransaction();
+      await reader.startTransaction();
+      expect(await databaseBackendPid(writer)).not.toBe(await databaseBackendPid(reader));
+      const maximum = { stableLessonId: randomUUID(), contentProvenanceId: 'Maximum-Opaque' };
+      const mixed = { stableLessonId: randomUUID(), contentProvenanceId: 'Exact-Opaque' };
+      const maxRef = await insertTextAssociation(
+        writer,
+        plan,
+        draft,
+        maximum,
+        0,
+        '9007199254740991',
+      );
+      const mixedRef = await insertTextAssociation(writer, plan, draft, mixed, 1, '0');
+      const caseMismatch = { ...mixed, contentProvenanceId: 'exact-opaque' };
+      const entries = [mixed, caseMismatch, maximum];
+      expect(await mediaBindingBridge(writer, draft.revisionId).resolveBatch({ entries })).toEqual({
+        kind: 'RESOLVED',
+        observations: [
+          {
+            ...mixed,
+            kind: 'READY',
+            contentKind: 'TEXT',
+            contentRef: mixedRef,
+            lessonContentVersion: 0,
+          },
+          { ...caseMismatch, kind: 'TYPE_MISMATCH' },
+          {
+            ...maximum,
+            kind: 'READY',
+            contentKind: 'TEXT',
+            contentRef: maxRef,
+            lessonContentVersion: Number.MAX_SAFE_INTEGER,
+          },
+        ],
+      });
+      const readerBridge = mediaBindingBridge(reader, draft.revisionId);
+      const uncommitted = {
+        kind: 'RESOLVED',
+        observations: entries.map((entry) => ({ ...entry, kind: 'TYPE_MISMATCH' })),
+      };
+      expect(await readerBridge.resolveBatch({ entries })).toEqual(uncommitted);
+      await writer.query('SAVEPOINT media_kind_guard');
+      await expect(
+        writer.query(
+          `WITH text_membership AS (
+             INSERT INTO "${plan.schemaName}".catalog_course_revision_lessons
+              (course_revision_id, stable_lesson_id, title, lesson_order, content_provenance_id, media_source_kind)
+             VALUES ($2, gen_random_uuid(), 'Wrong-kind control', 2, 'WrongKind', 'TEXT')
+             RETURNING stable_lesson_id, content_provenance_id
+           )
+           INSERT INTO "${plan.schemaName}".media_source_associations
+            (id, course_id, course_revision_id, stable_lesson_id, content_provenance_id,
+             content_kind, content_ref, binding_version)
+           SELECT gen_random_uuid(), $1, $2, stable_lesson_id, content_provenance_id, 'VIDEO', $3, 0
+           FROM text_membership`,
+          [draft.courseId, draft.revisionId, randomUUID()],
+        ),
+      ).rejects.toMatchObject({ code: '23503', constraint: 'fk_media_source_exact_lesson' });
+      await writer.query('ROLLBACK TO SAVEPOINT media_kind_guard');
+      await expect(
+        insertTextAssociation(
+          writer,
+          plan,
+          draft,
+          { stableLessonId: randomUUID(), contentProvenanceId: 'Overflow control' },
+          2,
+          '9007199254740992',
+        ),
+      ).rejects.toMatchObject({ code: '23514', constraint: 'chk_media_source_binding_version' });
+      await writer.rollbackTransaction();
+      expect(await readerBridge.resolveBatch({ entries })).toEqual(uncommitted);
+    } finally {
+      await Promise.all([closeMediaQueryRunner(writer), closeMediaQueryRunner(reader)]);
+    }
+    expect(await readMediaAuthoringRowCounts(observer, plan.schemaName)).toEqual(before);
+  });
+
+  it('supplier returns batch UNAVAILABLE on lost authoritative read and has no null fallback', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const first = await postMediaAuthoring(
+      app,
+      owner,
+      '/api/v1/courses',
+      MEDIA_SOURCE_LESSONS,
+    ).expect(201);
+    const draft: InitialCourseResponse = first.body.data;
+    const [video] = await readMediaBindingEntries(observer, plan, draft.currentInitialCandidateId);
+    if (video === undefined) throw new Error('Expected a pending producer membership.');
+    expect(
+      TypeOrmMediaCatalogBindingFactory.createForLockedRevision({
+        manager: observer.manager,
+        courseRevisionId: draft.currentInitialCandidateId,
+      }),
+    ).toEqual({ kind: 'UNAVAILABLE' });
+    const locker = observer.createQueryRunner();
+    const reader = observer.createQueryRunner();
+    try {
+      await locker.startTransaction();
+      await reader.startTransaction();
+      expect(await databaseBackendPid(locker)).not.toBe(await databaseBackendPid(reader));
+      await locker.query(
+        `LOCK TABLE "${plan.schemaName}".media_source_associations IN ACCESS EXCLUSIVE MODE`,
+      );
+      await reader.query("SET LOCAL statement_timeout = '250ms'");
+      const bridge = mediaBindingBridge(reader, draft.currentInitialCandidateId);
+      const absent = { stableLessonId: video.stableLessonId, contentProvenanceId: null };
+      expect(await bridge.resolveBatch({ entries: [] })).toEqual({
+        kind: 'RESOLVED',
+        observations: [],
+      });
+      expect(await bridge.resolveBatch({ entries: [absent] })).toEqual({
+        kind: 'RESOLVED',
+        observations: [{ ...absent, kind: 'ABSENT' }],
+      });
+      expect(await bridge.resolveBatch({ entries: [absent, video] })).toEqual({
+        kind: 'UNAVAILABLE',
+      });
+      await expect(reader.query('SELECT 1')).rejects.toMatchObject({ code: '25P02' });
+    } finally {
+      await Promise.all([closeMediaQueryRunner(reader), closeMediaQueryRunner(locker)]);
+    }
+  });
+
+  it('rejects effectively blank Markdown without writes and keeps whitespace in a mixed document', async () => {
+    const owner = await createInstructor(app, observer, plan);
+    const lessonWithMarkdown = (markdown: string): object => ({
+      ...TEXT_SOURCE_LESSON,
+      order: 0,
+      mediaSource: { kind: 'NEW_TEXT', markdown },
+    });
+    const control = await postMediaAuthoring(app, owner, '/api/v1/courses', [
+      lessonWithMarkdown('# Visible heading\n\n`  `'),
+    ]).expect(201);
+    const revision: InitialCourseResponse = control.body.data;
+    expect(
+      await observer.query(
+        `SELECT text_document FROM "${plan.schemaName}".media_source_associations
+         WHERE course_revision_id = $1`,
+        [revision.currentInitialCandidateId],
+      ),
+    ).toEqual([
+      {
+        text_document: {
+          blocks: [
+            { kind: 'heading', level: 1, children: [{ kind: 'text', value: 'Visible heading' }] },
+            { kind: 'paragraph', children: [{ kind: 'code', value: '  ' }] },
+          ],
+        },
+      },
+    ]);
+
+    const before = await readMediaAuthoringRowCounts(observer, plan.schemaName);
+    const refusals = [];
+    for (const markdown of ['#    ', '-    ', '[   ](https://example.test)']) {
+      const response = await postMediaAuthoring(app, owner, '/api/v1/courses', [
+        lessonWithMarkdown(markdown),
+      ]);
+      refusals.push({ status: response.status, code: response.body.code });
+    }
+    const invalidRequest = { status: 400, code: 'REQUEST_INVALID' };
+    expect({
+      refusals,
+      after: await readMediaAuthoringRowCounts(observer, plan.schemaName),
+    }).toEqual({
+      refusals: [invalidRequest, invalidRequest, invalidRequest],
+      after: before,
+    });
+  });
+
+  it.each([
+    ['null block', { blocks: [null] }],
+    [
+      'blank paragraph',
+      { blocks: [{ kind: 'paragraph', children: [{ kind: 'text', value: ' ' }] }] },
+    ],
+  ])('supplier and submit fail closed for malformed durable TEXT (%s)', async (_case, document) => {
+    const owner = await createInstructor(app, observer, plan);
+    const draft = await createUnattachedDraft(observer, plan, owner.userId);
+    const entry = { stableLessonId: randomUUID(), contentProvenanceId: 'Invalid durable TEXT' };
+    const runner = observer.createQueryRunner();
+    let projection: MediaCatalogBindingBatchResult;
+    try {
+      await runner.startTransaction();
+      await insertTextAssociation(runner, plan, draft, entry, 0, '0', document);
+      await runner.query(
+        `UPDATE "${plan.schemaName}".catalog_courses SET current_initial_candidate_id = $1 WHERE id = $2`,
+        [draft.revisionId, draft.courseId],
+      );
+      projection = await mediaBindingBridge(runner, draft.revisionId).resolveBatch({
+        entries: [entry],
+      });
+      await runner.commitTransaction();
+    } finally {
+      await closeMediaQueryRunner(runner);
+    }
+
+    const response = await postMediaAuthoring(
+      app,
+      owner,
+      `/api/v1/courses/${draft.courseId}/revisions/${draft.revisionId}/submit`,
+    );
+    const [state] = await observer.query(
+      `SELECT lifecycle, submitted_at FROM "${plan.schemaName}".catalog_course_revisions WHERE id = $1`,
+      [draft.revisionId],
+    );
+    expect([
+      { kind: 'RESOLVED', observations: [{ ...entry, kind: 'TYPE_MISMATCH' }] },
+      { kind: 'UNAVAILABLE' },
+    ]).toContainEqual(projection);
+    expect({ status: response.status, code: response.body.code, state }).toEqual({
+      status: 503,
+      code: 'MEDIA_SOURCE_UNAVAILABLE',
+      state: { lifecycle: 'DRAFT', submitted_at: null },
+    });
   });
 
   it('C1 rejects server-owned fields through the real validation boundary', async () => {
@@ -740,6 +1334,90 @@ async function createAuthenticatedUser(
   const userId = row[0]?.id;
   if (typeof userId !== 'string') throw new Error('Expected registered instructor user.');
   return { cookie, csrfToken: await activeCsrf(application, cookie), userId };
+}
+
+async function readMediaBindingEntries(
+  source: DataSource,
+  currentPlan: IsolatedPostgresPlan,
+  revisionId: string,
+): Promise<readonly MediaCatalogBindingBatchEntry[]> {
+  const members = await readMediaMemberships(source, currentPlan.schemaName, revisionId);
+  return members.map((member) => {
+    if (member.content_provenance_id === null) {
+      throw new Error('Expected a literal non-null provenance in the fixture membership.');
+    }
+    return {
+      stableLessonId: member.stable_lesson_id,
+      contentProvenanceId: member.content_provenance_id,
+    };
+  });
+}
+
+function mediaBindingBridge(runner: QueryRunner, revisionId: string): MediaCatalogBindingBridge {
+  const result = TypeOrmMediaCatalogBindingFactory.createForLockedRevision({
+    manager: runner.manager,
+    courseRevisionId: revisionId,
+  });
+  if (result.kind !== 'CONSTRUCTED') throw new Error('Expected transaction-scoped Media supplier.');
+  return result.bridge;
+}
+
+async function closeMediaQueryRunner(runner: QueryRunner): Promise<void> {
+  try {
+    if (runner.isTransactionActive) await runner.rollbackTransaction();
+  } finally {
+    await runner.release();
+  }
+}
+
+async function insertTextAssociation(
+  runner: QueryRunner,
+  currentPlan: IsolatedPostgresPlan,
+  draft: UnattachedDraft,
+  entry: MediaCatalogBindingBatchEntry,
+  order: number,
+  version: string,
+  textDocument: unknown = {
+    blocks: [{ kind: 'paragraph', children: [{ kind: 'text', value: 'Fixture' }] }],
+  },
+): Promise<string> {
+  await runner.query(
+    `INSERT INTO "${currentPlan.schemaName}".catalog_course_revision_lessons
+     (course_revision_id, stable_lesson_id, title, lesson_order, content_provenance_id, media_source_kind)
+     VALUES ($1, $2, 'Controlled TEXT', $3, $4, 'TEXT')`,
+    [draft.revisionId, entry.stableLessonId, order, entry.contentProvenanceId],
+  );
+  const contentRef = randomUUID();
+  await runner.query(
+    `INSERT INTO "${currentPlan.schemaName}".media_source_associations
+     (id, course_id, course_revision_id, stable_lesson_id, content_provenance_id, content_kind,
+      content_ref, binding_version, text_document)
+     VALUES (gen_random_uuid(), $1, $2, $3, $4, 'TEXT', $5, $6, $7)`,
+    [
+      draft.courseId,
+      draft.revisionId,
+      entry.stableLessonId,
+      entry.contentProvenanceId,
+      contentRef,
+      version,
+      textDocument,
+    ],
+  );
+  return contentRef;
+}
+
+function postMediaAuthoring(
+  application: INestApplication,
+  instructor: AuthenticatedActor,
+  path: string,
+  lessons?: readonly object[],
+): Test {
+  return request(application.getHttpServer())
+    .post(path)
+    .set('Origin', ORIGIN)
+    .set('Cookie', instructor.cookie)
+    .set('X-CSRF-Token', instructor.csrfToken)
+    .send(lessons === undefined ? {} : { ...createCourseInput(), lessons });
 }
 
 function createCourseInput(): CourseInput {

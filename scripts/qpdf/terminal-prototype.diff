@@ -1,0 +1,195 @@
+--- a/libqpdf/QPDF_objects.cc
++++ b/libqpdf/QPDF_objects.cc
+@@ -1,3 +1,4 @@
++#include <regex>
+ #include <qpdf/qpdf-config.h> // include first for large file support
+ 
+ #include <qpdf/QPDF_private.hh>
+@@ -242,7 +243,10 @@
+     qpdf_offset_t start_offset = (end_offset > 1054 ? end_offset - 1054 : 0);
+     PatternFinder sf(*this, &Objects::findStartxref);
+     qpdf_offset_t xref_offset = 0;
++    qpdf_offset_t terminal_number_offset = -1;
++    std::pair<qpdf_offset_t, qpdf_offset_t> xref_ends{};
+     if (m->file->findLast("startxref", start_offset, 0, sf)) {
++        terminal_number_offset = m->file->tell();
+         xref_offset = QUtil::string_to_ll(readToken(*m->file).getValue().c_str());
+     }
+ 
+@@ -251,7 +255,8 @@
+             throw damagedPDF("", -1, "can't find startxref");
+         }
+         try {
+-            read_xref(xref_offset);
++            read_xref(xref_offset, false, &xref_ends);
++            verify_terminal_xref(xref_ends.second, terminal_number_offset);
+         } catch (QPDFExc&) {
+             throw;
+         } catch (std::exception& e) {
+@@ -277,6 +282,10 @@
+ 
+     m->encp->initialize(qpdf);
+     m->parsed = true;
++    if (xref_ends.second > xref_ends.first &&
++        (!qpdf.isLinearized() || !qpdf.checkLinearization())) {
++        throw damagedPDF("", xref_ends.second, "forward xref order requires valid linearization");
++    }
+     if (!m->xref_table.empty() && !qpdf.getRoot().getKey("/Pages").isDictionary()) {
+         // QPDFs created from JSON have an empty xref table and no root object yet.
+         throw damagedPDF("", -1, "unable to find page tree");
+@@ -523,11 +532,15 @@
+ }
+ 
+ void
+-Objects::read_xref(qpdf_offset_t xref_offset, bool in_stream_recovery)
++Objects::read_xref(
++    qpdf_offset_t xref_offset, bool in_stream_recovery,
++    std::pair<qpdf_offset_t, qpdf_offset_t>* xref_ends)
+ {
+     std::map<int, int> free_table;
+     std::set<qpdf_offset_t> visited;
+     while (xref_offset) {
++        qpdf_offset_t section_end = 0;
++        auto* end = xref_ends ? &section_end : nullptr;
+         visited.insert(xref_offset);
+         char buf[7];
+         memset(buf, 0, sizeof(buf));
+@@ -572,9 +585,15 @@
+             while (util::is_space(buf[skip])) {
+                 ++skip;
+             }
+-            xref_offset = read_xrefTable(xref_offset + skip);
++            xref_offset = read_xrefTable(xref_offset + skip, end);
+         } else {
+-            xref_offset = read_xrefStream(xref_offset, in_stream_recovery);
++            xref_offset = read_xrefStream(xref_offset, in_stream_recovery, end);
++        }
++        if (xref_ends) {
++            if (xref_ends->first == 0) {
++                xref_ends->first = section_end;
++            }
++            xref_ends->second = std::max(xref_ends->second, section_end);
+         }
+         if (visited.contains(xref_offset)) {
+             throw damagedPDF("", -1, "loop detected following xref tables");
+@@ -804,7 +823,7 @@
+ 
+ // Read a single cross-reference table section and associated trailer.
+ qpdf_offset_t
+-Objects::read_xrefTable(qpdf_offset_t xref_offset)
++Objects::read_xrefTable(qpdf_offset_t xref_offset, qpdf_offset_t* parsed_end)
+ {
+     m->file->seek(xref_offset, SEEK_SET);
+     std::string line;
+@@ -846,7 +865,7 @@
+     }
+ 
+     // Set offset to previous xref table if any
+-    QPDFObjectHandle cur_trailer = m->objects.readTrailer();
++    QPDFObjectHandle cur_trailer = m->objects.readTrailer(parsed_end);
+     if (!cur_trailer.isDictionary()) {
+         throw damagedPDF("", "expected trailer dictionary");
+     }
+@@ -888,18 +907,24 @@
+ 
+ // Read a single cross-reference stream.
+ qpdf_offset_t
+-Objects::read_xrefStream(qpdf_offset_t xref_offset, bool in_stream_recovery)
++Objects::read_xrefStream(
++    qpdf_offset_t xref_offset, bool in_stream_recovery, qpdf_offset_t* parsed_end)
+ {
+     if (!cf.ignore_xref_streams()) {
+         QPDFObjectHandle xref_obj;
++        qpdf_offset_t object_end = 0;
+         try {
+             m->in_read_xref_stream = true;
+             xref_obj = readObjectAtOffset(xref_offset, "xref stream", true);
++            object_end = m->file->tell();
+         } catch (QPDFExc&) {
+             // ignore -- report error below
+         }
+         m->in_read_xref_stream = false;
+         if (xref_obj.isStreamOfType("/XRef")) {
++            if (parsed_end) {
++                *parsed_end = object_end;
++            }
+             return processXRefStream(xref_offset, xref_obj, in_stream_recovery);
+         }
+     }
+@@ -1295,12 +1320,43 @@
+     }
+ }
+ 
++// The logical first xref can be physically earlier than the main xref in a linearized PDF.
++void
++Objects::verify_terminal_xref(qpdf_offset_t physical_end, qpdf_offset_t terminal_number_offset)
++{
++    auto const return_pos = m->file->tell();
++    m->file->seek(physical_end, SEEK_SET);
++    if (!readToken(*m->file).isWord("startxref")) {
++        throw damagedPDF("", physical_end, "unexpected bytes after the final cross-reference section");
++    }
++    auto const start = m->file->getLastOffset();
++    if (!readToken(*m->file).isInteger() || m->file->getLastOffset() != terminal_number_offset) {
++        throw damagedPDF("", physical_end, "final startxref is detached from its cross-reference section");
++    }
++    m->file->seek(0, SEEK_END);
++    auto const remaining = m->file->tell() - start;
++    if (remaining <= 0 || remaining > 1054) {
++        throw damagedPDF("", start, "invalid terminal marker length");
++    }
++    std::string tail(static_cast<size_t>(remaining), '\0');
++    m->file->seek(start, SEEK_SET);
++    static std::regex const ending(
++        R"(startxref[ \t]*(?:\r\n|\r|\n)[ \t]*[0-9]+[ \t]*(?:\r\n|\r|\n)%%EOF[ \t\r\n\f]*)");
++    if (m->file->read(tail.data(), tail.size()) != tail.size() || !std::regex_match(tail, ending)) {
++        throw damagedPDF("", start, "invalid physical PDF termination");
++    }
++    m->file->seek(return_pos, SEEK_SET);
++}
++
+ QPDFObjectHandle
+-Objects::readTrailer()
++Objects::readTrailer(qpdf_offset_t* parsed_end)
+ {
+     qpdf_offset_t offset = m->file->tell();
+     auto object =
+         Parser::parse(*m->file, "trailer", m->tokenizer, nullptr, qpdf, m->reconstructed_xref);
++    if (parsed_end) {
++        *parsed_end = m->file->tell();
++    }
+     if (object.isDictionary() && m->objects.readToken(*m->file).isWord("stream")) {
+         warn(damagedPDF("trailer", m->file->tell(), "stream keyword found in trailer"));
+     }
+--- a/libqpdf/qpdf/QPDF_private.hh
++++ b/libqpdf/qpdf/QPDF_private.hh
+@@ -1120,12 +1120,16 @@
+ 
+     void setTrailer(QPDFObjectHandle obj);
+     void reconstruct_xref(QPDFExc& e, bool found_startxref = true);
+-    void read_xref(qpdf_offset_t offset, bool in_stream_recovery = false);
++    void read_xref(
++        qpdf_offset_t offset, bool in_stream_recovery = false,
++        std::pair<qpdf_offset_t, qpdf_offset_t>* xref_ends = nullptr);
+     bool parse_xrefFirst(std::string const& line, int& obj, int& num, int& bytes);
+     bool read_xrefEntry(qpdf_offset_t& f1, int& f2, char& type);
+     bool read_bad_xrefEntry(qpdf_offset_t& f1, int& f2, char& type);
+-    qpdf_offset_t read_xrefTable(qpdf_offset_t offset);
+-    qpdf_offset_t read_xrefStream(qpdf_offset_t offset, bool in_stream_recovery = false);
++    qpdf_offset_t read_xrefTable(qpdf_offset_t offset, qpdf_offset_t* parsed_end = nullptr);
++    qpdf_offset_t read_xrefStream(
++        qpdf_offset_t offset, bool in_stream_recovery = false,
++        qpdf_offset_t* parsed_end = nullptr);
+     qpdf_offset_t processXRefStream(
+         qpdf_offset_t offset, QPDFObjectHandle& xref_stream, bool in_stream_recovery = false);
+     std::pair<int, std::array<int, 3>>
+@@ -1138,7 +1142,8 @@
+         std::function<QPDFExc(std::string_view)> damaged);
+     void insertXrefEntry(int obj, int f0, qpdf_offset_t f1, int f2);
+     void insertFreeXrefEntry(QPDFObjGen);
+-    QPDFObjectHandle readTrailer();
++    void verify_terminal_xref(qpdf_offset_t physical_end, qpdf_offset_t terminal_number_offset);
++    QPDFObjectHandle readTrailer(qpdf_offset_t* parsed_end = nullptr);
+     QPDFObjectHandle readObject(std::string const& description, QPDFObjGen og);
+     void readStream(QPDFObjectHandle& object, QPDFObjGen og, qpdf_offset_t offset);
+     void validateStreamLineEnd(QPDFObjectHandle& object, QPDFObjGen og, qpdf_offset_t offset);

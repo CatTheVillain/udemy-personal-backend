@@ -1,0 +1,81 @@
+import type { Nullable } from '#shared/types/absence.types';
+
+import { EntityManager, Repository } from 'typeorm';
+
+import { MEDIA_DOCUMENT_BYTES } from '../../../application/contracts/media-source.contracts';
+import { MediaFileOperationEntity } from '../entities/media-file-operation.entity';
+import { MediaSourceAssociationEntity } from '../entities/media-source-association.entity';
+
+export interface MediaAssociationFacts {
+  readonly stableLessonId: string;
+  readonly contentProvenanceId: string;
+  readonly contentKind: string;
+  readonly contentRef: string;
+  readonly bindingVersion: string;
+  readonly textPresent: boolean;
+  readonly textDocument: unknown;
+  readonly fileState: Nullable<string>;
+  readonly verified: boolean;
+}
+
+interface MediaBindingVersionRow {
+  readonly version: string;
+}
+
+const MAX_BINDING_VERSION = BigInt(Number.MAX_SAFE_INTEGER);
+// Allow JSON keys and separators for the parser's small nodes and escaping of authored text.
+const MAX_STORED_MARKDOWN_BYTES = 64 * MEDIA_DOCUMENT_BYTES;
+
+export class TypeOrmMediaSourceAssociationRepository {
+  private readonly associations: Repository<MediaSourceAssociationEntity>;
+
+  public constructor(manager: EntityManager) {
+    this.associations = manager.getRepository(MediaSourceAssociationEntity);
+  }
+
+  /** Catalog serializes the owning course before allocating a binding version. */
+  public async nextBindingVersion(courseId: string, stableLessonId: string): Promise<string> {
+    const row = await this.associations
+      .createQueryBuilder('source')
+      .select('source.bindingVersion', 'version')
+      .where('source.courseId = :courseId AND source.stableLessonId = :stableLessonId', {
+        courseId,
+        stableLessonId,
+      })
+      .orderBy('source.bindingVersion', 'DESC')
+      .limit(1)
+      .getRawOne<MediaBindingVersionRow>();
+    const next = row === undefined ? 0n : BigInt(row.version) + 1n;
+    if (next > MAX_BINDING_VERSION) throw new Error('Media binding version exhausted.');
+    return next.toString();
+  }
+
+  public async insert(source: MediaSourceAssociationEntity): Promise<void> {
+    await this.associations.save(source);
+  }
+
+  public async readRevision(courseRevisionId: string): Promise<readonly MediaAssociationFacts[]> {
+    return this.associations
+      .createQueryBuilder('source')
+      .leftJoin(
+        MediaFileOperationEntity,
+        'operation',
+        'operation.associationId = source.id AND operation.contentKind = source.contentKind',
+      )
+      .select('source.stableLessonId', 'stableLessonId')
+      .addSelect('source.contentProvenanceId', 'contentProvenanceId')
+      .addSelect('source.contentKind', 'contentKind')
+      .addSelect('source.contentRef', 'contentRef')
+      .addSelect('source.bindingVersion', 'bindingVersion')
+      .addSelect('source.textDocument IS NOT NULL', 'textPresent')
+      .addSelect(
+        'CASE WHEN octet_length(CAST(source.textDocument AS text)) <= :maxTextBytes THEN source.textDocument END',
+        'textDocument',
+      )
+      .addSelect('operation.state', 'fileState')
+      .addSelect('operation.verifiedAt IS NOT NULL', 'verified')
+      .where('source.courseRevisionId = :courseRevisionId', { courseRevisionId })
+      .setParameter('maxTextBytes', MAX_STORED_MARKDOWN_BYTES)
+      .getRawMany<MediaAssociationFacts>();
+  }
+}

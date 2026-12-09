@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayUnique,
   ArrayMaxSize,
@@ -16,10 +16,15 @@ import {
   MaxLength,
   Min,
   NotContains,
+  Validate,
   ValidateIf,
   ValidateNested,
+  ValidationArguments,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
 } from 'class-validator';
 import type { Nullable, Optional } from '#shared/types/absence.types';
+import type { MediaSourceDeclaration } from '../../../../media/application/contracts/media-source.contracts';
 
 export class PriceSnapshotDto {
   @IsDefined()
@@ -31,6 +36,51 @@ export class PriceSnapshotDto {
   @IsString()
   @Matches(/^[A-Z]{3}$/)
   public readonly currency!: string;
+}
+
+interface CatalogMediaSourceTransformInput {
+  readonly obj: LessonSnapshotDto;
+}
+
+@ValidatorConstraint({ name: 'closedCatalogMediaSource' })
+class ClosedCatalogMediaSource implements ValidatorConstraintInterface {
+  public validate(value: unknown, args: ValidationArguments): boolean {
+    const lesson = args.object as LessonSnapshotDto;
+    if (
+      lesson.contentProvenanceId !== undefined ||
+      value === null ||
+      typeof value !== 'object' ||
+      Array.isArray(value)
+    )
+      return false;
+
+    const source = value as Record<string, unknown>;
+    const keys = Object.keys(source);
+    if (source.kind === 'NEW_TEXT') {
+      return (
+        keys.length === 2 &&
+        keys.every((key) => key === 'kind' || key === 'markdown') &&
+        typeof source.markdown === 'string'
+      );
+    }
+    return (
+      source.kind === 'NEW_FILE' &&
+      keys.length === 4 &&
+      keys.every(
+        (key) =>
+          key === 'kind' ||
+          key === 'contentKind' ||
+          key === 'expectedSha256' ||
+          key === 'expectedByteLength',
+      ) &&
+      (source.contentKind === 'VIDEO' || source.contentKind === 'PDF') &&
+      typeof source.expectedSha256 === 'string' &&
+      /^[0-9a-f]{64}$/u.test(source.expectedSha256) &&
+      typeof source.expectedByteLength === 'number' &&
+      Number.isSafeInteger(source.expectedByteLength) &&
+      source.expectedByteLength > 0
+    );
+  }
 }
 
 export class LessonSnapshotDto {
@@ -50,6 +100,12 @@ export class LessonSnapshotDto {
   @MaxLength(512)
   @NotContains('\u0000')
   public readonly contentProvenanceId?: Optional<Nullable<string>>;
+
+  // Keep the original nested keys for the closed-union validator.
+  @Transform(({ obj }: CatalogMediaSourceTransformInput) => obj.mediaSource)
+  @ValidateIf((_object: object, value: unknown) => value !== undefined)
+  @Validate(ClosedCatalogMediaSource)
+  public readonly mediaSource?: MediaSourceDeclaration;
 }
 
 export class LaterLessonSnapshotDto extends LessonSnapshotDto {
