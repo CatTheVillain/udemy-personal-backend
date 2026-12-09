@@ -14,6 +14,8 @@ export interface MediaQualifiedLocalProviders {
   readonly storage: Nullable<MediaStoragePort>;
 }
 
+const QUALIFIED_NODE_VERSIONS: readonly string[] = ['22.23.5', '24.18.0'];
+
 const UNAVAILABLE: MediaQualifiedLocalProviders = {
   ingress: { reserve: async () => null },
   storage: null,
@@ -58,7 +60,7 @@ export function loadMediaQualifiedLocalProviders(): MediaQualifiedLocalProviders
   const { MEDIA_LOCAL_PROFILE: profile, MEDIA_LOCAL_SPOOL_DIR: spoolDirectory } = process.env;
   if (
     profile !== 'mdi005-qualified-local' ||
-    process.versions.node !== '24.18.0' ||
+    !QUALIFIED_NODE_VERSIONS.includes(process.versions.node) ||
     process.platform !== 'linux' ||
     !spoolDirectory ||
     !isAbsolute(spoolDirectory)
