@@ -23,7 +23,9 @@ const MP4_BRANDS = new Set([
   'cmfc',
   'cmfs',
 ]);
+// Keep the original structural limit and bound the combined traversal to the sum of both caps.
 const MAX_BOXES = 16_384;
+const MAX_FRAGMENT_CHILD_BOXES = 65_536;
 const MAX_BRAND_BYTES = 4096;
 
 export class Mp4StructureValidator implements MediaFileStructureValidator {
@@ -39,6 +41,7 @@ export class Mp4StructureValidator implements MediaFileStructureValidator {
 
 class Mp4Structure implements Mp4Source {
   private remainingBoxes = MAX_BOXES;
+  private remainingFragmentChildBoxes = MAX_FRAGMENT_CHILD_BOXES;
 
   public constructor(
     private readonly file: MediaRandomAccessFile,
@@ -87,10 +90,12 @@ class Mp4Structure implements Mp4Source {
     return false;
   }
 
-  public async *boxes(start: number, end: number): AsyncGenerator<Mp4Box> {
+  public async *boxes(start: number, end: number, scope?: 'fragment'): AsyncGenerator<Mp4Box> {
     let cursor = start;
     while (cursor < end) {
-      if (this.remainingBoxes-- === 0 || end - cursor < 8) throw new InvalidMp4();
+      const remaining =
+        scope === 'fragment' ? this.remainingFragmentChildBoxes-- : this.remainingBoxes--;
+      if (remaining <= 0 || end - cursor < 8) throw new InvalidMp4();
       const header = await this.read(cursor, 8);
       const shortSize = header.readUInt32BE(0);
       const type = header.toString('latin1', 4, 8);

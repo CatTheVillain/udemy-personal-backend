@@ -781,6 +781,33 @@ describe('Mounted Catalog Media source ingest', () => {
     expect(storage.events).toEqual(['PUT', 'HEAD', 'GET']);
   });
 
+  it('rejects MP4 with an inconsistent timing sample count before any storage or READY effect', async () => {
+    const bytes = Buffer.from(ORDINARY_VIDEO);
+    const timingType = bytes.indexOf('stts');
+    expect(timingType).toBeGreaterThanOrEqual(4);
+    expect(bytes.readUInt32BE(timingType - 4)).toBe(24);
+    expect(bytes.readUInt32BE(timingType + 8)).toBe(1);
+    expect(bytes.readUInt32BE(timingType + 12)).toBe(1);
+    bytes.writeUInt32BE(2, timingType + 12);
+    const target = await createTarget(bytes);
+    const original = await facts(target);
+    const response = await put(primary, owner, target, bytes);
+
+    expect(ingress.validations).toBe(1);
+    expect({
+      status: response.status,
+      events: storage.events,
+      operation: await facts(target),
+    }).toEqual({
+      status: 400,
+      events: [],
+      operation: { ...original, admission_count: original.admission_count + 1 },
+    });
+    expect(original).toMatchObject({ state: 'PENDING', receipt_kind: null, verified_at: null });
+    expect(storage.objects.size).toBe(0);
+    expectProblem(response, 400, 'REQUEST_INVALID');
+  });
+
   it('rejects MP4 with audio samples but no video samples even when the declaration matches', async () => {
     const target = await createTarget(EMPTY_VIDEO_WITH_AUDIO);
     const response = await put(primary, owner, target, EMPTY_VIDEO_WITH_AUDIO);
@@ -1308,6 +1335,76 @@ describe('Mounted Catalog Media source ingest', () => {
     }
   });
 
+  it('releases the exact owner lease when PostgreSQL checkout arrives after upload cleanup returns', async () => {
+    const target = await createTarget();
+    const retryTarget = await createTarget();
+    const persistence = primary.get<MediaIngestPersistencePort>(MEDIA_INGEST_PERSISTENCE_PORT);
+    const source = primary.get(DataSource);
+    const runner = source.createQueryRunner();
+    const checkoutRequested = latch();
+    const allowCheckout = latch();
+    const runnerReleased = latch();
+    const connect = runner.connect.bind(runner);
+    const releaseRunner = runner.release.bind(runner);
+    const releaseAdmission = persistence.release.bind(persistence);
+    const createRunner = jest.spyOn(source, 'createQueryRunner');
+    const checkout = jest.spyOn(runner, 'connect').mockImplementationOnce(async () => {
+      checkoutRequested.open();
+      await allowCheckout.reached;
+      return connect();
+    });
+    const retire = jest.spyOn(runner, 'release').mockImplementationOnce(async () => {
+      try {
+        await releaseRunner();
+      } finally {
+        runnerReleased.open();
+      }
+    });
+    const cleanupSpy = jest.spyOn(persistence, 'release').mockImplementationOnce((admission) => {
+      createRunner.mockClear().mockReturnValueOnce(runner);
+      return releaseAdmission(admission);
+    });
+    const upload = put(primary, owner, target, VIDEO).then((response) => response);
+    try {
+      try {
+        await within(checkoutRequested.reached);
+        const [admission] = cleanupSpy.mock.calls[0] ?? [];
+        if (admission === undefined) throw new Error('Expected the initial upload admission.');
+        const activeLeases: OwnerLease[] = await observer.query(
+          'SELECT admission_token FROM "' +
+            plan.schemaName +
+            '".media_owner_ingest_leases WHERE owner_id = $1 AND expires_at > clock_timestamp()',
+          [owner.userId],
+        );
+        expect(activeLeases).toEqual([{ admission_token: admission.admissionToken }]);
+        expectReady(await within(upload, 7000), target);
+        expect(createRunner).toHaveBeenCalledTimes(1);
+        expect(retire).not.toHaveBeenCalled();
+      } finally {
+        allowCheckout.open();
+      }
+      await within(runnerReleased.reached);
+      expect(runner.isReleased).toBe(true);
+      expect(await ownerLeases()).toEqual([]);
+
+      const deadline = { signal: AbortSignal.timeout(5000), remainingMs: () => 5000 };
+      const retry = await persistence.admit(admissionCommand(retryTarget), deadline);
+      if (retry.kind !== 'ok') throw new Error('The next same-owner admission was refused.');
+      const [oldAdmission] = cleanupSpy.mock.calls[0] ?? [];
+      if (oldAdmission === undefined) throw new Error('Expected the initial upload admission.');
+      expect(retry.value.admissionToken).not.toBe(oldAdmission.admissionToken);
+      await releaseAdmission(oldAdmission);
+      expect(await ownerLeases()).toEqual([{ admission_token: retry.value.admissionToken }]);
+    } finally {
+      try {
+        await within(upload);
+        if (checkout.mock.calls.length > 0) await within(runnerReleased.reached);
+      } finally {
+        cleanupSpy.mockRestore();
+        createRunner.mockRestore();
+      }
+    }
+  });
   it('limits a PostgreSQL Course lock wait without leaving a durable late admission', async () => {
     const target = await createTarget();
     const pending = await facts(target);

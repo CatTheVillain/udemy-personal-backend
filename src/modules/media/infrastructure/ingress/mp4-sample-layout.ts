@@ -14,7 +14,7 @@ export interface Mp4Box {
 
 export interface Mp4Source {
   readonly byteLength: number;
-  boxes(start: number, end: number): AsyncIterable<Mp4Box>;
+  boxes(start: number, end: number, scope?: 'fragment'): AsyncIterable<Mp4Box>;
   read(position: number, length: number): Promise<Buffer>;
 }
 
@@ -152,7 +152,7 @@ export class Mp4SampleLayout {
     const cached = this.tables.get(track.id);
     if (cached !== undefined) return cached;
     const { stbl, dinf } = await this.select(track.information, ['stbl', 'dinf']);
-    const boxes = await this.select(stbl, ['stsd', 'stsz', 'stz2', 'stco', 'co64', 'stsc']);
+    const boxes = await this.select(stbl, ['stsd', 'stsz', 'stz2', 'stco', 'co64', 'stsc', 'stts']);
     const { dref } = await this.select(dinf, ['dref']);
     const localReferences = new Set<number>();
     const localDescriptions = new Set<number>();
@@ -200,10 +200,13 @@ export class Mp4SampleLayout {
   }
 
   private async hasRegularSamples(table: TrackTable): Promise<boolean> {
-    const { stsz, stz2, stco, co64, stsc } = table.boxes;
+    const { stsz, stz2, stco, co64, stsc, stts } = table.boxes;
     const sizeBox = stsz ?? stz2;
     const offsetBox = stco ?? co64;
-    if (sizeBox === undefined && offsetBox === undefined && stsc === undefined) return false;
+    if (sizeBox === undefined && offsetBox === undefined && stsc === undefined) {
+      await this.checkRegularTiming(stts, 0);
+      return false;
+    }
     if (
       sizeBox === undefined ||
       offsetBox === undefined ||
@@ -215,6 +218,7 @@ export class Mp4SampleLayout {
     }
 
     const sizes = await this.regularSizes(sizeBox);
+    await this.checkRegularTiming(stts, sizes.count);
     const offsets = await this.countedRows(offsetBox, offsetBox.type === 'stco' ? 4 : 8);
     const mapping = await this.countedRows(stsc, 12);
     if (offsets.count === 0 && mapping.count === 0 && sizes.count === 0) return false;
@@ -263,14 +267,31 @@ export class Mp4SampleLayout {
     return { count, rows, sizeBits, sizeOffset: 0 };
   }
 
+  private async checkRegularTiming(box: Optional<Mp4Box>, sampleCount: number): Promise<void> {
+    let remaining = sampleCount;
+    if (box !== undefined) {
+      const rows = await this.countedRows(box, 8);
+      let index = 0;
+      while (index < rows.count) {
+        const page = await rows.pageAt(index);
+        for (; index < page.end; index += 1) {
+          const count = page.bytes.readUInt32BE((index - page.first) * rows.width);
+          if (count > remaining) throw new InvalidMp4();
+          remaining -= count;
+        }
+      }
+    }
+    if (remaining !== 0) throw new InvalidMp4();
+  }
+
   private async hasFragmentSamples(fragment: Mp4Box): Promise<boolean> {
     let previousEnd = fragment.start;
     let found = false;
-    for await (const traf of this.children(fragment)) {
+    for await (const traf of this.children(fragment, 'fragment')) {
       if (traf.type !== 'traf') continue;
       let header: Optional<FragmentHeader>;
       const runs: Mp4Box[] = [];
-      for await (const box of this.children(traf)) {
+      for await (const box of this.children(traf, 'fragment')) {
         if (box.type === 'tfhd') {
           if (header !== undefined) throw new InvalidMp4();
           header = await this.fragmentHeader(box);
@@ -384,8 +405,8 @@ export class Mp4SampleLayout {
     return this.source.read(box.payload, size);
   }
 
-  private children(box: Mp4Box): AsyncIterable<Mp4Box> {
-    return this.source.boxes(box.payload, box.end);
+  private children(box: Mp4Box, scope?: 'fragment'): AsyncIterable<Mp4Box> {
+    return this.source.boxes(box.payload, box.end, scope);
   }
 
   private offset64(bytes: Buffer, position = 0): number {

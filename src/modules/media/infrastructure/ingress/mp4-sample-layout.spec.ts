@@ -94,6 +94,7 @@ function track(
   sampleEntryBytes: number,
   withSamples: boolean,
   zeroOffset?: number,
+  timedSamples: readonly number[] = [1, 1],
 ): Metadata {
   const visual = Buffer.alloc(sampleEntryBytes);
   visual.writeUInt16BE(1, 6);
@@ -106,8 +107,16 @@ function track(
   const sampleTables = withSamples
     ? [
         field('stco', words(0, 1, mediaPayloadOffset)),
-        field('stsc', words(0, 1, 1, 1, 1)),
-        field('stsz', words(0, 4, 1)),
+        field('stsc', words(0, 1, 1, 2, 1)),
+        field('stsz', words(0, 4, 2)),
+        field(
+          'stts',
+          words(
+            0,
+            timedSamples.length,
+            ...timedSamples.flatMap((count, index) => [count, index + 1]),
+          ),
+        ),
       ]
     : [];
   const data = group('dinf', [group('dref', [field('url ', words(1))], words(0, 1))]);
@@ -122,9 +131,10 @@ function check(
   sampleEntryBytes: number,
   emptyFragment?: readonly Metadata[],
   zeroOffset?: number,
+  timedSamples?: readonly number[],
 ): Promise<boolean> {
   // The fixture supplies box boundaries and field reads only.
-  const tracks = [track(1, sampleEntryBytes, true, zeroOffset)];
+  const tracks = [track(1, sampleEntryBytes, true, zeroOffset, timedSamples)];
   const fragments: Metadata[] = [];
   if (emptyFragment !== undefined) {
     tracks.push(track(2, 78, false));
@@ -132,15 +142,22 @@ function check(
     fragments.push(group('moof', [group('traf', [header, ...emptyFragment])]));
   }
   const movieMetadata = group('moov', [field('mvhd', Buffer.alloc(100)), ...tracks]);
-  const source = new MetadataSource([field('mdat', Buffer.alloc(4)), movieMetadata, ...fragments]);
+  const source = new MetadataSource([field('mdat', Buffer.alloc(8)), movieMetadata, ...fragments]);
   const [media, movie, ...fragmentBoxes] = source.roots;
   if (media === undefined || movie === undefined) throw new Error('Missing fixture metadata.');
   return new Mp4SampleLayout(source, [media]).hasVideoSamples(movie, fragmentBoxes);
 }
 
 describe('MP4 sample metadata layout', () => {
-  it('accepts an ordinary sample with a complete fixed visual sample entry', async () => {
+  it('accepts ordinary samples when multiple timing rows sum to the sample count', async () => {
     await expect(check(78)).resolves.toBe(true);
+  });
+
+  it.each([
+    { label: 'too few', timedSamples: [1] },
+    { label: 'too many', timedSamples: [1, 2] },
+  ])('rejects ordinary samples with $label timed samples', async ({ timedSamples }) => {
+    await expect(check(78, undefined, undefined, timedSamples)).rejects.toBeInstanceOf(InvalidMp4);
   });
 
   it.each(visualFields)(

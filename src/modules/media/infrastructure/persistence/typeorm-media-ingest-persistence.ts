@@ -35,6 +35,7 @@ const OPERATION_WINDOW_MS = 86_400_000;
 const LOCK_TIMEOUT_MS = 10_000;
 const STATEMENT_TIMEOUT_MS = 15_000;
 const RELEASE_TIMEOUT_MS = 5_000;
+const RELEASE_RECOVERY_TIMEOUT_MS = 10_000;
 
 const TRANSACTION_TIMEOUTS = `SELECT set_config('lock_timeout', $1, true),
   set_config('statement_timeout', $2, true),
@@ -79,6 +80,14 @@ function remainingTime(deadline: MediaIngestDeadline): number {
     throw new Error('Media ingest deadline elapsed.');
   }
   return milliseconds;
+}
+
+function releaseDeadline(startedAt: number, timeoutMs: number): MediaIngestDeadline {
+  const expiresAt = startedAt + timeoutMs;
+  return {
+    signal: AbortSignal.timeout(timeoutMs),
+    remainingMs: () => Math.max(0, Math.floor(expiresAt - performance.now())),
+  };
 }
 
 function operationRemainingMs(operation: MediaFileOperationEntity, now: Date): number {
@@ -326,16 +335,15 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
   }
 
   public async release(admission: MediaFileAdmission): Promise<void> {
-    const expiresAt = performance.now() + RELEASE_TIMEOUT_MS;
+    const startedAt = performance.now();
     await this.beforeDeadline(
-      {
-        signal: AbortSignal.timeout(RELEASE_TIMEOUT_MS),
-        remainingMs: () => Math.max(0, Math.floor(expiresAt - performance.now())),
-      },
+      releaseDeadline(startedAt, RELEASE_TIMEOUT_MS),
       async (manager) => {
         const leases = new TypeOrmMediaOwnerIngestLeaseRepository(manager);
         await leases.release(admission.command.actorId, admission.admissionToken);
       },
+      undefined,
+      releaseDeadline(startedAt, RELEASE_RECOVERY_TIMEOUT_MS),
     );
   }
 
@@ -343,6 +351,7 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
     deadline: MediaIngestDeadline,
     work: TransactionWork<Result>,
     onDiscardedCommit?: (result: Result) => void | Promise<void>,
+    lateCheckoutDeadline?: MediaIngestDeadline,
   ): Promise<Result> {
     remainingTime(deadline);
     let abort: VoidFunction = () => undefined;
@@ -351,9 +360,14 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
       deadline.signal.addEventListener('abort', abort, { once: true });
     });
     let discardCommit: Optional<() => void | Promise<void>>;
-    const transaction = this.runTransaction(deadline, work, (result) => {
-      if (onDiscardedCommit !== undefined) discardCommit = () => onDiscardedCommit(result);
-    });
+    const transaction = this.runTransaction(
+      deadline,
+      work,
+      (result) => {
+        if (onDiscardedCommit !== undefined) discardCommit = () => onDiscardedCommit(result);
+      },
+      lateCheckoutDeadline,
+    );
     try {
       return await Promise.race([transaction, cancelled]);
     } catch (error) {
@@ -374,14 +388,22 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
     deadline: MediaIngestDeadline,
     work: TransactionWork<Result>,
     beforeCommit: (result: Result) => void,
+    lateCheckoutDeadline?: MediaIngestDeadline,
   ): Promise<Result> {
     const runner = this.dataSource.createQueryRunner();
     try {
-      // A canceled pool waiter may still receive a connection. Release it without opening a transaction.
       await runner.connect();
-      remainingTime(deadline);
+      let transactionDeadline = deadline;
+      // Only release can use the original pool checkout after its caller-facing timeout.
+      if (
+        lateCheckoutDeadline !== undefined &&
+        (deadline.signal.aborted || deadline.remainingMs() <= 0)
+      ) {
+        transactionDeadline = lateCheckoutDeadline;
+      }
+      remainingTime(transactionDeadline);
       await runner.startTransaction();
-      const remaining = remainingTime(deadline);
+      const remaining = remainingTime(transactionDeadline);
       const rows: TransactionTimeoutRow[] = await runner.query(TRANSACTION_TIMEOUTS, [
         String(Math.min(remaining, LOCK_TIMEOUT_MS)),
         String(Math.min(remaining, STATEMENT_TIMEOUT_MS)),
@@ -390,9 +412,9 @@ export class TypeOrmMediaIngestPersistence implements MediaIngestPersistencePort
       if (rows[0]?.transactionTimeoutApplied !== true) {
         throw new Error('Media ingest requires a database transaction timeout.');
       }
-      remainingTime(deadline);
+      remainingTime(transactionDeadline);
       const result = await work(runner.manager);
-      remainingTime(deadline);
+      remainingTime(transactionDeadline);
       beforeCommit(result);
       await runner.commitTransaction();
       return result;
