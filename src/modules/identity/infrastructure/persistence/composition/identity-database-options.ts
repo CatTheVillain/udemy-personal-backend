@@ -11,6 +11,8 @@ import { PasswordResetThrottleEntity } from '../entities/password-reset-throttle
 import { PasswordResetTokenEntity } from '../entities/password-reset-token.entity';
 import { SessionEntity } from '../entities/session.entity';
 import { UserEntity } from '../entities/user.entity';
+import { CatalogMediaBindingEntity } from '../../../../catalog/infrastructure/persistence/entities/catalog-media-binding.entity';
+import { CatalogMediaBindingSealEntity } from '../../../../catalog/infrastructure/persistence/entities/catalog-media-binding-seal.entity';
 import { CourseEntity } from '../../../../catalog/infrastructure/persistence/entities/course.entity';
 import { CourseRevisionEntity } from '../../../../catalog/infrastructure/persistence/entities/course-revision.entity';
 import { CourseRevisionLessonEntity } from '../../../../catalog/infrastructure/persistence/entities/course-revision-lesson.entity';
@@ -53,6 +55,8 @@ import { AddMediaCatalogSources1761782400000 } from '../../../../../migrations/1
 import { MediaOwnerIngestLeaseEntity } from '../../../../media/infrastructure/persistence/entities/media-owner-ingest-lease.entity';
 import { AddMediaIngestDurability1761868800000 } from '../../../../../migrations/1761868800000-add-media-ingest-durability';
 
+import { AddCatalogMediaBindingSeals1761955200000 } from '../../../../../migrations/1761955200000-add-catalog-media-binding-seals';
+
 const POSTGRES_IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
 
 export interface IdentityDatabaseOptions {
@@ -90,6 +94,8 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       CourseEntity,
       CourseRevisionEntity,
       CourseRevisionLessonEntity,
+      CatalogMediaBindingEntity,
+      CatalogMediaBindingSealEntity,
       MediaSourceAssociationEntity,
       MediaFileOperationEntity,
       MediaOwnerIngestLeaseEntity,
@@ -128,6 +134,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddIdentityPasswordRecovery1761696000000,
       AddMediaCatalogSources1761782400000,
       AddMediaIngestDurability1761868800000,
+      AddCatalogMediaBindingSeals1761955200000,
     ],
   };
 }
