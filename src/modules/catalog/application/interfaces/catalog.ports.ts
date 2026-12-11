@@ -21,6 +21,7 @@ import {
   RollbackMinorCorrectionOutcome,
 } from '../contracts/catalog-authoring.contracts';
 import { AuthorCourse } from '../../domain/catalog.types';
+import type { PreparedMediaSource } from '../../../media/application/contracts/media-source.contracts';
 import { CatalogAuthorReadPort } from './catalog-author-read.port';
 
 export const CATALOG_TRANSACTION_PORT = Symbol('CatalogTransactionPort');
@@ -41,12 +42,21 @@ export type ReplaceInitialCandidateResult =
   | { readonly kind: 'initial_candidate_superseded' };
 
 export interface CatalogAuthoringRepositoryPort {
-  createInitial(command: CreateCourseCommand): Promise<AuthorCourse>;
-  replaceInitial(command: ReplaceInitialCandidateCommand): Promise<ReplaceInitialCandidateResult>;
+  createInitial(
+    command: CreateCourseCommand,
+    sources?: ReadonlyMap<number, PreparedMediaSource>,
+  ): Promise<AuthorCourse>;
+  replaceInitial(
+    command: ReplaceInitialCandidateCommand,
+    sources?: ReadonlyMap<number, PreparedMediaSource>,
+  ): Promise<ReplaceInitialCandidateResult>;
   submitInitial(command: SubmitInitialRevisionCommand): Promise<SubmitInitialRevisionOutcome>;
   reviewInitial(command: ReviewInitialRevisionCommand): Promise<ReviewInitialRevisionOutcome>;
   publishInitial(command: PublishInitialRevisionCommand): Promise<PublishInitialRevisionOutcome>;
-  requestLater(command: RequestLaterRevisionCommand): Promise<RequestLaterRevisionOutcome>;
+  requestLater(
+    command: RequestLaterRevisionCommand,
+    sources?: ReadonlyMap<number, PreparedMediaSource>,
+  ): Promise<RequestLaterRevisionOutcome>;
   submitLater(command: SubmitLaterRevisionCommand): Promise<SubmitLaterRevisionOutcome>;
   reviewLater(command: ReviewLaterRevisionCommand): Promise<ReviewLaterRevisionOutcome>;
   publishLater(command: PublishLaterRevisionCommand): Promise<PublishLaterRevisionOutcome>;

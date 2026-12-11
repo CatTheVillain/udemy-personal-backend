@@ -31,6 +31,28 @@ npm run migration:run
 
 Minimal NestJS backend baseline for the Udemy Personal project.
 
+### Optional qualified Media uploads
+
+Set `MEDIA_LOCAL_PROFILE=mdi005-qualified-local` to enable the qualified local PDF and MP4
+upload profile. This profile requires Linux with exactly Node.js `22.23.5` or `24.18.0` and
+PostgreSQL 17 or later for `transaction_timeout`. The profile was qualified on PostgreSQL 18.4.
+PDF validation uses the [packaged QPDF validator](scripts/qpdf/README.md) in the Linux amd64
+container image.
+
+- Set `MEDIA_LOCAL_SPOOL_DIR` to the canonical absolute path of a dedicated private tmpfs mount.
+  Mount it at that exact path with `rw,noexec,nosuid,nodev` and a positive capacity of at most
+  512 MiB. Start with an empty mount owned by the application UID and accessible only to that
+  owner (mode `0700` is recommended).
+- Set `MEDIA_LOCAL_S3_PORT` to the port of the qualified TLS S3 service on `127.0.0.1`
+  (1–65535). The endpoint is HTTPS and the bucket is fixed to `mdi005-local`.
+- Set `MEDIA_LOCAL_S3_CA_FILE` to the absolute path of a readable CA PEM file (1–65,536 bytes).
+  Supply `MEDIA_LOCAL_S3_ACCESS_KEY_ID` and `MEDIA_LOCAL_S3_SECRET_ACCESS_KEY` through the
+  runtime environment from your secret store.
+
+The backend can start without the profile. New file uploads require the qualified spool,
+validator and storage. Replaying an existing `READY` upload still validates the request body
+through the spool and can complete without storage.
+
 ## API
 
 The health-style Hello endpoint is available at `GET /api/v1/hello` and returns the current service greeting.
@@ -69,10 +91,11 @@ npm run start:dev
 
 ## Container image
 
-Build the production image from the repository root:
+Build the production image for `linux/amd64` from the repository root. On an arm64 host, use a
+builder that can execute amd64 build steps on a native amd64 node or through emulation.
 
 ```bash
-docker build --tag udemy-personal-backend:local .
+docker build --platform linux/amd64 --tag udemy-personal-backend:local .
 ```
 
 Run it with an external environment file that supplies the configuration listed above. Do not

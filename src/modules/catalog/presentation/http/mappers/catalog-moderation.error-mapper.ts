@@ -43,6 +43,10 @@ export function throwCatalogModerationFailure(outcome: CatalogModerationFailure)
       throw new PublicProblemException(HttpStatus.NOT_FOUND, 'course_not_found');
     case 'revision_not_found':
       throw new PublicProblemException(HttpStatus.NOT_FOUND, 'revision_not_found');
+    case 'media_source_not_ready':
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'MEDIA_SOURCE_NOT_READY');
+    case 'media_source_unavailable':
+      throw new PublicProblemException(HttpStatus.SERVICE_UNAVAILABLE, 'MEDIA_SOURCE_UNAVAILABLE');
     case 'revision_not_current_draft':
       throw new PublicProblemException(HttpStatus.CONFLICT, 'REVISION_NOT_CURRENT_DRAFT');
     case 'revision_not_current_submitted':

@@ -46,6 +46,13 @@ import { AddIdentityBootstrapRetentionIndex1760356800000 } from '../../../../../
 import { AddIdentityThrottleRetentionIndexes1760443200000 } from '../../../../../migrations/1760443200000-add-identity-throttle-retention-indexes';
 import { AddIdentityPasswordRecovery1761696000000 } from '../../../../../migrations/1761696000000-add-identity-password-recovery';
 
+import { MediaSourceAssociationEntity } from '../../../../media/infrastructure/persistence/entities/media-source-association.entity';
+import { MediaFileOperationEntity } from '../../../../media/infrastructure/persistence/entities/media-file-operation.entity';
+import { AddMediaCatalogSources1761782400000 } from '../../../../../migrations/1761782400000-add-media-catalog-sources';
+
+import { MediaOwnerIngestLeaseEntity } from '../../../../media/infrastructure/persistence/entities/media-owner-ingest-lease.entity';
+import { AddMediaIngestDurability1761868800000 } from '../../../../../migrations/1761868800000-add-media-ingest-durability';
+
 const POSTGRES_IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
 
 export interface IdentityDatabaseOptions {
@@ -83,6 +90,9 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       CourseEntity,
       CourseRevisionEntity,
       CourseRevisionLessonEntity,
+      MediaSourceAssociationEntity,
+      MediaFileOperationEntity,
+      MediaOwnerIngestLeaseEntity,
       CoursePublicationHistoryEntity,
       CoursePublicListingEntity,
       CoursePublicVisibilityStateEntity,
@@ -116,6 +126,8 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddCommerceCartAndOrderItems1761523200000,
       AddCommerceOutboxNotificationDelivery1761609600000,
       AddIdentityPasswordRecovery1761696000000,
+      AddMediaCatalogSources1761782400000,
+      AddMediaIngestDurability1761868800000,
     ],
   };
 }

@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 
-import { EntityManager } from 'typeorm';
+import { EntityManager, IsNull, Not } from 'typeorm';
 
 import {
+  CatalogAuthoringLessonInput,
+  CatalogAuthoringSnapshotInput,
+  CatalogLaterAuthoringSnapshotInput,
   CreateCourseCommand,
   ChangePublicVisibilityCommand,
   ChangePublicVisibilityOutcome,
@@ -31,8 +34,6 @@ import {
 } from '../../../application/interfaces/catalog.ports';
 import {
   AuthorCourse,
-  CatalogAuthoredSnapshot,
-  CatalogLaterAuthoredSnapshot,
   CoursePublication,
   RevisionLifecycle,
   CatalogListingReason,
@@ -43,6 +44,13 @@ import {
   CatalogReviewClassification,
   PublicVisibility,
 } from '../../../domain/catalog.types';
+import type { MediaAuthorScope } from '../../../../media/application/contracts/media-ingest.contracts';
+import type {
+  MediaAttachment,
+  PreparedMediaSource,
+} from '../../../../media/application/contracts/media-source.contracts';
+import { TypeOrmMediaAuthoringAttachment } from '../../../../media/infrastructure/persistence/typeorm-media-authoring-attachment';
+import { TypeOrmMediaCatalogBindingFactory } from '../../../../media/infrastructure/persistence/typeorm-media-catalog-binding.factory';
 import { CourseEntity } from '../entities/course.entity';
 import { CoursePublicationHistoryEntity } from '../entities/course-publication-history.entity';
 import { CoursePublicListingEntity } from '../entities/course-public-listing.entity';
@@ -57,8 +65,17 @@ import {
 } from './catalog-public-visibility-provenance';
 import { AuthorCoursePersistenceMapper } from '../mappers/author-course.persistence-mapper';
 import { CoursePublicationHistoryPersistenceMapper } from '../mappers/course-publication-history.persistence-mapper';
-import { Nullable } from '#shared/types/absence.types';
+import { Nullable, Optional } from '#shared/types/absence.types';
 import { TypeOrmCatalogCourseRepository } from './typeorm-catalog-course.repository';
+
+export type MediaDraftLockResult = 'LOCKED' | 'NOT_FOUND' | 'DRAFT_CONFLICT';
+
+interface CatalogAuthoredMembership extends CatalogAuthoringLessonInput {
+  readonly stableLessonId?: Optional<string>;
+}
+
+type CatalogMediaSubmitFailure =
+  { readonly kind: 'media_source_not_ready' } | { readonly kind: 'media_source_unavailable' };
 
 export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringRepositoryPort {
   private readonly courses: TypeOrmCatalogCourseRepository;
@@ -67,7 +84,10 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     this.courses = new TypeOrmCatalogCourseRepository(entityManager);
   }
 
-  public async createInitial(command: CreateCourseCommand): Promise<AuthorCourse> {
+  public async createInitial(
+    command: CreateCourseCommand,
+    mediaSources: ReadonlyMap<number, PreparedMediaSource> = new Map(),
+  ): Promise<AuthorCourse> {
     const courses = this.entityManager.getRepository(CourseEntity);
     const course = await courses.save(
       courses.create({
@@ -77,13 +97,20 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
         courseVersion: 0,
       }),
     );
-    const revision = await this.createInitialRevision(course.id, 1, 1, command.snapshot);
+    const revision = await this.createInitialRevision(
+      course.id,
+      1,
+      1,
+      command.snapshot,
+      mediaSources,
+    );
     course.currentInitialCandidateId = revision.id;
     return AuthorCoursePersistenceMapper.toDomain(await courses.save(course));
   }
 
   public async replaceInitial(
     command: ReplaceInitialCandidateCommand,
+    mediaSources: ReadonlyMap<number, PreparedMediaSource> = new Map(),
   ): Promise<ReplaceInitialCandidateResult> {
     const revisionId = command.revisionId.toLowerCase();
     const courses = this.entityManager.getRepository(CourseEntity);
@@ -117,6 +144,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
       current.revisionNumber + 1,
       current.initialGeneration + 1,
       command.snapshot,
+      mediaSources,
     );
     course.currentInitialCandidateId = replacement.id;
     return {
@@ -134,13 +162,10 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     const revision = await this.lockLaterRevision(course, command.revisionId);
     if (revision === null) return { kind: 'revision_not_found' };
     if (revision.kind !== 'INITIAL') return this.submitLaterLocked(course, command, revision);
-    if (
-      course.currentPublishedRevisionId !== null ||
-      course.currentInitialCandidateId !== revision.id ||
-      revision.lifecycle !== 'DRAFT'
-    ) {
+    if (!this.isCurrentInitialDraft(course, revision))
       return { kind: 'revision_not_current_draft' };
-    }
+    const mediaFailure = await this.checkMediaBeforeSubmit(revision.id);
+    if (mediaFailure !== null) return mediaFailure;
     revision.lifecycle = 'SUBMITTED';
     revision.submittedById = command.actorId;
     revision.submittedAt = new Date();
@@ -243,6 +268,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
   /** Creates a sealed, source-bound later snapshot without changing the published pointer. */
   public async requestLater(
     command: RequestLaterRevisionCommand,
+    mediaSources: ReadonlyMap<number, PreparedMediaSource> = new Map(),
   ): Promise<RequestLaterRevisionOutcome> {
     const course = await this.lockCourse(command.courseId);
     if (course === null) return { kind: 'course_not_found' };
@@ -267,6 +293,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
       source,
       latest.revisionNumber + 1,
       command.snapshot,
+      mediaSources,
     );
     if (revision === null) return { kind: 'stale_source' };
     return { kind: 'requested', revision: this.toLifecycle(revision, course) };
@@ -293,6 +320,8 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     if (revision.lifecycle !== 'DRAFT') {
       return { kind: 'revision_not_current_draft' };
     }
+    const mediaFailure = await this.checkMediaBeforeSubmit(revision.id);
+    if (mediaFailure !== null) return mediaFailure;
     revision.lifecycle = 'SUBMITTED';
     revision.submittedById = command.actorId;
     revision.submittedAt = new Date();
@@ -413,7 +442,8 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     course: CourseEntity,
     source: CourseRevisionEntity,
     revisionNumber: number,
-    snapshot: CatalogLaterAuthoredSnapshot,
+    snapshot: CatalogLaterAuthoringSnapshotInput,
+    mediaSources: ReadonlyMap<number, PreparedMediaSource>,
   ): Promise<Nullable<CourseRevisionEntity>> {
     const revisions = this.entityManager.getRepository(CourseRevisionEntity);
     const options = this.entityManager.connection.options;
@@ -453,18 +483,7 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
         priceCurrency: snapshot.priceCurrency,
       }),
     );
-    const lessons = this.entityManager.getRepository(CourseRevisionLessonEntity);
-    await lessons.save(
-      snapshot.lessons.map((lesson) =>
-        lessons.create({
-          courseRevisionId: revision.id,
-          stableLessonId: lesson.stableLessonId ?? randomUUID(),
-          title: lesson.title,
-          order: lesson.order,
-          contentProvenanceId: lesson.contentProvenanceId,
-        }),
-      ),
-    );
+    await this.insertAuthoredMemberships(course.id, revision.id, snapshot.lessons, mediaSources);
     await this.entityManager.query(
       `INSERT INTO "${schema}".catalog_course_revision_membership_seals (course_revision_id) VALUES ($1)`,
       [revision.id],
@@ -576,7 +595,8 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
     courseId: string,
     revisionNumber: number,
     initialGeneration: number,
-    snapshot: CatalogAuthoredSnapshot,
+    snapshot: CatalogAuthoringSnapshotInput,
+    mediaSources: ReadonlyMap<number, PreparedMediaSource>,
   ): Promise<CourseRevisionEntity> {
     const revisions = this.entityManager.getRepository(CourseRevisionEntity);
     const revision = await revisions.save(
@@ -592,19 +612,135 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
         priceCurrency: snapshot.priceCurrency,
       }),
     );
-    const lessons = this.entityManager.getRepository(CourseRevisionLessonEntity);
-    await lessons.save(
-      snapshot.lessons.map((lesson) =>
-        lessons.create({
-          courseRevisionId: revision.id,
-          stableLessonId: randomUUID(),
-          title: lesson.title,
-          order: lesson.order,
-          contentProvenanceId: lesson.contentProvenanceId,
-        }),
-      ),
-    );
+    await this.insertAuthoredMemberships(courseId, revision.id, snapshot.lessons, mediaSources);
     return revision;
+  }
+
+  private async insertAuthoredMemberships(
+    courseId: string,
+    courseRevisionId: string,
+    authoredLessons: readonly CatalogAuthoredMembership[],
+    mediaSources: ReadonlyMap<number, PreparedMediaSource>,
+  ): Promise<void> {
+    const lessons = this.entityManager.getRepository(CourseRevisionLessonEntity);
+    const attachments: MediaAttachment[] = [];
+    const memberships = authoredLessons.map((lesson) => {
+      const stableLessonId = lesson.stableLessonId ?? randomUUID();
+      const source = mediaSources.get(lesson.order);
+      if ((source === undefined) !== (lesson.mediaSource === undefined)) {
+        throw new Error('Unprepared Media declaration.');
+      }
+      const values = {
+        courseRevisionId,
+        stableLessonId,
+        title: lesson.title,
+        order: lesson.order,
+      };
+      if (source === undefined) {
+        return lessons.create({
+          ...values,
+          contentProvenanceId: lesson.contentProvenanceId,
+          mediaSourceKind: null,
+        });
+      }
+      const contentProvenanceId = randomUUID();
+      const contentKind = source.kind === 'NEW_TEXT' ? 'TEXT' : source.contentKind;
+      attachments.push({
+        courseId,
+        courseRevisionId,
+        stableLessonId,
+        contentProvenanceId,
+        contentKind,
+        source,
+      });
+      return lessons.create({ ...values, contentProvenanceId, mediaSourceKind: contentKind });
+    });
+    await lessons.save(memberships);
+    if (attachments.length > 0) {
+      const media = new TypeOrmMediaAuthoringAttachment(this.entityManager);
+      for (const attachment of attachments) await media.attach(attachment);
+    }
+  }
+
+  /** The caller first holds current instructor authority on this same transaction. */
+  public async lockExactAuthorableMediaDraft(
+    scope: MediaAuthorScope,
+  ): Promise<MediaDraftLockResult> {
+    const course = await this.lockCourse(scope.courseId);
+    if (course === null || course.ownerId !== scope.actorId) return 'NOT_FOUND';
+    const revision = await this.lockLaterRevision(course, scope.revisionId);
+    if (revision === null) return 'NOT_FOUND';
+    if (revision.kind === 'INITIAL') {
+      return this.isCurrentInitialDraft(course, revision) ? 'LOCKED' : 'DRAFT_CONFLICT';
+    }
+    if (
+      revision.lifecycle !== 'DRAFT' ||
+      !this.hasCurrentLaterSourceId(course, revision) ||
+      !this.hasCurrentLaterBaseVersion(course, revision) ||
+      course.currentPublishedRevisionId === null
+    ) {
+      return 'DRAFT_CONFLICT';
+    }
+    const source = await this.entityManager.getRepository(CourseRevisionEntity).findOneBy({
+      id: course.currentPublishedRevisionId,
+      courseId: course.id,
+      lifecycle: 'ACCEPTED',
+    });
+    return source === null ? 'DRAFT_CONFLICT' : 'LOCKED';
+  }
+
+  private isCurrentInitialDraft(course: CourseEntity, revision: CourseRevisionEntity): boolean {
+    return (
+      course.currentPublishedRevisionId === null &&
+      course.currentInitialCandidateId === revision.id &&
+      revision.lifecycle === 'DRAFT'
+    );
+  }
+
+  private async checkMediaBeforeSubmit(
+    courseRevisionId: string,
+  ): Promise<Nullable<CatalogMediaSubmitFailure>> {
+    const unavailable = { kind: 'media_source_unavailable' } as const;
+    try {
+      const expected = await this.entityManager.getRepository(CourseRevisionLessonEntity).find({
+        select: { stableLessonId: true, contentProvenanceId: true, mediaSourceKind: true },
+        where: { courseRevisionId, mediaSourceKind: Not(IsNull()) },
+        order: { stableLessonId: 'ASC' },
+      });
+      if (expected.length === 0) return null;
+      if (expected.some((lesson) => lesson.contentProvenanceId === null)) return unavailable;
+      const media = TypeOrmMediaCatalogBindingFactory.createForLockedRevision({
+        manager: this.entityManager,
+        courseRevisionId,
+      });
+      if (media.kind !== 'CONSTRUCTED') return unavailable;
+      const batch = await media.bridge.resolveBatch({
+        entries: expected.map(({ stableLessonId, contentProvenanceId }) => ({
+          stableLessonId,
+          contentProvenanceId,
+        })),
+      });
+      if (batch.kind !== 'RESOLVED' || batch.observations.length !== expected.length)
+        return unavailable;
+      let pending = false;
+      for (const [index, lesson] of expected.entries()) {
+        const found = batch.observations[index];
+        if (
+          found === undefined ||
+          found.stableLessonId !== lesson.stableLessonId ||
+          found.contentProvenanceId !== lesson.contentProvenanceId
+        )
+          return unavailable;
+        if (found.kind === 'NOT_READY') {
+          pending = true;
+        } else if (found.kind !== 'READY' || found.contentKind !== lesson.mediaSourceKind) {
+          return unavailable;
+        }
+      }
+      return pending ? { kind: 'media_source_not_ready' } : null;
+    } catch {
+      return unavailable;
+    }
   }
 
   private async lockCourse(courseId: string): Promise<Nullable<CourseEntity>> {

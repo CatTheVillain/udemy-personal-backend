@@ -1,0 +1,28 @@
+{
+  "source": {
+    "version": "12.4.3",
+    "file": "qpdf-12.4.3.tar.gz",
+    "url": "https://github.com/qpdf/qpdf/releases/download/v12.4.3/qpdf-12.4.3.tar.gz",
+    "bytes": 19734871,
+    "sha256": "c65364f01a47bdbbe3347288fcb47974138192b780827ef815fc677429733563"
+  },
+  "platform": "linux/amd64",
+  "runtimeBase": "node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb",
+  "sourceDateEpoch": 1796479163,
+  "inputSha256": {
+    "terminal-prototype.diff": "353137bb2b5e10711845af18ecc3e489e79412f1b30693d5e6cf6f184b0cf2e3",
+    "overlay-replay.sha256": "5a57e1f5f30701c23825f85c2aa595bc1d0d2db4c8408f5febf0979e63102241",
+    "toolchain-debs.lock.json": "f952a8d91f786d6fd2a9f1eb7171ea9c1dfa5c803dbccc22a3002144bd1f7570",
+    "toolchain-inventory.tsv": "4b579993b57446ab2a59e6ce4feaaf1c3cec39c3e4932752a2b39d58835d6e28",
+    "build-pinned.sh": "ce6c3843a65a763c6496fb26f8bfe9fa07ddc65342a641a9113ade4e0d13bd95",
+    "rebuild-locked.sh": "0986e43f408c65aad9374c392c5943c1afac296a9b372d83e8746b1608b3fedf",
+    "runtime-closure.sha256": "6e268d8f68509ad93fc197ff099f92831072a8e8e420dbf447c2cc8aeb61b890"
+  },
+  "sourcePreimageSha256": {
+    "libqpdf/QPDF_objects.cc": "26535aa08c40c0939bf785fff0dbc43f4769144b28778e1a9b86e94d912c2ee9",
+    "libqpdf/qpdf/QPDF_private.hh": "5a353499b42d15a4b0869d6dd6b2e9fe37deef8ded56bd5276e00549cc0c5450"
+  },
+  "portableLockSha256": "f5a6dce889736076247cfc157ee7e39f41c9f525caa18fc3bd5de4dd1512b99f",
+  "generatedPackageReceiptSha256": "eae25a0be051f423360e785ad82ee348a891e91eb4c52f81f8f576af81f52cf3",
+  "qpdfTerminalSha256": "a6943def53666a799f24618465b9af6e3ff368745bfbd370b5841d7ae831dc88"
+}

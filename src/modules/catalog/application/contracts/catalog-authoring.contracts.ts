@@ -1,6 +1,8 @@
 import {
   AuthorCourse,
+  CatalogAuthoredLesson,
   CatalogAuthoredSnapshot,
+  CatalogLaterAuthoredLesson,
   CatalogLaterAuthoredSnapshot,
   CatalogReviewClassification,
   CatalogReviewDecision,
@@ -12,17 +14,37 @@ import {
   RollbackPublication,
 } from '../../domain/catalog.types';
 import type { Nullable } from '#shared/types/absence.types';
+import type { MediaSourceDeclaration } from '../../../media/application/contracts/media-source.contracts';
+
+export interface CatalogAuthoringLessonInput extends CatalogAuthoredLesson {
+  readonly mediaSource?: MediaSourceDeclaration;
+}
+
+export interface CatalogLaterAuthoringLessonInput extends CatalogLaterAuthoredLesson {
+  readonly mediaSource?: MediaSourceDeclaration;
+}
+
+export interface CatalogAuthoringSnapshotInput extends Omit<CatalogAuthoredSnapshot, 'lessons'> {
+  readonly lessons: readonly CatalogAuthoringLessonInput[];
+}
+
+export interface CatalogLaterAuthoringSnapshotInput extends Omit<
+  CatalogLaterAuthoredSnapshot,
+  'lessons'
+> {
+  readonly lessons: readonly CatalogLaterAuthoringLessonInput[];
+}
 
 export interface CreateCourseCommand {
   readonly actorId: string;
-  readonly snapshot: CatalogAuthoredSnapshot;
+  readonly snapshot: CatalogAuthoringSnapshotInput;
 }
 
 export interface ReplaceInitialCandidateCommand {
   readonly actorId: string;
   readonly courseId: string;
   readonly revisionId: string;
-  readonly snapshot: CatalogAuthoredSnapshot;
+  readonly snapshot: CatalogAuthoringSnapshotInput;
 }
 
 export interface SubmitInitialRevisionCommand {
@@ -60,7 +82,7 @@ export interface RequestLaterRevisionCommand {
   readonly actorId: string;
   readonly courseId: string;
   readonly basePublishedRevisionId: string;
-  readonly snapshot: CatalogLaterAuthoredSnapshot;
+  readonly snapshot: CatalogLaterAuthoringSnapshotInput;
 }
 
 export interface SubmitLaterRevisionCommand {
@@ -110,7 +132,8 @@ export type CatalogAuthoringOutcome =
   | { readonly kind: 'not_owner' }
   | { readonly kind: 'course_not_found' }
   | { readonly kind: 'revision_not_found' }
-  | { readonly kind: 'initial_candidate_superseded' };
+  | { readonly kind: 'initial_candidate_superseded' }
+  | { readonly kind: 'media_source_invalid' };
 
 export type CreateCourseOutcome = Exclude<CatalogAuthoringOutcome, { readonly kind: 'replaced' }>;
 export type ReplaceInitialCandidateOutcome = Exclude<
@@ -131,7 +154,9 @@ export type SubmitInitialRevisionOutcome =
   | { readonly kind: 'revision_not_found' }
   | { readonly kind: 'revision_not_current_draft' }
   | { readonly kind: 'stale_source' }
-  | { readonly kind: 'stale_course_version' };
+  | { readonly kind: 'stale_course_version' }
+  | { readonly kind: 'media_source_not_ready' }
+  | { readonly kind: 'media_source_unavailable' };
 
 export type ReviewInitialRevisionOutcome =
   | { readonly kind: 'reviewed'; readonly revision: RevisionLifecycle }

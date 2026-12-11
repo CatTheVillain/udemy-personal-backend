@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 
+import type { Nullable } from '#shared/types/absence.types';
+
 import { CatalogAuthoringService } from '../../application/services/catalog-authoring.service';
 import { CatalogPublicReadService } from '../../application/services/catalog-public-read.service';
 import { CatalogAuthorReadService } from '../../application/services/catalog-author-read.service';
@@ -27,6 +29,28 @@ import { CatalogModerationController } from './controllers/catalog-moderation.co
 import { CatalogPublicController } from './controllers/catalog-public.controller';
 import { CatalogAuthorReadController } from './controllers/catalog-author-read.controller';
 
+import { MediaIngestService } from '../../../media/application/services/media-ingest.service';
+import {
+  MEDIA_INGEST_PERSISTENCE_PORT,
+  type MediaIngestPersistencePort,
+} from '../../../media/application/interfaces/media-ingest-persistence.port';
+import {
+  MEDIA_SOURCE_INGRESS_PORT,
+  type MediaSourceIngressPort,
+} from '../../../media/application/interfaces/media-source-ingress.port';
+import {
+  MEDIA_STORAGE_PORT,
+  type MediaStoragePort,
+} from '../../../media/application/interfaces/media-storage.port';
+import {
+  loadMediaQualifiedLocalProviders,
+  type MediaQualifiedLocalProviders,
+} from '../../../media/infrastructure/media-qualified-local.providers';
+import { TypeOrmMediaIngestPersistence } from '../../../media/infrastructure/persistence/typeorm-media-ingest-persistence';
+import { CatalogMediaSourcesController } from '../../../media/presentation/http/controllers/catalog-media-sources.controller';
+import { lockCatalogMediaIngestDraft } from '../../infrastructure/persistence/typeorm-catalog-media-ingest-scope';
+
+const MEDIA_QUALIFIED_LOCAL_PROVIDERS = Symbol('MediaQualifiedLocalProviders');
 const CATALOG_IMMUTABLE_LESSON_READ_SCOPED_PORTS = Symbol('CatalogImmutableLessonReadScopedPorts');
 
 @Module({
@@ -36,12 +60,36 @@ const CATALOG_IMMUTABLE_LESSON_READ_SCOPED_PORTS = Symbol('CatalogImmutableLesso
     CatalogModerationController,
     CatalogPublicController,
     CatalogAuthorReadController,
+    CatalogMediaSourcesController,
   ],
   providers: [
     CatalogAuthoringService,
     CatalogPublicReadService,
     CatalogAuthorReadService,
     AcquiredRevisionMinorResolver,
+    MediaIngestService,
+    {
+      provide: MEDIA_INGEST_PERSISTENCE_PORT,
+      useFactory: (dataSource: DataSource): MediaIngestPersistencePort =>
+        new TypeOrmMediaIngestPersistence(dataSource, lockCatalogMediaIngestDraft),
+      inject: [DataSource],
+    },
+    {
+      provide: MEDIA_QUALIFIED_LOCAL_PROVIDERS,
+      useFactory: loadMediaQualifiedLocalProviders,
+    },
+    {
+      provide: MEDIA_SOURCE_INGRESS_PORT,
+      useFactory: (providers: MediaQualifiedLocalProviders): MediaSourceIngressPort =>
+        providers.ingress,
+      inject: [MEDIA_QUALIFIED_LOCAL_PROVIDERS],
+    },
+    {
+      provide: MEDIA_STORAGE_PORT,
+      useFactory: (providers: MediaQualifiedLocalProviders): Nullable<MediaStoragePort> =>
+        providers.storage,
+      inject: [MEDIA_QUALIFIED_LOCAL_PROVIDERS],
+    },
     {
       provide: CATALOG_TRANSACTION_PORT,
       useFactory: (dataSource: DataSource): TypeOrmCatalogTransactionAdapter =>

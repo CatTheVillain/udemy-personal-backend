@@ -5,14 +5,19 @@ import {
   ApiConflictResponse,
   ApiCookieAuth,
   ApiCreatedResponse,
+  ApiExtraModels,
   ApiForbiddenResponse,
   ApiHeader,
   ApiOkResponse,
   ApiNotFoundResponse,
   ApiOperation,
   ApiResponseNoStatusOptions,
+  ApiSchema,
+  ApiServiceUnavailableResponse,
   ApiUnauthorizedResponse,
   getSchemaPath,
+  type ApiSchemaOptions,
+  type SchemaObject,
 } from '@nestjs/swagger';
 
 import { ProblemDetailsDto } from '#shared/http/problem-details';
@@ -21,14 +26,20 @@ import { RevisionLifecycleApiResponseDto } from '../dto/catalog-moderation.respo
 
 export function ApiCreateCourseDocumentation(): MethodDecorator {
   return authoringDocumentation(
-    ApiOperation({ summary: 'Create an immutable initial course draft' }),
+    applyDecorators(
+      ApiOperation({ summary: 'Create an immutable initial course draft' }),
+      authoredSnapshotBody(INITIAL_REVISION_REQUEST_SCHEMA),
+    ),
     ApiCreatedResponse({ type: AuthorCourseApiResponseDto }),
   );
 }
 
 export function ApiReplaceInitialCandidateDocumentation(): MethodDecorator {
   return authoringDocumentation(
-    ApiOperation({ summary: 'Replace the current immutable initial course draft' }),
+    applyDecorators(
+      ApiOperation({ summary: 'Replace the current immutable initial course draft' }),
+      authoredSnapshotBody(INITIAL_REVISION_REQUEST_SCHEMA),
+    ),
     ApiCreatedResponse({ type: AuthorCourseApiResponseDto }),
     ApiNotFoundResponse(problem('The course or requested initial candidate was not found.')),
     ApiConflictResponse(problem('The requested initial candidate is no longer current.')),
@@ -45,14 +56,17 @@ export function ApiSubmitCourseRevisionDocumentation(): MethodDecorator {
       ApiOperation({ summary: 'Submit the current immutable course revision draft' }),
       ApiOkResponse({ type: RevisionLifecycleApiResponseDto }),
       ApiNotFoundResponse(problem('The course or requested revision was not found.')),
-      ApiConflictResponse(problem('The requested revision is no longer the current draft.')),
+      ApiConflictResponse(
+        problem('The revision is no longer the current draft or opted-in Media is not ready.'),
+      ),
     ),
+    ApiServiceUnavailableResponse(problem('Exact Media readiness cannot be established.')),
   );
 }
 
 export function ApiRequestLaterRevisionDocumentation(): MethodDecorator {
   return applyDecorators(
-    ApiBody({ schema: REQUEST_LATER_REVISION_REQUEST_SCHEMA }),
+    authoredSnapshotBody(REQUEST_LATER_REVISION_REQUEST_SCHEMA),
     authoringDocumentation(
       ApiOperation({ summary: 'Request a source-bound immutable later course revision' }),
       ApiCreatedResponse({ type: RevisionLifecycleApiResponseDto }),
@@ -72,19 +86,86 @@ const UUID_V4_SCHEMA = {
   pattern: '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89ABab][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$',
 };
 
-const REQUEST_LATER_REVISION_REQUEST_SCHEMA = {
+// Swagger 11.4.7 merges ApiSchema metadata into the generated component.
+const NEW_FILE_MEDIA_SOURCE_SCHEMA = {
+  name: 'NewFileMediaSource',
+  title: 'NewFileMediaSource',
   type: 'object',
   additionalProperties: false,
-  required: ['basePublishedRevisionId', 'title', 'price', 'lessons'],
+  required: ['kind', 'contentKind', 'expectedSha256', 'expectedByteLength'],
   properties: {
-    basePublishedRevisionId: UUID_V4_SCHEMA,
+    kind: { type: 'string', enum: ['NEW_FILE'] },
+    contentKind: { type: 'string', enum: ['VIDEO', 'PDF'] },
+    expectedSha256: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+    expectedByteLength: {
+      type: 'integer',
+      minimum: 1,
+      maximum: 268435456,
+      description: 'VIDEO: at most 256 MiB. PDF: at most 25 MiB.',
+    },
+  },
+} satisfies ApiSchemaOptions & SchemaObject;
+
+@ApiSchema(NEW_FILE_MEDIA_SOURCE_SCHEMA)
+class NewFileMediaSource {}
+
+const NEW_TEXT_MEDIA_SOURCE_SCHEMA = {
+  name: 'NewTextMediaSource',
+  title: 'NewTextMediaSource',
+  type: 'object',
+  additionalProperties: false,
+  required: ['kind', 'markdown'],
+  properties: {
+    kind: { type: 'string', enum: ['NEW_TEXT'] },
+    markdown: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 16384,
+      description: 'Nonblank Markdown up to 16,384 UTF-8 bytes.',
+    },
+  },
+} satisfies ApiSchemaOptions & SchemaObject;
+
+@ApiSchema(NEW_TEXT_MEDIA_SOURCE_SCHEMA)
+class NewTextMediaSource {}
+
+const MEDIA_SOURCE_MAPPING = {
+  NEW_FILE: getSchemaPath(NewFileMediaSource),
+  NEW_TEXT: getSchemaPath(NewTextMediaSource),
+};
+
+const MEDIA_SOURCE_SCHEMA = {
+  title: 'LessonMediaSource',
+  description: 'An opted-in lesson omits contentProvenanceId, including an explicit null.',
+  discriminator: { propertyName: 'kind', mapping: MEDIA_SOURCE_MAPPING },
+  oneOf: [{ $ref: MEDIA_SOURCE_MAPPING.NEW_FILE }, { $ref: MEDIA_SOURCE_MAPPING.NEW_TEXT }],
+};
+
+const LESSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['title', 'order'],
+  not: { required: ['mediaSource', 'contentProvenanceId'] },
+  properties: {
     title: { type: 'string', minLength: 1, maxLength: 200, pattern: '^[^\u0000]*$' },
-    description: {
+    order: { type: 'integer', minimum: 0, maximum: 2147483647 },
+    contentProvenanceId: {
       type: 'string',
       nullable: true,
-      maxLength: 5000,
+      maxLength: 512,
       pattern: '^[^\u0000]*$',
     },
+    mediaSource: MEDIA_SOURCE_SCHEMA,
+  },
+};
+
+const INITIAL_REVISION_REQUEST_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['title', 'price', 'lessons'],
+  properties: {
+    title: { type: 'string', minLength: 1, maxLength: 200 },
+    description: { type: 'string', nullable: true, maxLength: 5000 },
     price: {
       type: 'object',
       additionalProperties: false,
@@ -94,33 +175,44 @@ const REQUEST_LATER_REVISION_REQUEST_SCHEMA = {
         currency: { type: 'string', pattern: '^[A-Z]{3}$' },
       },
     },
+    lessons: { type: 'array', minItems: 1, maxItems: 200, items: LESSON_SCHEMA },
+  },
+};
+
+const REQUEST_LATER_REVISION_REQUEST_SCHEMA = {
+  ...INITIAL_REVISION_REQUEST_SCHEMA,
+  required: ['basePublishedRevisionId', ...INITIAL_REVISION_REQUEST_SCHEMA.required],
+  properties: {
+    ...INITIAL_REVISION_REQUEST_SCHEMA.properties,
+    basePublishedRevisionId: UUID_V4_SCHEMA,
+    title: { ...INITIAL_REVISION_REQUEST_SCHEMA.properties.title, pattern: '^[^\u0000]*$' },
+    description: {
+      ...INITIAL_REVISION_REQUEST_SCHEMA.properties.description,
+      pattern: '^[^\u0000]*$',
+    },
     lessons: {
-      type: 'array',
-      minItems: 1,
-      maxItems: 200,
+      ...INITIAL_REVISION_REQUEST_SCHEMA.properties.lessons,
       items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['title', 'order'],
+        ...LESSON_SCHEMA,
         properties: {
+          ...LESSON_SCHEMA.properties,
           stableLessonId: {
             ...UUID_V4_SCHEMA,
             description:
               'Optional retained stable lesson ID; omitted lessons receive a new server identity.',
-          },
-          title: { type: 'string', minLength: 1, maxLength: 200, pattern: '^[^\u0000]*$' },
-          order: { type: 'integer', minimum: 0, maximum: 2147483647 },
-          contentProvenanceId: {
-            type: 'string',
-            nullable: true,
-            maxLength: 512,
-            pattern: '^[^\u0000]*$',
           },
         },
       },
     },
   },
 };
+
+function authoredSnapshotBody(schema: SchemaObject): MethodDecorator {
+  return applyDecorators(
+    ApiExtraModels(NewFileMediaSource, NewTextMediaSource),
+    ApiBody({ schema }),
+  );
+}
 
 function authoringDocumentation(
   operation: MethodDecorator,
