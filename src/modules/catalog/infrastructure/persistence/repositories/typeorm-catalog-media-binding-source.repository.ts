@@ -60,7 +60,7 @@ export class TypeOrmCatalogMediaBindingSourceRepository {
     }
 
     const history = await this.manager.getRepository(CoursePublicationHistoryEntity).findOne({
-      where: { publishedRevisionId: revision.id },
+      where: { courseId: course.id, publishedRevisionId: revision.id },
       order: { courseVersion: 'ASC', id: 'ASC' },
       lock: { mode: 'pessimistic_read' },
     });

@@ -29,7 +29,12 @@ export interface CatalogMediaBindingReadPort {
   resolve(input: ResolveCatalogMediaBindingInput): Promise<CatalogMediaBindingReadResult>;
 }
 
-/** Runs before any foreign acquisition effects in the caller transaction. */
+/**
+ * Runs before any foreign acquisition effects in the caller transaction.
+ * Map NOT_READY and UNAVAILABLE only in the caller's catch, after rollback.
+ * READ COMMITTED observes a committed winner after a lock wait. If a stale
+ * snapshot raises LOCK_FAILURE, retry the whole caller transaction with fresh scope.
+ */
 export interface CatalogMediaBindingCapturePort {
   sealForAcquisition(
     input: SealCatalogSnapshotForAcquisitionInput,

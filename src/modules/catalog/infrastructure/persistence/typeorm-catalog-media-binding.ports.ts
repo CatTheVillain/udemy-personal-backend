@@ -16,6 +16,7 @@ import type {
   CatalogMediaBindingSealPort,
   CatalogMediaBindingSnapshotPort,
 } from '../../application/interfaces/catalog-media-binding.ports';
+import type { Optional } from '#shared/types/absence.types';
 import { isUuid } from '#shared/validation/uuid.validation';
 import {
   CatalogMediaBindingMapper,
@@ -82,11 +83,18 @@ export class TypeOrmCatalogMediaBindingSealPort implements CatalogMediaBindingSe
       return { kind: 'SEALED', ...row };
     } catch (error) {
       if (error instanceof CatalogMediaBindingInvariantError) throw error;
-      const sqlState = getSqlState(error);
-      if (sqlState === '23505') {
+      const failure = getPostgresFailure(error);
+      if (
+        failure?.code === '40001' ||
+        (failure?.code === '23505' && isCaptureIdentityConflict(failure, this.manager))
+      ) {
+        // A fixed snapshot may miss the committed seal despite acquiring the Course lock.
+        throw new CatalogMediaBindingUnavailableError('LOCK_FAILURE');
+      }
+      if (failure?.code === '23505') {
         throw new CatalogMediaBindingInvariantError('DUPLICATE_OR_CONFLICTING_BINDING');
       }
-      if (sqlState === '23514' || sqlState === '23503') {
+      if (failure?.code === '23514' || failure?.code === '23503') {
         throw new CatalogMediaBindingInvariantError('SEALED_ROW_CORRUPT');
       }
       throw new CatalogMediaBindingUnavailableError('REPOSITORY_FAILURE');
@@ -131,10 +139,28 @@ export function hasActiveCatalogMediaBindingTransaction(manager: EntityManager):
   return runner !== undefined && !runner.isReleased && runner.isTransactionActive;
 }
 
-function getSqlState(error: unknown): unknown {
+interface PostgresFailure {
+  readonly code: unknown;
+  readonly schema?: unknown;
+  readonly table?: unknown;
+  readonly constraint?: unknown;
+}
+
+function getPostgresFailure(error: unknown): Optional<PostgresFailure> {
   if (!(error instanceof QueryFailedError)) return undefined;
   const details: unknown = error.driverError;
-  return typeof details === 'object' && details !== null && 'code' in details
-    ? details.code
-    : undefined;
+  return typeof details === 'object' && details !== null && 'code' in details ? details : undefined;
+}
+
+function isCaptureIdentityConflict(failure: PostgresFailure, manager: EntityManager): boolean {
+  const options = manager.connection.options;
+  return (
+    options.type === 'postgres' &&
+    typeof options.schema === 'string' &&
+    failure.schema === options.schema &&
+    ((failure.table === 'catalog_media_bindings' &&
+      failure.constraint === 'pk_catalog_media_binding') ||
+      (failure.table === 'catalog_media_binding_seals' &&
+        failure.constraint === 'catalog_media_binding_seals_pkey'))
+  );
 }

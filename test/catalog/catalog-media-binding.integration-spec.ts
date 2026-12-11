@@ -612,6 +612,116 @@ describe('Catalog immutable Media binding seal', () => {
       seals: [{ membership_count: 1, binding_count: 1, absence_count: 0 }],
     });
   });
+
+  it('seals with caller constraints immediate and preserves unrelated immediate checks', async () => {
+    const target = await insertBindingCourse(database, [newBindingLesson('TEXT')]);
+    await insertMediaAssociation(database, target, target.lesson);
+    const sentinel = randomUUID();
+    await expect(
+      database.source.transaction(async (manager) => {
+        await manager.query(
+          'CREATE TEMP TABLE cmb_constraint_parent (id integer PRIMARY KEY) ON COMMIT DROP',
+        );
+        await manager.query(`CREATE TEMP TABLE cmb_constraint_child (
+        parent_id integer REFERENCES cmb_constraint_parent(id) DEFERRABLE INITIALLY DEFERRED
+      ) ON COMMIT DROP`);
+        await manager.query('SET CONSTRAINTS ALL IMMEDIATE');
+        await markCaller(database, manager, sentinel);
+        const attempt = await seal(manager, target.catalogSnapshotId);
+
+        await manager.query('SAVEPOINT cmb_immediate_check');
+        try {
+          await expect(
+            manager.query('INSERT INTO cmb_constraint_child (parent_id) VALUES (1)'),
+          ).rejects.toMatchObject({
+            driverError: { code: '23503', table: 'cmb_constraint_child' },
+          });
+        } finally {
+          await manager.query('ROLLBACK TO SAVEPOINT cmb_immediate_check');
+          await manager.query('RELEASE SAVEPOINT cmb_immediate_check');
+        }
+        return attempt;
+      }),
+    ).resolves.toEqual({
+      kind: 'SEALED',
+      catalogSnapshotId: target.catalogSnapshotId,
+      membershipCount: 1,
+      bindingCount: 1,
+      absenceCount: 0,
+    });
+    expect(await readEffects(database, target.catalogSnapshotId, sentinel)).toEqual({
+      ...NO_EFFECTS,
+      bindings: [persistedBinding(target.lesson)],
+      seals: [{ membership_count: 1, binding_count: 1, absence_count: 0 }],
+      caller: [{ id: sentinel }],
+    });
+  });
+
+  it('classifies a stale repeatable-read snapshot as retryable and a fresh caller sees the one committed seal', async () => {
+    const target = await insertBindingCourse(database, [newBindingLesson('TEXT')]);
+    await insertMediaAssociation(database, target, target.lesson);
+    const { source, schema } = database;
+    const media = traceMedia();
+    const captureCalls = traceCapture();
+    const sentinel = randomUUID();
+    const winner = source.createQueryRunner();
+    const loser = source.createQueryRunner();
+    const selectSeal = `SELECT catalog_snapshot_id FROM ${schema}.catalog_media_binding_seals WHERE catalog_snapshot_id = $1`;
+    const key = [target.catalogSnapshotId];
+    try {
+      await winner.startTransaction('READ COMMITTED');
+      await loser.startTransaction('REPEATABLE READ');
+      const winnerPid = await backendPid(winner);
+      const loserPid = await backendPid(loser);
+      expect(winnerPid).not.toBe(loserPid);
+      await expect(loser.query('SHOW transaction_isolation')).resolves.toEqual([
+        { transaction_isolation: 'repeatable read' },
+      ]);
+      await expect(loser.query(selectSeal, key)).resolves.toEqual([]);
+      await markCaller(database, loser.manager, sentinel);
+      await expect(seal(winner.manager, target.catalogSnapshotId)).resolves.toMatchObject({
+        kind: 'SEALED',
+      });
+
+      const follow = seal(loser.manager, target.catalogSnapshotId);
+      void follow.catch(() => undefined);
+      try {
+        await waitForCourseBlock(database, loserPid, winnerPid);
+        await winner.commitTransaction();
+        await expect(source.query(selectSeal, key)).resolves.toEqual([
+          { catalog_snapshot_id: target.catalogSnapshotId },
+        ]);
+        await expect(follow).rejects.toMatchObject({ code: 'LOCK_FAILURE' });
+      } finally {
+        if (winner.isTransactionActive) await winner.rollbackTransaction();
+        await follow.catch(() => undefined);
+      }
+    } finally {
+      await releaseRunner(winner);
+      await releaseRunner(loser);
+    }
+
+    const oneSeal = {
+      ...NO_EFFECTS,
+      bindings: [persistedBinding(target.lesson)],
+      seals: [{ membership_count: 1, binding_count: 1, absence_count: 0 }],
+    };
+    expect(await readEffects(database, target.catalogSnapshotId, sentinel)).toEqual(oneSeal);
+    const previousFactoryCalls = media.factory.mock.calls.length;
+    const previousSealCalls = captureCalls.seal.mock.calls.length;
+    await expect(
+      source.transaction('REPEATABLE READ', async (manager) => {
+        await markCaller(database, manager, sentinel);
+        return seal(manager, target.catalogSnapshotId);
+      }),
+    ).resolves.toEqual({ kind: 'ALREADY_SEALED', catalogSnapshotId: target.catalogSnapshotId });
+    expect(media.factory).toHaveBeenCalledTimes(previousFactoryCalls);
+    expect(captureCalls.seal).toHaveBeenCalledTimes(previousSealCalls);
+    expect(await readEffects(database, target.catalogSnapshotId, sentinel)).toEqual({
+      ...oneSeal,
+      caller: [{ id: sentinel }],
+    });
+  });
 });
 
 interface SnapshotLessonKey {
@@ -797,10 +907,16 @@ async function expectImmutableRows(
   ).rejects.toMatchObject({ driverError: { code: expect.stringMatching(/^(23514|P0001)$/u) } });
   await expect(
     source.query(
-      `UPDATE ${schema}.catalog_media_binding_seals SET membership_count = 9 WHERE catalog_snapshot_id = $1`,
+      `UPDATE ${schema}.catalog_media_binding_seals
+       SET binding_count = 2, absence_count = 2 WHERE catalog_snapshot_id = $1`,
       [id],
     ),
-  ).rejects.toMatchObject({ driverError: { code: expect.stringMatching(/^(23514|P0001)$/u) } });
+  ).rejects.toMatchObject({
+    driverError: {
+      code: '23514',
+      message: 'Catalog Media bindings and seals are immutable',
+    },
+  });
   await expect(
     source.query(
       `DELETE FROM ${schema}.catalog_media_binding_seals WHERE catalog_snapshot_id = $1`,
