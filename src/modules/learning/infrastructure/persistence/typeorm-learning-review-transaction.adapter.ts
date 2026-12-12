@@ -24,8 +24,10 @@ export class TypeOrmLearningReviewTransactionAdapter implements LearnerReviewTra
     operation: (scope: LearnerReviewTransactionPort) => Promise<Result>,
   ): Promise<Result> {
     // The locked Enrollment reread must observe a revoke that committed while we waited.
-    return this.dataSource.transaction('READ COMMITTED', (manager) =>
-      operation(LearningReviewScopeFactory.withManager({ manager })),
-    );
+    return this.dataSource.transaction('READ COMMITTED', async (manager) => {
+      // Abort a stalled lock wait so rollback releases any locks already acquired.
+      await manager.query("SET LOCAL lock_timeout = '3s'");
+      return operation(LearningReviewScopeFactory.withManager({ manager }));
+    });
   }
 }

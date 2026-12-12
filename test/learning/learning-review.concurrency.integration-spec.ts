@@ -141,6 +141,78 @@ describe('Private learner review PostgreSQL linearization', () => {
     },
   );
 
+  it('LR-AC-04/06/07: a blocked private PUT times out and releases its Course and Enrollment locks', async () => {
+    const { source, schema } = database;
+    const actor = await authenticateLearningActor(app, source);
+    const course = await publishInitialFixture(source, []);
+    const firstCapture = captureFor(actor.id, course);
+    const nextCapture = captureFor(actor.id, course);
+    const enrollment = await source.transaction((manager) =>
+      grantReviewAcquisition(manager, firstCapture),
+    );
+
+    const release = testLatch();
+    const barrier = await startWriterTransaction(source, async (manager) => {
+      await manager.query(`LOCK TABLE ${schema}.${REVIEW_TABLE} IN SHARE MODE`);
+      await release.pause();
+    });
+    void barrier.promise.catch(() => undefined);
+    let review: Promise<Response> | undefined;
+    let revoke: Promise<unknown> | undefined;
+    let grant: Promise<unknown> | undefined;
+    try {
+      await awaitTestLatch(release, barrier.promise);
+      review = startRequest(putReview(app, actor, course.id, REVIEW));
+      const reviewPid = await observedBlock(source, {
+        blocker: barrier.pid,
+        relation: REVIEW_TABLE,
+        command: 'insert',
+      });
+      revoke = revokeReviewAcquisition(app, firstCapture);
+      void revoke.catch(() => undefined);
+      const next = await startWriterTransaction(source, (manager) =>
+        grantReviewAcquisition(manager, nextCapture),
+      );
+      grant = next.promise;
+      void grant.catch(() => undefined);
+      await Promise.all([
+        observedBlock(source, { blocker: reviewPid, relation: ENROLLMENT, command: 'select' }),
+        observedBlock(source, {
+          blocker: reviewPid,
+          waiter: next.pid,
+          relation: COURSE,
+          command: 'select',
+        }),
+      ]);
+      const response = await withinReviewLockDeadline(
+        review,
+        'Review INSERT was observed holding Course and Enrollment and returned no HTTP response',
+      );
+      expectReviewProblem(response, 'INTERNAL_ERROR', [REVIEW.body, enrollment, 'lock timeout']);
+      await withinReviewLockDeadline(
+        Promise.all([
+          expect(revoke).resolves.toEqual({ enrollmentId: enrollment, outcome: 'REVOKED' }),
+          expect(grant).resolves.toEqual(expect.any(String)),
+        ]),
+        'Competing revoke and grant did not finish while the review-table blocker remained held',
+      );
+      expect(await readReviews(database, course.id)).toEqual([]);
+      expect(await enrollmentState(database, firstCapture)).toEqual([{ status: 'REVOKED' }]);
+      expect(await enrollmentState(database, nextCapture)).toEqual([{ status: 'ACTIVE' }]);
+
+      release.release();
+      await barrier.promise;
+      const saved = await putReview(app, actor, course.id, REVIEW).expect(200);
+      expect(saved.body.data).toMatchObject({ courseId: course.id, ...REVIEW });
+      expect(await readReviews(database, course.id)).toEqual([
+        expect.objectContaining({ learner_id: actor.id, rating: REVIEW.rating, body: REVIEW.body }),
+      ]);
+    } finally {
+      release.release();
+      await Promise.allSettled([barrier.promise, review, revoke, grant]);
+    }
+  });
+
   it('LR-AC-04/06: mounted GET also holds Course and the eligible Enrollment before accessing the review', async () => {
     const { source, schema } = database;
     const actor = await authenticateLearningActor(app, source);
@@ -336,17 +408,19 @@ describe('Private learner review PostgreSQL linearization', () => {
       }
       await installRevokeBarrier(database, firstId);
       const release = testLatch();
-      const advisory = await startWriterTransaction(source, async (manager) => {
-        await manager.query(`SELECT ${ADVISORY_LOCK}`);
-        await release.pause();
-      });
-      void advisory.promise.catch(() => undefined);
       const releaseAlternate = testLatch();
+      let advisoryWriter: Promise<unknown> | undefined;
       let alternateWriter: Promise<unknown> | undefined;
       let revoke: Promise<unknown> | undefined;
       let review: Promise<Response> | undefined;
       try {
-        await awaitTestLatch(release, advisory.promise);
+        const advisory = await startWriterTransaction(source, async (manager) => {
+          await manager.query(`SELECT ${ADVISORY_LOCK}`);
+          await release.pause();
+        });
+        advisoryWriter = advisory.promise;
+        void advisoryWriter.catch(() => undefined);
+        await awaitTestLatch(release, advisoryWriter);
         let alternatePid: number | undefined;
         if (secondId !== undefined) {
           const contender = await startWriterTransaction(source, async (manager) => {
@@ -410,9 +484,11 @@ describe('Private learner review PostgreSQL linearization', () => {
       } finally {
         release.release();
         releaseAlternate.release();
-        await Promise.allSettled([advisory.promise, alternateWriter, revoke, review]);
-        await source.query(`DROP TRIGGER ${REVOKE_BARRIER} ON ${schema}.${ENROLLMENT}`);
-        await source.query(`DROP FUNCTION ${schema}.${REVOKE_BARRIER}()`);
+        await Promise.allSettled([advisoryWriter, alternateWriter, revoke, review]);
+        await source.transaction(async (manager) => {
+          await manager.query(`DROP TRIGGER ${REVOKE_BARRIER} ON ${schema}.${ENROLLMENT}`);
+          await manager.query(`DROP FUNCTION ${schema}.${REVOKE_BARRIER}()`);
+        });
       }
     },
   );
@@ -463,6 +539,22 @@ function startRequest(operation: Test): Promise<Response> {
   return running;
 }
 
+async function withinReviewLockDeadline<Result>(
+  operation: Promise<Result>,
+  failure: string,
+): Promise<Result> {
+  const deadlineMs = 5_000;
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${failure} within ${deadlineMs} ms.`)), deadlineMs);
+  });
+  try {
+    return await Promise.race([operation, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface EnrollmentState {
   readonly status: string;
 }
@@ -482,19 +574,21 @@ async function installRevokeBarrier(
   enrollmentId: string,
 ): Promise<void> {
   const { schema, source } = database;
-  await source.query(
-    `CREATE FUNCTION ${schema}.${REVOKE_BARRIER}() RETURNS trigger LANGUAGE plpgsql AS $$
-       BEGIN
-         PERFORM ${ADVISORY_LOCK};
-         RETURN NEW;
-       END;
-       $$`,
-  );
-  await source.query(
-    `CREATE TRIGGER ${REVOKE_BARRIER} AFTER UPDATE ON ${schema}.${ENROLLMENT}
-       FOR EACH ROW WHEN (NEW.enrollment_id = '${enrollmentId}'::uuid AND NEW.status = 'REVOKED')
-       EXECUTE FUNCTION ${schema}.${REVOKE_BARRIER}()`,
-  );
+  await source.transaction(async (manager) => {
+    await manager.query(
+      `CREATE FUNCTION ${schema}.${REVOKE_BARRIER}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM ${ADVISORY_LOCK};
+           RETURN NEW;
+         END;
+         $$`,
+    );
+    await manager.query(
+      `CREATE TRIGGER ${REVOKE_BARRIER} AFTER UPDATE ON ${schema}.${ENROLLMENT}
+         FOR EACH ROW WHEN (NEW.enrollment_id = '${enrollmentId}'::uuid AND NEW.status = 'REVOKED')
+         EXECUTE FUNCTION ${schema}.${REVOKE_BARRIER}()`,
+    );
+  });
 }
 
 async function unrecordedEarlierRevision(

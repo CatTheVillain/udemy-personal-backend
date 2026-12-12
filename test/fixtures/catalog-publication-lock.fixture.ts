@@ -199,10 +199,21 @@ export async function startWriterTransaction<Result>(
   operation: WriterOperation<Result>,
 ): Promise<WriterTicket<Result>> {
   const runner = source.createQueryRunner();
-  await runner.connect();
-  await runner.startTransaction();
-  const pid = await backendPid(runner);
-  const promise = operation(runner.manager)
+  let pid: number;
+  try {
+    await runner.connect();
+    await runner.startTransaction();
+    pid = await backendPid(runner);
+  } catch (error: unknown) {
+    try {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+    } finally {
+      await runner.release();
+    }
+    throw error;
+  }
+  const promise = Promise.resolve()
+    .then(() => operation(runner.manager))
     .then(async (result) => {
       await runner.commitTransaction();
       return result;
