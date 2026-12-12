@@ -11,6 +11,7 @@ import {
   type RevokeAcquisitionAccessPort,
 } from '../../src/modules/learning/application/contracts/revoke-acquisition.contracts';
 import { LearningCapturedAcquisitionScopeFactory } from '../../src/modules/learning/infrastructure/persistence/learning-captured-acquisition-scope.factory';
+import { TypeOrmLessonProgressRepository } from '../../src/modules/learning/infrastructure/persistence/repositories/typeorm-lesson-progress.repository';
 import { backendPid, startWriterTransaction } from '../fixtures/catalog-publication-lock.fixture';
 import {
   afterRunnerQuery,
@@ -20,6 +21,7 @@ import {
   captureFor,
   expectDatabaseBlock,
   type FixtureCapture,
+  insertIdentity,
   type LearningDatabase,
   progressPath,
   publishInitialFixture,
@@ -175,6 +177,83 @@ describe('Learning PostgreSQL linearization', () => {
       gate.release();
       await Promise.allSettled([complete, undo]);
       spy.mockRestore();
+    }
+  });
+
+  it('PR33 R1: PostgreSQL Progress collision rereads the winner without aborting the second transaction', async () => {
+    const learnerId = await insertIdentity(db.source.manager, db.schema);
+    const stableLessonId = randomUUID();
+    const course = await publishInitialFixture(db.source, [
+      { id: stableLessonId, title: 'Same key', order: 0 },
+    ]);
+    const key = { learnerId, acquiredCourseRevisionId: course.revisionId, stableLessonId };
+    // HTTP contenders lock the same Course first. At this repository boundary we can
+    // let both production key lookups return absent before either real INSERT starts.
+    const firstRead = testLatch();
+    const secondRead = testLatch();
+    const winnerReady = testLatch();
+    const progressLock = /^select\b[\s\S]*learning_lesson_progress[\s\S]*for update/u;
+    const insertProgress = /^insert\b[\s\S]*learning_lesson_progress/u;
+    const contenderStatements: string[] = [];
+    const first = await startWriterTransaction(db.source, async (manager) => {
+      if (manager.queryRunner === undefined) throw new Error('Expected a Progress writer runner.');
+      afterRunnerQuery(manager.queryRunner, async (sql) => {
+        if (progressLock.test(sql)) await firstRead.pause();
+      });
+      const result = await new TypeOrmLessonProgressRepository(manager).setCompletion({
+        ...key,
+        completed: true,
+      });
+      await winnerReady.pause();
+      return result;
+    });
+    void first.promise.catch(() => undefined);
+    let secondOperation: Promise<unknown> | undefined;
+    try {
+      await awaitTestLatch(firstRead, first.promise);
+      const second = await startWriterTransaction(db.source, async (manager) => {
+        if (manager.queryRunner === undefined)
+          throw new Error('Expected a competing Progress runner.');
+        let locks = 0;
+        afterRunnerQuery(manager.queryRunner, async (sql) => {
+          contenderStatements.push(sql);
+          if (progressLock.test(sql)) {
+            locks += 1;
+            if (locks === 1) await secondRead.pause();
+          }
+        });
+        const result = await new TypeOrmLessonProgressRepository(manager).setCompletion({
+          ...key,
+          completed: false,
+        });
+        await expect(manager.query('SELECT 1 AS usable')).resolves.toEqual([{ usable: 1 }]);
+        return result;
+      });
+      secondOperation = second.promise;
+      void secondOperation.catch(() => undefined);
+      await awaitTestLatch(secondRead, second.promise);
+      expect(first.pid).not.toBe(second.pid);
+      await expect(progressRows(course.revisionId)).resolves.toEqual([]);
+      firstRead.release();
+      await awaitTestLatch(winnerReady, first.promise);
+      secondRead.release();
+      await expectDatabaseBlock(db.source, second.pid, first.pid, insertProgress);
+      winnerReady.release();
+      const [created, undone] = await Promise.all([first.promise, second.promise]);
+      expect(created).toEqual({ ...key, completedAt: expect.any(String) });
+      expect(undone).toEqual({ ...key, completedAt: null });
+      expect(contenderStatements.filter((sql) => insertProgress.test(sql))).toEqual([
+        expect.stringMatching(/on conflict[\s\S]*do nothing/u),
+      ]);
+      expect(contenderStatements.filter((sql) => progressLock.test(sql))).toHaveLength(2);
+      await expect(progressRows(course.revisionId)).resolves.toEqual([
+        { learner_id: learnerId, stable_lesson_id: stableLessonId, completed_at: null },
+      ]);
+    } finally {
+      firstRead.release();
+      secondRead.release();
+      winnerReady.release();
+      await Promise.allSettled([first.promise, secondOperation]);
     }
   });
 

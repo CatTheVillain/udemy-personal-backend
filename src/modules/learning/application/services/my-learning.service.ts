@@ -13,7 +13,18 @@ import { LearningAccessPolicy } from './learning-access.policy';
 export class MyLearningService {
   public constructor(private readonly transaction: LearningTransactionPort) {}
 
-  public list(input: ListMyLearningInput): Promise<MyLearningPage> {
+  /** Reads actor history in SQL page order under the Learning access checks. */
+  public async list(input: ListMyLearningInput): Promise<MyLearningPage> {
+    try {
+      return await this.readPage(input);
+    } catch (error) {
+      if (!(error instanceof MyLearningPageInvalidatedError)) throw error;
+    }
+    // Revocation changes updatedAt, so reselect the whole page after the old scope has closed.
+    return this.readPage(input);
+  }
+
+  private readPage(input: ListMyLearningInput): Promise<MyLearningPage> {
     return this.transaction.run(async (scope) => {
       const page = await scope.enrollmentRepository.listOwned(input);
       const rows = page.enrollments.map((enrollment, index) => ({ enrollment, index }));
@@ -54,7 +65,9 @@ export class MyLearningService {
     ) {
       throw new Error('My Learning enrollment is unavailable.');
     }
-    if (enrollment.status === 'REVOKED') return revokedHistory(row);
+    if (enrollment.status === 'REVOKED') {
+      throw new MyLearningPageInvalidatedError('My Learning enrollment changed during list read.');
+    }
 
     const restricted =
       snapshot.restriction.scope === 'WHOLE_COURSE' ||
@@ -78,6 +91,8 @@ export class MyLearningService {
     };
   }
 }
+
+class MyLearningPageInvalidatedError extends Error {}
 
 interface MyLearningHistoryIdentity {
   readonly enrollmentTarget: string;

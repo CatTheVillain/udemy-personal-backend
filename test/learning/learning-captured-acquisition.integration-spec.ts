@@ -69,21 +69,32 @@ describe('Learning captured-acquisition caller scope (PostgreSQL)', () => {
     if (lesson === undefined) throw new Error('Expected the preserved progress lesson.');
     const capture = captureFor(await insertIdentity(db.source.manager, db.schema), course);
     const enrollment = await db.source.transaction((manager) => grant(manager, capture));
+    const rejectDowngrade = async (): Promise<void> => {
+      await expect(
+        db.source.transaction(async (manager) => {
+          if (manager.queryRunner === undefined)
+            throw new Error('Expected migration caller transaction.');
+          await migration.down(manager.queryRunner);
+        }),
+      ).rejects.toMatchObject({
+        driverError: { code: 'P0001', message: 'Learning history requires a forward migration' },
+      });
+    };
+    await expect(
+      db.source.query(`SELECT * FROM ${db.schema}.learning_lesson_progress`),
+    ).resolves.toEqual([]);
+    await rejectDowngrade();
+    await expect(persisted(capture.acquisitionId)).resolves.toEqual([
+      expect.objectContaining({ enrollment_id: enrollment.enrollmentId }),
+    ]);
+
     await db.source.query(
       `INSERT INTO ${db.schema}.learning_lesson_progress
       (learner_id, acquired_course_revision_id, stable_lesson_id, completed_at)
       VALUES ($1, $2, $3, $4)`,
       [capture.learnerId, capture.acquiredCourseRevisionId, lesson.id, capture.capturedAt],
     );
-    await expect(
-      db.source.transaction(async (manager) => {
-        if (manager.queryRunner === undefined)
-          throw new Error('Expected migration caller transaction.');
-        await migration.down(manager.queryRunner);
-      }),
-    ).rejects.toMatchObject({
-      driverError: { code: 'P0001', message: 'Learning history requires a forward migration' },
-    });
+    await rejectDowngrade();
     await expect(persisted(capture.acquisitionId)).resolves.toEqual([
       expect.objectContaining({ enrollment_id: enrollment.enrollmentId }),
     ]);
@@ -91,6 +102,24 @@ describe('Learning captured-acquisition caller scope (PostgreSQL)', () => {
       db.source.query(
         `SELECT stable_lesson_id, completed_at FROM ${db.schema}.learning_lesson_progress
        WHERE learner_id = $1 AND acquired_course_revision_id = $2`,
+        [capture.learnerId, capture.acquiredCourseRevisionId],
+      ),
+    ).resolves.toEqual([
+      { stable_lesson_id: lesson.id, completed_at: new Date(capture.capturedAt) },
+    ]);
+
+    await db.source.query(
+      `DELETE FROM ${db.schema}.learning_enrollments WHERE enrollment_id = $1`,
+      [enrollment.enrollmentId],
+    );
+    await expect(
+      db.source.query(`SELECT * FROM ${db.schema}.learning_enrollments`),
+    ).resolves.toEqual([]);
+    await rejectDowngrade();
+    await expect(
+      db.source.query(
+        `SELECT stable_lesson_id, completed_at FROM ${db.schema}.learning_lesson_progress
+         WHERE learner_id = $1 AND acquired_course_revision_id = $2`,
         [capture.learnerId, capture.acquiredCourseRevisionId],
       ),
     ).resolves.toEqual([
@@ -139,15 +168,32 @@ describe('Learning captured-acquisition caller scope (PostgreSQL)', () => {
       enrollmentId,
       outcome: 'IDEMPOTENT_REPLAY',
     });
+    const revocationEvent = randomUUID();
     await db.source.query(
       `UPDATE ${db.schema}.learning_enrollments SET status = 'REVOKED', revoked_at = $2,
          revocation_source_order_id = $3, revocation_source_event_id = $4 WHERE enrollment_id = $1`,
-      [enrollmentId, capture.capturedAt, capture.capturedOrderId, randomUUID()],
+      [enrollmentId, capture.capturedAt, capture.capturedOrderId, revocationEvent],
     );
+    const readRevocation = async (): Promise<readonly unknown[]> =>
+      db.source.query(
+        `SELECT status, revoked_at, revocation_source_order_id, revocation_source_event_id
+         FROM ${db.schema}.learning_enrollments WHERE enrollment_id = $1`,
+        [enrollmentId],
+      );
+    const revokedBeforeReplay = await readRevocation();
+    expect(revokedBeforeReplay).toEqual([
+      {
+        status: 'REVOKED',
+        revoked_at: new Date(capture.capturedAt),
+        revocation_source_order_id: capture.capturedOrderId,
+        revocation_source_event_id: revocationEvent,
+      },
+    ]);
     await expect(db.source.transaction((manager) => grant(manager, capture))).resolves.toEqual({
       enrollmentId,
       outcome: 'ALREADY_REVOKED',
     });
+    await expect(readRevocation()).resolves.toEqual(revokedBeforeReplay);
 
     const rollback = {
       ...capture,

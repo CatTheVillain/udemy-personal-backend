@@ -75,6 +75,27 @@ describe('Learning internal media access with the real CMB export', () => {
 
   it('LAP-AC-09: authorizes using the precise binding visible exclusively to its own PostgreSQL manager', async () => {
     const fixture = await makeFixture();
+    await database.source.query(
+      `INSERT INTO ${database.schema}.learning_lesson_progress
+         (learner_id, acquired_course_revision_id, stable_lesson_id, completed_at)
+       VALUES ($1, $2, $3, '2026-12-12T00:00:00Z')`,
+      [fixture.actorId, fixture.course.revisionId, fixture.lesson.id],
+    );
+    const before = await learningRows(database);
+    expect(before.enrollments).toContainEqual(
+      expect.objectContaining({
+        enrollment_id: fixture.target,
+        status: 'ACTIVE',
+      }),
+    );
+    expect(before.progress).toContainEqual(
+      expect.objectContaining({
+        learner_id: fixture.actorId,
+        acquired_course_revision_id: fixture.course.revisionId,
+        stable_lesson_id: fixture.lesson.id,
+        completed_at: new Date('2026-12-12T00:00:00Z'),
+      }),
+    );
     const trace: ObservedSql[] = [];
     const source = app.get(DataSource);
     const originalRunner = source.createQueryRunner.bind(source);
@@ -185,6 +206,7 @@ describe('Learning internal media access with the real CMB export', () => {
             runner === start.runner && /^\s*(insert|update|delete) [\s\S]*learning_/u.test(sql),
         ),
       ).toEqual([]);
+      await expect(learningRows(database)).resolves.toEqual(before);
     } finally {
       exportSpy.mockRestore();
       appTrace.mockRestore();
@@ -417,3 +439,20 @@ describe('Learning internal media access with the real CMB export', () => {
     );
   }
 });
+
+interface LearningRows {
+  readonly enrollments: readonly unknown[];
+  readonly progress: readonly unknown[];
+}
+
+async function learningRows(database: LearningDatabase): Promise<LearningRows> {
+  const { schema, source } = database;
+  const enrollments: readonly unknown[] = await source.query(
+    `SELECT * FROM ${schema}.learning_enrollments ORDER BY enrollment_id`,
+  );
+  const progress: readonly unknown[] = await source.query(
+    `SELECT * FROM ${schema}.learning_lesson_progress
+     ORDER BY learner_id, acquired_course_revision_id, stable_lesson_id`,
+  );
+  return { enrollments, progress };
+}

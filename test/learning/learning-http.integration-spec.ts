@@ -4,7 +4,7 @@ import { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import request from 'supertest';
-import { DataSource } from 'typeorm';
+import { DataSource, type QueryRunner } from 'typeorm';
 
 import { AppModule } from '../../src/app.module';
 import { configureApplication } from '../../src/main';
@@ -25,7 +25,9 @@ import {
   startIsolatedPostgres,
 } from '../support/isolated-postgres-harness';
 import {
+  afterRunnerQuery,
   authenticateLearningActor,
+  awaitTestLatch,
   beforeRunnerQuery,
   captureFor,
   curriculumPath,
@@ -37,9 +39,13 @@ import {
   publishInitialFixture,
   publishLaterFixture,
   restrictLearningCourse,
+  testLatch,
   unrecordedAcquiredFixture,
   withIdentity,
 } from './learning.fixture';
+
+const OWNED_PAGE_SQL =
+  /^select\b[\s\S]*\bfrom\s+[a-z0-9_.]*learning_enrollments\b[\s\S]*\border by\b/u;
 
 describe('Learning HTTP contract', () => {
   let app: INestApplication;
@@ -386,13 +392,17 @@ describe('Learning HTTP contract', () => {
     );
     const requests: string[] = [];
     const snapshots: string[] = [];
+    const activeTargets = [newest, ...[firstTie, secondTie].sort().reverse()];
     const spy = jest
       .spyOn(TypeOrmCatalogLearningSnapshotFactory, 'withManager')
       .mockImplementation((manager) => {
         const ports = realFactory(manager);
         const runner = manager.queryRunner;
         if (runner === undefined) throw new Error('Expected scoped Catalog manager.');
-        const queries = jest.spyOn(runner, 'query');
+        const completedLocks: (readonly unknown[])[] = [];
+        afterRunnerQuery(runner, (sql, params) => {
+          if (/learning_enrollments[\s\S]*for update/u.test(sql)) completedLocks.push(params);
+        });
         return {
           ...ports,
           snapshot: {
@@ -403,12 +413,13 @@ describe('Learning HTTP contract', () => {
           },
           restriction: {
             resolve: async (input) => {
-              const orderedSql = queries.mock.calls.map(([sql]) =>
-                sql.replaceAll('"', '').toLowerCase(),
-              );
+              const expectedTarget = activeTargets[requests.length];
+              expect(expectedTarget).toBeDefined();
               expect(manager.queryRunner?.isTransactionActive).toBe(true);
               expect(
-                orderedSql.some((sql) => /learning_enrollments[\s\S]*for update/u.test(sql)),
+                completedLocks.some(
+                  (params) => params.includes(actor.id) && params.includes(expectedTarget),
+                ),
               ).toBe(true);
               expect(input).toEqual({ actorId: actor.id, courseId: course.id });
               const original = await ports.restriction.resolve(input);
@@ -485,6 +496,169 @@ describe('Learning HTTP contract', () => {
     }
   });
 
+  it.each([
+    {
+      name: 'reselects My Learning when a concurrent revoke moves the selected row to another page',
+      staleAgain: false,
+    },
+    {
+      name: 'fails safely without a third transaction when My Learning is stale twice',
+      staleAgain: true,
+    },
+  ])('PR33 R1: $name', async ({ staleAgain }) => {
+    const source = app.get(DataSource);
+    const actor = await authenticateLearningActor(app, source);
+    const course = await publishInitialFixture(source, [lesson('Concurrent history', 0)]);
+    const firstCapture = captureFor(actor.id, course);
+    const first = await grant(source, firstCapture);
+    const movingCapture = captureFor(actor.id, course);
+    const moving = await grant(source, movingCapture);
+    const firstTime = '2001-01-02T00:00:00.000Z';
+    const previousTime = '2001-01-01T00:00:00.000Z';
+    const table = `${databaseSchema(source)}.learning_enrollments`;
+    await source.query(`UPDATE ${table} SET updated_at = $2 WHERE enrollment_id = $1`, [
+      first,
+      firstTime,
+    ]);
+    await source.query(`UPDATE ${table} SET updated_at = $2 WHERE enrollment_id = $1`, [
+      moving,
+      previousTime,
+    ]);
+
+    const gate = testLatch();
+    const retryGate = testLatch();
+    const timeline: PageSqlEvent[] = [];
+    const pages: QueryRunner[] = [];
+    const realRunner = source.createQueryRunner.bind(source);
+    const trace = jest.spyOn(source, 'createQueryRunner').mockImplementation((mode) => {
+      const runner = realRunner(mode);
+      afterRunnerQuery(runner, async (sql, args) => {
+        timeline.push({ runner, sql });
+        if (OWNED_PAGE_SQL.test(sql) && args.includes(actor.id)) {
+          pages.push(runner);
+          if (pages.length === 1) await gate.pause();
+          if (pages.length === 2 && staleAgain) await retryGate.pause();
+        }
+      });
+      return runner;
+    });
+    const client = request(app.getHttpServer());
+    const response = Promise.resolve(
+      withIdentity(client.get('/api/v1/learning?page=2&limit=1'), actor),
+    );
+    void response.catch(() => undefined);
+    try {
+      await awaitTestLatch(gate, response);
+      const oldPageRunner = pages[0];
+      if (oldPageRunner === undefined)
+        throw new Error('Expected the original SQL page-read transaction.');
+      expect(oldPageRunner.isTransactionActive).toBe(true);
+      expect(
+        timeline.some(
+          (entry) =>
+            entry.runner === oldPageRunner &&
+            /learning_enrollments[\s\S]*for update/u.test(entry.sql),
+        ),
+      ).toBe(false);
+      const revoke = app.get<RevokeAcquisitionAccessPort>(REVOKE_ACQUISITION_ACCESS_PORT);
+      await expect(
+        revoke.revokeAcquisitionAccess({
+          acquisitionId: movingCapture.acquisitionId,
+          revokedAt: '2026-12-12T00:01:00.456Z',
+          sourceOrderId: movingCapture.capturedOrderId,
+          sourceEventId: randomUUID(),
+        }),
+      ).resolves.toEqual({ enrollmentId: moving, outcome: 'REVOKED' });
+      const current: readonly { updated_at: Date; status: string }[] = await source.query(
+        `SELECT updated_at, status FROM ${table} WHERE enrollment_id = $1`,
+        [moving],
+      );
+      const currentTime = current[0]?.updated_at.toISOString();
+      expect(current[0]?.status).toBe('REVOKED');
+      expect(currentTime).not.toBe(previousTime);
+      expect(current[0]?.updated_at.getTime()).toBeGreaterThan(new Date(firstTime).getTime());
+
+      gate.release();
+      if (staleAgain) {
+        await awaitTestLatch(retryGate, response);
+        await expect(
+          revoke.revokeAcquisitionAccess({
+            acquisitionId: firstCapture.acquisitionId,
+            revokedAt: '2026-12-12T00:01:10.456Z',
+            sourceOrderId: firstCapture.capturedOrderId,
+            sourceEventId: randomUUID(),
+          }),
+        ).resolves.toEqual({ enrollmentId: first, outcome: 'REVOKED' });
+        retryGate.release();
+      }
+      const secondPage = await response;
+      if (staleAgain) {
+        expect(secondPage.status).toBe(500);
+        expect(secondPage.type).toBe('application/problem+json');
+        expect(secondPage.body).toEqual({
+          type: 'about:blank',
+          title: 'Internal Server Error',
+          status: 500,
+          detail: 'An unexpected error occurred.',
+          code: 'INTERNAL_ERROR',
+          requestId: expect.any(String),
+        });
+      } else {
+        expect(secondPage.status).toBe(200);
+        expect(secondPage.body.data).toEqual([
+          {
+            enrollmentTarget: first,
+            courseId: course.id,
+            acquiredCourseRevisionId: course.revisionId,
+            authorizedContentRevisionId: course.revisionId,
+            accessState: 'AVAILABLE',
+            restrictionNotice: null,
+            updatedAt: firstTime,
+          },
+        ]);
+        expect(secondPage.body.meta).toEqual({
+          currentPage: 2,
+          itemsPerPage: 1,
+          totalItems: 2,
+          totalPages: 2,
+        });
+      }
+      expect(pages).toHaveLength(2);
+      const newPageRunner = pages[1];
+      expect(newPageRunner).not.toBe(oldPageRunner);
+      expect(oldPageRunner.isReleased).toBe(true);
+      const oldEnd = timeline.findIndex(
+        (entry) => entry.runner === oldPageRunner && /^(?:commit|rollback)\b/u.test(entry.sql),
+      );
+      const newBegin = timeline.findIndex(
+        (entry) => entry.runner === newPageRunner && /^start transaction\b/u.test(entry.sql),
+      );
+      expect(oldEnd).toBeGreaterThanOrEqual(0);
+      expect(newBegin).toBeGreaterThan(oldEnd);
+      if (staleAgain) return;
+      const firstPage = await withIdentity(
+        client.get('/api/v1/learning?page=1&limit=1'),
+        actor,
+      ).expect(200);
+      expect(firstPage.body.data).toEqual([
+        {
+          enrollmentTarget: moving,
+          courseId: course.id,
+          acquiredCourseRevisionId: course.revisionId,
+          authorizedContentRevisionId: course.revisionId,
+          accessState: 'REVOKED',
+          restrictionNotice: null,
+          updatedAt: currentTime,
+        },
+      ]);
+    } finally {
+      gate.release();
+      retryGate.release();
+      await response.catch(() => undefined);
+      trace.mockRestore();
+    }
+  });
+
   it('LAP-AC-04 G9: fails the entire page when actual Catalog cannot resolve one ACTIVE row', async () => {
     const source = app.get(DataSource);
     const actor = await authenticateLearningActor(app, source);
@@ -505,6 +679,15 @@ describe('Learning HTTP contract', () => {
       [unresolvedTarget, '2026-12-12T00:02:00.000Z'],
     );
     const observations: SnapshotObservation[] = [];
+    const listRunners: QueryRunner[] = [];
+    const createRunner = source.createQueryRunner.bind(source);
+    const listTrace = jest.spyOn(source, 'createQueryRunner').mockImplementation((mode) => {
+      const runner = createRunner(mode);
+      afterRunnerQuery(runner, (sql, args) => {
+        if (OWNED_PAGE_SQL.test(sql) && args.includes(actor.id)) listRunners.push(runner);
+      });
+      return runner;
+    });
     const reason = jest.fn(() => {
       throw new Error('Should not read a buyer reason for the unresolved row.');
     });
@@ -540,6 +723,8 @@ describe('Learning HTTP contract', () => {
         { acquiredId: unresolved.revisionId, selectedId: null },
       ]);
       expect(reason).not.toHaveBeenCalled();
+      expect(listRunners).toHaveLength(1);
+      expect(listRunners[0]?.isReleased).toBe(true);
       expect(error.body).toEqual({
         type: 'about:blank',
         title: 'Internal Server Error',
@@ -562,6 +747,7 @@ describe('Learning HTTP contract', () => {
       }
     } finally {
       catalog.mockRestore();
+      listTrace.mockRestore();
     }
   });
 
@@ -669,6 +855,7 @@ describe('Learning HTTP contract', () => {
     for (const origin of [LEARNING_ORIGIN, null, 'https://untrusted.example.test']) {
       const denied = client.put(progress).set('Cookie', actor.cookie);
       if (origin !== null) denied.set('Origin', origin);
+      if (origin !== LEARNING_ORIGIN) denied.set('X-CSRF-Token', actor.csrf);
       const csrf = await denied.send({ completed: true }).expect(403);
       expect(csrf.body.code).toBe('CSRF_INVALID');
     }
@@ -700,6 +887,20 @@ describe('Learning HTTP contract', () => {
       '/api/v1/learning/enrollments/{enrollmentTarget}/lessons/{stableLessonId}/progress';
     expect(Object.keys(paths).sort()).toEqual(
       ['/api/v1/learning', curriculum, lessonProgress].sort(),
+    );
+    const methods = new Set(['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace']);
+    const operations = Object.entries(paths).flatMap(([path, pathItem]) =>
+      Object.keys(pathItem ?? {})
+        .filter((method) => methods.has(method))
+        .map((method) => `${method} ${path}`),
+    );
+    expect(operations.sort()).toEqual(
+      [
+        'get /api/v1/learning',
+        `get ${curriculum}`,
+        `get ${lessonProgress}`,
+        `put ${lessonProgress}`,
+      ].sort(),
     );
     for (const operation of [
       paths['/api/v1/learning']?.get,
@@ -851,6 +1052,11 @@ describe('Learning HTTP contract', () => {
 interface HistorySql {
   readonly sql: string;
   readonly params: readonly unknown[];
+}
+
+interface PageSqlEvent {
+  readonly runner: QueryRunner;
+  readonly sql: string;
 }
 
 interface LearningListItem {
