@@ -285,10 +285,17 @@ export async function readEffects(
       (SELECT count(*)::int FROM ${schema}.commerce_orders) AS orders,
       (SELECT count(*)::int FROM ${schema}.commerce_order_items) AS order_items,
       (SELECT count(*)::int FROM information_schema.tables WHERE table_schema = $1
-         AND table_name ~ '(enrollment|acquisition)') AS acquisition_or_enrollment_tables`,
+         AND table_name ~ '(enrollment|acquisition)'
+         AND table_name <> 'learning_enrollments') AS unexpected_acquisition_or_enrollment_tables`,
     [schema.slice(1, -1)],
   );
   return { bindings, seals, caller, foreign };
+}
+
+export async function readEnrollmentRows(database: BindingDatabase): Promise<readonly unknown[]> {
+  return database.source.query(
+    `SELECT * FROM ${database.schema}.learning_enrollments ORDER BY enrollment_id`,
+  );
 }
 
 export function traceMedia(): MediaTrace {

@@ -28,6 +28,7 @@ import {
   newBindingLesson,
   promoteFile,
   readEffects,
+  readEnrollmentRows,
   startBindingDatabase,
   traceMedia,
   waitForCourseBlock,
@@ -37,7 +38,7 @@ const NO_EFFECTS = {
   bindings: [],
   seals: [],
   caller: [],
-  foreign: [{ orders: 0, order_items: 0, acquisition_or_enrollment_tables: 0 }],
+  foreign: [{ orders: 0, order_items: 0, unexpected_acquisition_or_enrollment_tables: 0 }],
 };
 
 describe('Catalog immutable Media binding seal', () => {
@@ -47,8 +48,13 @@ describe('Catalog immutable Media binding seal', () => {
     database = await startBindingDatabase();
   });
 
-  afterEach(() => {
+  beforeEach(async () => {
+    await expect(readEnrollmentRows(database)).resolves.toEqual([]);
+  });
+
+  afterEach(async () => {
     jest.restoreAllMocks();
+    if (database !== undefined) await expect(readEnrollmentRows(database)).resolves.toEqual([]);
   });
 
   afterAll(async () => {
@@ -357,6 +363,66 @@ describe('Catalog immutable Media binding seal', () => {
       ...NO_EFFECTS,
       seals: [{ membership_count: 0, binding_count: 0, absence_count: 0 }],
     });
+  });
+
+  it('observes an existing Enrollment and preserves every persisted field through a real Media seal', async () => {
+    const lesson = newBindingLesson('TEXT');
+    const target = await insertBindingCourse(database, [lesson]);
+    await insertMediaAssociation(database, target, lesson);
+    const enrollmentId = randomUUID();
+    const acquisitionId = randomUUID();
+    const orderId = randomUUID();
+    const attemptId = randomUUID();
+    await database.source.query(
+      `INSERT INTO ${database.schema}.learning_enrollments
+         (enrollment_id, acquisition_id, learner_id, course_id, acquired_course_revision_id,
+          captured_order_id, captured_attempt_reservation_id, captured_at, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, '2026-12-12T00:00:00Z', 'ACTIVE')`,
+      [
+        enrollmentId,
+        acquisitionId,
+        target.ownerId,
+        target.courseId,
+        target.catalogSnapshotId,
+        orderId,
+        attemptId,
+      ],
+    );
+    try {
+      const before = await readEnrollmentRows(database);
+      expect(before).toEqual([
+        expect.objectContaining({
+          enrollment_id: enrollmentId,
+          acquisition_id: acquisitionId,
+          learner_id: target.ownerId,
+          course_id: target.courseId,
+          acquired_course_revision_id: target.catalogSnapshotId,
+          captured_order_id: orderId,
+          captured_attempt_reservation_id: attemptId,
+          status: 'ACTIVE',
+        }),
+      ]);
+      await expect(
+        database.source.transaction((manager) => seal(manager, target.catalogSnapshotId)),
+      ).resolves.toEqual({
+        kind: 'SEALED',
+        catalogSnapshotId: target.catalogSnapshotId,
+        membershipCount: 1,
+        bindingCount: 1,
+        absenceCount: 0,
+      });
+      await expect(readEnrollmentRows(database)).resolves.toEqual(before);
+      expect(await readEffects(database, target.catalogSnapshotId, randomUUID())).toEqual({
+        ...NO_EFFECTS,
+        bindings: [persistedBinding(lesson)],
+        seals: [{ membership_count: 1, binding_count: 1, absence_count: 0 }],
+      });
+    } finally {
+      await database.source.query(
+        `DELETE FROM ${database.schema}.learning_enrollments WHERE enrollment_id = $1`,
+        [enrollmentId],
+      );
+    }
   });
 
   it('preserves empty opaque Catalog provenance when the Media collaborator supplies an exact READY fact', async () => {
