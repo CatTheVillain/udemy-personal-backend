@@ -6,6 +6,12 @@ import type {
   ActorEnrollmentTargetHint,
   LockedActorEnrollment,
 } from '../contracts/enrollment.contracts';
+import {
+  LearnerReviewUnavailableError,
+  type LearningCourseReviewAuthorizationInput,
+  type LearningCourseReviewAuthorizationPorts,
+  type ResolveCourseReviewAuthorizationResult,
+} from '../contracts/learner-review.contracts';
 import type {
   LearningAccessAuthorized,
   LearningAccessDenied,
@@ -29,9 +35,78 @@ export interface LearningAccessPolicyConstructorInput {
   readonly selectedMinorReadiness: LearningSelectedMinorReadinessBranch;
 }
 
-/** Resolves curriculum, progress and internal media authorization from one locked selection. */
+/** Resolves curriculum, progress, media and private review access against locked Catalog facts. */
 export class LearningAccessPolicy {
   public constructor(private readonly dependencies: LearningAccessPolicyConstructorInput) {}
+
+  /** Authorizes one course-wide review before the caller can access its private row. */
+  public static async resolveCourseReview(
+    input: LearningCourseReviewAuthorizationInput,
+    ports: LearningCourseReviewAuthorizationPorts,
+  ): Promise<ResolveCourseReviewAuthorizationResult> {
+    const learnerId = input.actorId.toLowerCase();
+    const courseId = input.courseId.toLowerCase();
+    const course = await ports.courseLock.lock({ courseId });
+    if (course.courseId !== courseId) throw new LearnerReviewUnavailableError();
+    if (course.courseOwnerId === learnerId) {
+      return { kind: 'DENIED', code: 'self_review_forbidden' };
+    }
+
+    const candidates = await ports.enrollmentRepository.findActiveReviewCandidates({
+      courseId,
+      learnerId,
+    });
+    for (const candidate of candidates) {
+      const snapshot = await ports.snapshot.resolve({
+        actorId: learnerId,
+        courseId,
+        acquiredCourseRevisionId: candidate.acquiredCourseRevisionId,
+      });
+      // Revoke can commit while Catalog is resolving the candidate. Judge the facts only
+      // after the exact Enrollment is still ACTIVE and bound to the same acquired revision.
+      const enrollment = await ports.enrollmentRepository.lockReviewEnrollment({
+        enrollmentId: candidate.enrollmentId,
+        courseId,
+        learnerId,
+      });
+      if (
+        enrollment === null ||
+        enrollment.status !== 'ACTIVE' ||
+        enrollment.enrollmentId !== candidate.enrollmentId ||
+        enrollment.learnerId !== learnerId ||
+        enrollment.courseId !== courseId ||
+        enrollment.acquiredCourseRevisionId !== candidate.acquiredCourseRevisionId
+      ) {
+        continue;
+      }
+
+      if (
+        snapshot === null ||
+        snapshot.courseId !== courseId ||
+        snapshot.courseOwnerId !== course.courseOwnerId ||
+        snapshot.acquiredCourseRevisionId !== enrollment.acquiredCourseRevisionId
+      ) {
+        throw new LearnerReviewUnavailableError();
+      }
+      switch (snapshot.restriction.scope) {
+        case 'NONE':
+          return {
+            kind: 'AUTHORIZED',
+            courseId,
+            learnerId,
+            selectedEnrollmentId: enrollment.enrollmentId,
+            acquiredCourseRevisionId: enrollment.acquiredCourseRevisionId,
+          };
+        case 'WHOLE_COURSE':
+        case 'AFFECTED_LESSONS':
+          return { kind: 'DENIED', code: 'learning_review_not_allowed' };
+        default:
+          throw new LearnerReviewUnavailableError();
+      }
+    }
+
+    return { kind: 'DENIED', code: 'learning_review_not_allowed' };
+  }
 
   public static async resolveTarget(
     input: LearningTargetInput,

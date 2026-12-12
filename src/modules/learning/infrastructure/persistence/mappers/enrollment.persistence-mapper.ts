@@ -1,5 +1,9 @@
 import { CapturedAcquisitionPersistenceUnavailableError } from '../../../application/contracts/captured-acquisition.contracts';
 import type { LockedActorEnrollment } from '../../../application/contracts/enrollment.contracts';
+import type {
+  LockedReviewEnrollment,
+  ReviewEnrollmentCandidate,
+} from '../../../application/contracts/learner-review.contracts';
 import type { ActorEnrollmentHistoryItem } from '../../../application/contracts/my-learning.contracts';
 import type { Enrollment } from '../../../domain/enrollment';
 import { EnrollmentEntity } from '../entities/enrollment.entity';
@@ -65,6 +69,22 @@ export class EnrollmentPersistenceMapper {
     return {
       ...this.toLockedActorEnrollment(row),
       updatedAt: row.updatedAt.toISOString(),
+    };
+  }
+
+  public toReviewCandidate(row: EnrollmentEntity): ReviewEnrollmentCandidate {
+    return {
+      enrollmentId: row.enrollmentId,
+      acquiredCourseRevisionId: row.acquiredCourseRevisionId,
+    };
+  }
+
+  public toLockedReviewEnrollment(row: EnrollmentEntity): LockedReviewEnrollment {
+    return {
+      ...this.toReviewCandidate(row),
+      learnerId: row.learnerId,
+      courseId: row.courseId,
+      status: row.status,
     };
   }
 }

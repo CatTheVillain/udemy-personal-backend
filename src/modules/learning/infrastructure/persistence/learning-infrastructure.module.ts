@@ -5,6 +5,10 @@ import {
   REVOKE_ACQUISITION_ACCESS_PORT,
   type RevokeAcquisitionAccessPort,
 } from '../../application/contracts/revoke-acquisition.contracts';
+import {
+  LEARNER_REVIEW_TRANSACTION_PORT,
+  type LearnerReviewTransactionPort,
+} from '../../application/interfaces/learner-review-transaction.port';
 import { LearningCurriculumService } from '../../application/services/learning-curriculum.service';
 import { LessonProgressService } from '../../application/services/lesson-progress.service';
 import { MyLearningService } from '../../application/services/my-learning.service';
@@ -12,6 +16,7 @@ import { RevokeAcquisitionAccess } from '../../application/services/revoke-acqui
 import { ActorEnrollmentTargetHintReadAdapter } from './actor-enrollment-target-hint.read-adapter';
 import { EnrollmentTargetHintReadMapper } from './mappers/enrollment-target-hint.read-mapper';
 import { RevokeAcquisitionInputMapper } from './revoke-acquisition-input.mapper';
+import { TypeOrmLearningReviewTransactionAdapter } from './typeorm-learning-review-transaction.adapter';
 import { TypeOrmLearningTransactionAdapter } from './typeorm-learning-transaction.adapter';
 
 @Module({
@@ -64,12 +69,19 @@ import { TypeOrmLearningTransactionAdapter } from './typeorm-learning-transactio
         };
       },
     },
+    {
+      provide: LEARNER_REVIEW_TRANSACTION_PORT,
+      inject: [DataSource],
+      useFactory: (dataSource: DataSource): LearnerReviewTransactionPort =>
+        new TypeOrmLearningReviewTransactionAdapter(dataSource),
+    },
   ],
   exports: [
     LearningCurriculumService,
     LessonProgressService,
     MyLearningService,
     REVOKE_ACQUISITION_ACCESS_PORT,
+    LEARNER_REVIEW_TRANSACTION_PORT,
   ],
 })
 export class LearningInfrastructureModule {}
