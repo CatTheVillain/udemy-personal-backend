@@ -43,6 +43,19 @@ export type PublicProblemCode =
   | 'LEARNING_TARGET_NOT_FOUND'
   | 'LESSON_NOT_AVAILABLE'
   | 'PROGRESS_STATE_CONFLICT'
+  | 'cart_not_found'
+  | 'cart_item_not_found'
+  | 'cart_item_exists'
+  | 'cart_empty'
+  | 'order_course_not_found'
+  | 'course_not_purchasable'
+  | 'catalog_snapshot_unavailable'
+  | 'funding_account_unavailable'
+  | 'currency_mismatch'
+  | 'insufficient_funds'
+  | 'order_total_out_of_range'
+  | 'idempotency_key_conflict'
+  | 'idempotency_key_busy'
   | 'ACQUISITION_BINDING_CONFLICT';
 
 export class PublicProblemException extends HttpException {

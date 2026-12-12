@@ -6,6 +6,7 @@ import { IdentityPersistenceModule } from './modules/identity/infrastructure/per
 import { IdentityAuthModule } from './modules/identity/presentation/http/identity-auth.module';
 import { CatalogAuthoringModule } from './modules/catalog/presentation/http/catalog-authoring.module';
 import { LearningModule } from './modules/learning/presentation/http/learning.module';
+import { CommerceModule } from './modules/commerce/presentation/http/commerce.module';
 
 @Module({
   imports: [
@@ -14,6 +15,7 @@ import { LearningModule } from './modules/learning/presentation/http/learning.mo
     IdentityAuthModule,
     CatalogAuthoringModule,
     LearningModule,
+    CommerceModule,
   ],
   controllers: [HelloController],
 })

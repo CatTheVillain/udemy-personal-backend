@@ -8,6 +8,7 @@ import pino from 'pino';
 import { pinoHttp } from 'pino-http';
 
 import { AppModule } from './app.module';
+import { configureReserveJsonBodyParsing } from './modules/commerce/presentation/http/reserve-json-body-parsing';
 import { configureMediaSourceBodyParsing } from './modules/media/presentation/http/catalog-media-source-body-parsing';
 import { AppConfig } from '#shared/config/app-config';
 import { ApiResponseInterceptor } from '#shared/http/api-response.interceptor';
@@ -40,6 +41,7 @@ export function configureApplication(
   app.use(requestCorrelationMiddleware);
   app.use(pinoHttp(createPinoHttpOptions(), options.logDestination));
   app.setGlobalPrefix(API_PREFIX);
+  configureReserveJsonBodyParsing(app, API_PREFIX);
   configureMediaSourceBodyParsing(app, API_PREFIX);
   const corsOptions: CorsOptions = {
     credentials: true,
