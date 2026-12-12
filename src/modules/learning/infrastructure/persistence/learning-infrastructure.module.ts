@@ -1,0 +1,75 @@
+import { Module } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+
+import {
+  REVOKE_ACQUISITION_ACCESS_PORT,
+  type RevokeAcquisitionAccessPort,
+} from '../../application/contracts/revoke-acquisition.contracts';
+import { LearningCurriculumService } from '../../application/services/learning-curriculum.service';
+import { LessonProgressService } from '../../application/services/lesson-progress.service';
+import { MyLearningService } from '../../application/services/my-learning.service';
+import { RevokeAcquisitionAccess } from '../../application/services/revoke-acquisition-access';
+import { ActorEnrollmentTargetHintReadAdapter } from './actor-enrollment-target-hint.read-adapter';
+import { EnrollmentTargetHintReadMapper } from './mappers/enrollment-target-hint.read-mapper';
+import { RevokeAcquisitionInputMapper } from './revoke-acquisition-input.mapper';
+import { TypeOrmLearningTransactionAdapter } from './typeorm-learning-transaction.adapter';
+
+@Module({
+  providers: [
+    {
+      provide: TypeOrmLearningTransactionAdapter,
+      inject: [DataSource],
+      useFactory: (dataSource: DataSource): TypeOrmLearningTransactionAdapter =>
+        new TypeOrmLearningTransactionAdapter(dataSource),
+    },
+    {
+      provide: ActorEnrollmentTargetHintReadAdapter,
+      inject: [DataSource],
+      useFactory: (dataSource: DataSource): ActorEnrollmentTargetHintReadAdapter =>
+        new ActorEnrollmentTargetHintReadAdapter({
+          dataSource,
+          mapper: new EnrollmentTargetHintReadMapper(),
+        }),
+    },
+    {
+      provide: LearningCurriculumService,
+      inject: [ActorEnrollmentTargetHintReadAdapter, TypeOrmLearningTransactionAdapter],
+      useFactory: (
+        hints: ActorEnrollmentTargetHintReadAdapter,
+        transaction: TypeOrmLearningTransactionAdapter,
+      ): LearningCurriculumService => new LearningCurriculumService(hints, transaction),
+    },
+    {
+      provide: LessonProgressService,
+      inject: [ActorEnrollmentTargetHintReadAdapter, TypeOrmLearningTransactionAdapter],
+      useFactory: (
+        hints: ActorEnrollmentTargetHintReadAdapter,
+        transaction: TypeOrmLearningTransactionAdapter,
+      ): LessonProgressService => new LessonProgressService(hints, transaction),
+    },
+    {
+      provide: MyLearningService,
+      inject: [TypeOrmLearningTransactionAdapter],
+      useFactory: (transaction: TypeOrmLearningTransactionAdapter): MyLearningService =>
+        new MyLearningService(transaction),
+    },
+    {
+      provide: REVOKE_ACQUISITION_ACCESS_PORT,
+      inject: [TypeOrmLearningTransactionAdapter],
+      useFactory: (transaction: TypeOrmLearningTransactionAdapter): RevokeAcquisitionAccessPort => {
+        const command = new RevokeAcquisitionAccess(transaction);
+        const mapper = new RevokeAcquisitionInputMapper();
+        return {
+          revokeAcquisitionAccess: async (input) => command.execute(mapper.toInput(input)),
+        };
+      },
+    },
+  ],
+  exports: [
+    LearningCurriculumService,
+    LessonProgressService,
+    MyLearningService,
+    REVOKE_ACQUISITION_ACCESS_PORT,
+  ],
+})
+export class LearningInfrastructureModule {}

@@ -7,7 +7,8 @@
   "testMatch": [
     "<rootDir>/test/identity/**/*.integration-spec.ts",
     "<rootDir>/test/catalog/**/*.integration-spec.ts",
-    "<rootDir>/test/commerce/**/*.integration-spec.ts"
+    "<rootDir>/test/commerce/**/*.integration-spec.ts",
+    "<rootDir>/test/learning/**/*.integration-spec.ts"
   ],
   "transform": {
     "^.+\\.(t|j)s$": "ts-jest"

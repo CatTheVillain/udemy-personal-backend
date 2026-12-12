@@ -5,6 +5,7 @@ import { IdentityDatabaseModule } from './modules/identity/infrastructure/persis
 import { IdentityPersistenceModule } from './modules/identity/infrastructure/persistence/composition/identity-persistence.module';
 import { IdentityAuthModule } from './modules/identity/presentation/http/identity-auth.module';
 import { CatalogAuthoringModule } from './modules/catalog/presentation/http/catalog-authoring.module';
+import { LearningModule } from './modules/learning/presentation/http/learning.module';
 
 @Module({
   imports: [
@@ -12,6 +13,7 @@ import { CatalogAuthoringModule } from './modules/catalog/presentation/http/cata
     IdentityPersistenceModule,
     IdentityAuthModule,
     CatalogAuthoringModule,
+    LearningModule,
   ],
   controllers: [HelloController],
 })
