@@ -104,14 +104,16 @@ export interface FrozenTerminalSuccess {
 export interface FrozenTerminalProblem {
   readonly kind: 'CAPTURE_PROBLEM' | 'RELEASE_PROBLEM';
   readonly status: 404 | 409;
-  readonly code:
-    | 'order_not_found'
-    | 'reservation_not_capturable'
-    | 'reservation_expired'
-    | 'reservation_already_terminal'
-    | 'idempotency_key_conflict'
-    | 'idempotency_key_busy';
+  readonly code: FrozenTerminalProblemCode;
 }
+
+export type FrozenTerminalProblemCode =
+  | 'order_not_found'
+  | 'reservation_not_capturable'
+  | 'reservation_expired'
+  | 'reservation_already_terminal'
+  | 'idempotency_key_conflict'
+  | 'idempotency_key_busy';
 
 export type FrozenReceiptPayload =
   | FrozenProvisionSuccess

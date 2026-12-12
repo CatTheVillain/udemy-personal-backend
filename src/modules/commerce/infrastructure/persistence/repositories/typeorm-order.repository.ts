@@ -81,7 +81,7 @@ export class TypeOrmOrderRepository implements OrderRepositoryPort {
     const rows = await this.sql.query<CommerceTerminalRoutingRow[]>(
       `SELECT purchase.id AS order_id, purchase.actor_id, attempt.id AS attempt_id,
               reservation.id AS reservation_id, account.id AS account_id,
-              origin.id AS origin_receipt_id, item.course_id AS item_course_id,
+              origin.id AS origin_receipt_id, item.id AS order_item_id, item.course_id AS item_course_id,
               item.course_revision_id AS item_course_revision_id
        FROM ${schema}.commerce_orders AS purchase
        LEFT JOIN ${schema}.commerce_settlement_attempts AS attempt
@@ -101,7 +101,7 @@ export class TypeOrmOrderRepository implements OrderRepositoryPort {
        ORDER BY item.position, item.id`,
       [input.orderId, input.actorId],
     );
-    return this.routingMapper.toTerminalRouting(rows);
+    return this.routingMapper.toTerminalRouting(rows, input.includeOrderItemIds ?? false);
   }
 
   public async transition(input: RepoTransitionOrderInput): Promise<RepoTransitionOrderResult> {

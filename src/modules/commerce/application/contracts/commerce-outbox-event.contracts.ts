@@ -1,6 +1,8 @@
 import type { Nullable } from '#shared/types/absence.types';
 import type {
   CommerceOutboxEvent,
+  CommerceOutboxEventMetadata,
+  CommerceOutboxPayload,
   OutboxFailureCode,
 } from '../../domain/commerce-outbox-event.types';
 import type { EntityVersion, UtcInstant, Uuid } from '../../domain/commerce-receipt.types';
@@ -14,16 +16,18 @@ export interface RepoClaimDueOutboxInput {
   readonly ownerToken: Uuid;
   readonly limit: number;
 }
-export interface RepoMarkOutboxDeliveredInput {
+export interface RepoOutboxLeaseIdentity {
   readonly eventId: Uuid;
   readonly ownerToken: Uuid;
   readonly expectedVersion: EntityVersion;
+}
+export interface RepoCheckOutboxLeaseInput extends RepoOutboxLeaseIdentity {
+  readonly at: UtcInstant;
+}
+export interface RepoMarkOutboxDeliveredInput extends RepoOutboxLeaseIdentity {
   readonly deliveredAt: UtcInstant;
 }
-export interface RepoMarkOutboxFailureInput {
-  readonly eventId: Uuid;
-  readonly ownerToken: Uuid;
-  readonly expectedVersion: EntityVersion;
+export interface RepoMarkOutboxFailureInput extends RepoOutboxLeaseIdentity {
   readonly failedAt: UtcInstant;
   readonly nextAttemptAt: UtcInstant;
   readonly terminalFailureCode: Nullable<OutboxFailureCode>;
@@ -44,6 +48,9 @@ export type RepoInsertOutboxResult =
   RepoInsertOutboxResultInserted | RepoInsertOutboxResultDuplicate;
 export interface RepoClaimDueOutboxResult {
   readonly events: ReadonlyArray<CommerceOutboxEvent>;
+}
+export interface ClaimedOutboxDispatchEvent extends CommerceOutboxEventMetadata {
+  readonly payload: Nullable<CommerceOutboxPayload>;
 }
 export interface RepoMarkOutboxResultUpdated {
   readonly kind: 'UPDATED';

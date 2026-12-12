@@ -4,18 +4,25 @@ import type { Request } from 'express';
 
 import { isEmptyJsonObject } from '#shared/validation/empty-json-object.validation';
 
-const PARSED_EMPTY_RESERVE_BODY = Symbol('ParsedEmptyReserveBody');
+import type { EmptyCommerceCommandBodyDto } from './dto/order-terminal.request.dto';
 
-/** Register before the general parsers so the reserve request's JSON parser can attest to its body. */
-export function configureReserveJsonBodyParsing(app: INestApplication, prefix: string): void {
+const PARSED_EMPTY_COMMAND_BODY = Symbol('ParsedEmptyCommerceCommandBody');
+
+/** Registers parser attestation for Commerce commands whose entire JSON body is empty. */
+export function configureCommerceCommandJsonBodyParsing(
+  app: INestApplication,
+  prefix: string,
+): void {
   const nestExpress = app as NestExpressApplication;
-  const path = `/${prefix}/carts/current/reservations`.toLowerCase();
+  const path = new RegExp(
+    `^/${prefix}/(?:carts/current/reservations|orders/[^/]+/(?:capture|release))/?$`,
+    'i',
+  );
   nestExpress.useBodyParser('json', {
     type: (request: Request): boolean => {
-      const requestPath = request.path.toLowerCase();
       return (
         request.method === 'POST' &&
-        (requestPath === path || requestPath === `${path}/`) &&
+        path.test(request.path) &&
         request.is('application/json') === 'application/json'
       );
     },
@@ -23,9 +30,11 @@ export function configureReserveJsonBodyParsing(app: INestApplication, prefix: s
   });
 }
 
-export function isParsedEmptyReserveBody(body: unknown): boolean {
+export function isParsedEmptyCommerceCommandBody(
+  body: unknown,
+): body is EmptyCommerceCommandBodyDto {
   return (
-    typeof body === 'object' && body !== null && Object.hasOwn(body, PARSED_EMPTY_RESERVE_BODY)
+    typeof body === 'object' && body !== null && Object.hasOwn(body, PARSED_EMPTY_COMMAND_BODY)
   );
 }
 
@@ -33,7 +42,7 @@ function markParsedEmptyObject(key: string, value: unknown): unknown {
   // Empty decoded input can synthesize {}, but never runs JSON.parse's reviver.
   // An empty-string property may mark a nested value; the handler checks only the root.
   if (key === '' && isEmptyJsonObject(value)) {
-    Object.defineProperty(value, PARSED_EMPTY_RESERVE_BODY, { value: true });
+    Object.defineProperty(value, PARSED_EMPTY_COMMAND_BODY, { value: true });
   }
   return value;
 }

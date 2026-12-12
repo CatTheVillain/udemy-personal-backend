@@ -11,6 +11,7 @@ export interface ActorScopedTerminalRoutingReadModel {
   readonly accountId: Uuid;
   readonly originReceiptId: Uuid;
   readonly immutableOrderItems: ReadonlyArray<CommerceOrderRevisionLockHint>;
+  readonly orderItemIds?: ReadonlyArray<Uuid>;
 }
 
 export interface RepoCreateOrderInput {
@@ -24,6 +25,8 @@ export interface RepoFindOrderInput {
 export interface RepoReadActorScopedTerminalRoutingInput {
   readonly orderId: Uuid;
   readonly actorId: Uuid;
+  /** Terminal commands recheck the persisted acquisition identities as well as revisions. */
+  readonly includeOrderItemIds?: boolean;
 }
 
 export interface RepoTransitionOrderInput {

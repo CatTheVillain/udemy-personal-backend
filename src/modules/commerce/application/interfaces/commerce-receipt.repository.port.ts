@@ -33,8 +33,20 @@ export interface RepoAdmitUntimedReserveReceiptInput {
   readonly reserve: PendingReserveReceiptIdentity;
 }
 
+export type TerminalReceiptOperation = 'CAPTURE' | 'RELEASE';
+
+export interface PendingTerminalReceiptIdentity extends PendingReserveReceiptIdentity {
+  readonly operation: TerminalReceiptOperation;
+}
+
+export interface RepoAdmitUntimedTerminalReceiptInput {
+  readonly terminal: PendingTerminalReceiptIdentity;
+}
+
 export type RepoAdmitReceiptInput =
-  RepoAdmitTimedReceiptInput | RepoAdmitUntimedReserveReceiptInput;
+  | RepoAdmitTimedReceiptInput
+  | RepoAdmitUntimedReserveReceiptInput
+  | RepoAdmitUntimedTerminalReceiptInput;
 
 export interface RepoCompleteReceiptInput {
   readonly receiptId: Uuid;

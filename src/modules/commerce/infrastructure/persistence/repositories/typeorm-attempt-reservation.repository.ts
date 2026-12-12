@@ -87,6 +87,7 @@ export class TypeOrmAttemptReservationRepository implements AttemptReservationRe
       throw new CommercePersistenceError('Commerce expiry selection limit is invalid.');
     }
     const selectionBefore = parseCommerceInstant(input.selectionBefore);
+    const after = input.after === undefined ? null : parseCommerceInstant(input.after.expiresAt);
     const schema = this.sql.schema();
 
     // Admit distinct due reservations with valid bindings before expanding any OrderItems.
@@ -109,17 +110,18 @@ export class TypeOrmAttemptReservationRepository implements AttemptReservationRe
            AND origin.operation = 'RESERVE'
          WHERE purchase.status = 'RESERVED' AND attempt.state = 'RESERVED'
            AND reservation.state = 'RESERVED' AND attempt.expires_at <= $1
+           AND ($3::timestamptz IS NULL OR (attempt.expires_at, reservation.id) > ($3, $4::uuid))
          ORDER BY attempt.expires_at, reservation.id
          LIMIT $2
        )
-       SELECT candidate.*, item.course_id AS item_course_id,
+       SELECT candidate.*, item.id AS order_item_id, item.course_id AS item_course_id,
               item.course_revision_id AS item_course_revision_id
        FROM expiry_candidates AS candidate
        LEFT JOIN ${schema}.commerce_order_items AS item ON item.order_id = candidate.order_id
        ORDER BY candidate.expires_at, candidate.reservation_id, item.position, item.id`,
-      [selectionBefore, input.limit],
+      [selectionBefore, input.limit, after, input.after?.reservationId ?? null],
     );
-    return this.routingMapper.toExpiryCandidates(rows);
+    return this.routingMapper.toExpiryCandidates(rows, input.includeOrderItemIds ?? false);
   }
 
   public async transition(

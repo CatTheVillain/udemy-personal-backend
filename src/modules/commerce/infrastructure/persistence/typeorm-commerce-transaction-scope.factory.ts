@@ -1,7 +1,14 @@
 import type { EntityManager } from 'typeorm';
 
-import type { CommerceTransactionScope } from '../../application/interfaces/commerce-transaction.port';
+import type { Optional } from '#shared/types/absence.types';
+import type {
+  CommerceCaptureTransactionScope,
+  CommerceTransactionScope,
+} from '../../application/interfaces/commerce-transaction.port';
 import { TypeOrmCatalogCommerceSnapshotFactory } from '../../../catalog/infrastructure/persistence/typeorm-catalog-commerce-snapshot.factory';
+import type { CatalogMediaBindingCapturePort } from '../../../catalog/application/interfaces/catalog-media-binding.ports';
+import { TypeOrmCatalogMediaBindingFactory } from '../../../catalog/infrastructure/persistence/typeorm-catalog-media-binding.factory';
+import type { LearningCapturedAcquisitionPort } from '../../../learning/application/interfaces/learning-captured-acquisition.port';
 import { LearningCapturedAcquisitionScopeFactory } from '../../../learning/infrastructure/persistence/learning-captured-acquisition-scope.factory';
 import { AttemptReservationPersistenceMapper } from './mappers/attempt-reservation.persistence-mapper';
 import { CartItemPersistenceMapper } from './mappers/cart-item.persistence-mapper';
@@ -29,7 +36,7 @@ export class TypeOrmCommerceTransactionScopeFactory {
   public static withManager(manager: EntityManager): CommerceTransactionScope {
     requireActiveTransaction(manager);
     const catalogCommerce = TypeOrmCatalogCommerceSnapshotFactory.withManager(manager);
-    const learning = LearningCapturedAcquisitionScopeFactory.withManager({ manager });
+    let learning: Optional<LearningCapturedAcquisitionPort>;
     return {
       fundingAccounts: new TypeOrmFundingAccountRepository(
         manager,
@@ -61,7 +68,28 @@ export class TypeOrmCommerceTransactionScopeFactory {
       ),
       catalogCommerce: catalogCommerce.snapshots,
       historicalOrderSnapshots: catalogCommerce.historicalOrderSnapshots,
-      learningGrants: learning.scope.grantCapturedAcquisition,
+      learningGrants: {
+        grantCapturedAcquisition: (input) => {
+          learning ??= LearningCapturedAcquisitionScopeFactory.withManager({ manager }).scope
+            .grantCapturedAcquisition;
+          return learning.grantCapturedAcquisition(input);
+        },
+      },
+    };
+  }
+
+  /** Adds the lazy Catalog seal capability to the caller's one active manager. */
+  public static withCaptureManager(manager: EntityManager): CommerceCaptureTransactionScope {
+    const scope = this.withManager(manager);
+    let capturePort: Optional<CatalogMediaBindingCapturePort>;
+    return {
+      ...scope,
+      catalogMediaBinding: {
+        sealForAcquisition: (input) => {
+          capturePort ??= TypeOrmCatalogMediaBindingFactory.withManager(manager).sealService;
+          return capturePort.sealForAcquisition(input);
+        },
+      },
     };
   }
 }

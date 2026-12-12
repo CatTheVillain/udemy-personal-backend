@@ -22,7 +22,7 @@ import { ProblemDetailsDto } from '#shared/http/problem-details';
 import { AddCartItemDto } from '../dto/current-cart.request.dto';
 import { CartApiResponseDto } from '../dto/current-cart.response.dto';
 import { ReserveCartApiResponseDto } from '../dto/reserve-cart.response.dto';
-import { RESERVE_IDEMPOTENCY_KEY_MAX_LENGTH } from '../mappers/reserve-cart.request-mapper';
+import { COMMERCE_IDEMPOTENCY_KEY_MAX_LENGTH } from '../mappers/commerce-command-request';
 
 export function ApiGetCurrentCart(): MethodDecorator {
   return applyDecorators(
@@ -66,7 +66,7 @@ export function ApiReserveCurrentCart(): MethodDecorator {
       schema: {
         type: 'string',
         minLength: 1,
-        maxLength: RESERVE_IDEMPOTENCY_KEY_MAX_LENGTH,
+        maxLength: COMMERCE_IDEMPOTENCY_KEY_MAX_LENGTH,
         pattern: '^[ -~]+$',
       },
     }),

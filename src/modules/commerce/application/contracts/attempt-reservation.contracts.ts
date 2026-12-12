@@ -15,6 +15,13 @@ export interface AttemptReservationExpiryCandidate {
   readonly attemptState: SettlementState;
   readonly expiresAt: UtcInstant;
   readonly orderItems: ReadonlyArray<CommerceOrderRevisionLockHint>;
+  readonly orderItemIds?: ReadonlyArray<Uuid>;
+}
+
+/** Position in the expiry scan's deterministic (expiration, reservation ID) order. */
+export interface ExpirySelectionCursor {
+  readonly expiresAt: UtcInstant;
+  readonly reservationId: Uuid;
 }
 
 export interface RepoCreateAttemptReservationInput {
@@ -28,6 +35,8 @@ export interface RepoFindAttemptReservationInput {
 export interface RepoSelectExpiryCandidatesInput {
   readonly selectionBefore: UtcInstant;
   readonly limit: number;
+  readonly includeOrderItemIds?: boolean;
+  readonly after?: ExpirySelectionCursor;
 }
 
 export interface RepoTransitionAttemptReservationInput {

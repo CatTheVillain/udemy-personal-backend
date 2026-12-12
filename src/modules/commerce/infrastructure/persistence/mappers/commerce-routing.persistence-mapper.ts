@@ -1,4 +1,4 @@
-import type { Nullable } from '#shared/types/absence.types';
+import type { Nullable, Optional } from '#shared/types/absence.types';
 import { isUuid } from '#shared/validation/uuid.validation';
 import type { CommerceOrderRevisionLockHint } from '../../../../catalog/application/contracts/catalog-commerce-snapshot.contracts';
 import type { AttemptReservationExpiryCandidate } from '../../../application/contracts/attempt-reservation.contracts';
@@ -16,6 +16,7 @@ export interface CommerceTerminalRoutingRow {
   readonly reservation_id: unknown;
   readonly account_id: unknown;
   readonly origin_receipt_id: unknown;
+  readonly order_item_id: unknown;
   readonly item_course_id: unknown;
   readonly item_course_revision_id: unknown;
 }
@@ -37,23 +38,29 @@ interface CommerceRoutingBinding {
 
 interface AccumulatedExpiryCandidate extends AttemptReservationExpiryCandidate {
   readonly orderItems: CommerceOrderRevisionLockHint[];
+  readonly orderItemIds?: Uuid[];
 }
 
 /** Maps persisted identities and folds the ordered item rows in each nonlocking projection. */
 export class CommerceRoutingPersistenceMapper {
   public toTerminalRouting(
     rows: ReadonlyArray<CommerceTerminalRoutingRow>,
+    includeOrderItemIds: boolean,
   ): Nullable<ActorScopedTerminalRoutingReadModel> {
     const first = rows[0];
     if (first === undefined) return null;
     const binding = readBinding(first);
     const immutableOrderItems: CommerceOrderRevisionLockHint[] = [];
-    for (const row of rows) appendItemHint(row, immutableOrderItems);
-    return { ...binding, immutableOrderItems };
+    const orderItemIds = includeOrderItemIds ? [] : undefined;
+    for (const row of rows) appendItemHint(row, immutableOrderItems, orderItemIds);
+    return orderItemIds === undefined
+      ? { ...binding, immutableOrderItems }
+      : { ...binding, immutableOrderItems, orderItemIds };
   }
 
   public toExpiryCandidates(
     rows: ReadonlyArray<CommerceExpiryCandidateRow>,
+    includeOrderItemIds: boolean,
   ): ReadonlyArray<AttemptReservationExpiryCandidate> {
     const candidates = new Map<Uuid, AccumulatedExpiryCandidate>();
     for (const row of rows) {
@@ -69,10 +76,11 @@ export class CommerceRoutingPersistenceMapper {
           attemptState: row.attempt_state,
           expiresAt: formatCommerceInstant(row.expires_at),
           orderItems: [],
+          ...(includeOrderItemIds ? { orderItemIds: [] } : {}),
         };
         candidates.set(candidate.reservationId, candidate);
       }
-      appendItemHint(row, candidate.orderItems);
+      appendItemHint(row, candidate.orderItems, candidate.orderItemIds);
     }
     return [...candidates.values()];
   }
@@ -102,9 +110,14 @@ function readBinding(row: CommerceTerminalRoutingRow): CommerceRoutingBinding {
 function appendItemHint(
   row: CommerceTerminalRoutingRow,
   items: CommerceOrderRevisionLockHint[],
+  ids: Optional<Uuid[]>,
 ): void {
   const { item_course_id: courseId, item_course_revision_id: courseRevisionId } = row;
   if (courseId === null && courseRevisionId === null) return;
   if (!isUuid(courseId) || !isUuid(courseRevisionId)) throw new CommercePersistenceInvariantError();
   items.push({ courseId, courseRevisionId });
+  if (ids !== undefined) {
+    if (!isUuid(row.order_item_id)) throw new CommercePersistenceInvariantError();
+    ids.push(row.order_item_id);
+  }
 }

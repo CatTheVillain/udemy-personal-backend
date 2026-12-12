@@ -26,13 +26,12 @@ export interface CommerceOrderCapturedNotificationV1 {
 
 export type CommerceOutboxPayload = CommerceOrderCapturedNotificationV1;
 
-/** Durable Commerce event awaiting post-commit notification delivery. */
-export interface CommerceOutboxEvent {
+/** Stored event identity and lease state, independent of the untrusted payload bytes. */
+export interface CommerceOutboxEventMetadata {
   readonly id: Uuid;
   readonly orderId: Uuid;
   readonly dedupeKey: OutboxDedupeKey;
   readonly payloadVersion: OutboxPayloadVersion;
-  readonly payload: CommerceOutboxPayload;
   readonly state: OutboxState;
   readonly ownerToken: Nullable<Uuid>;
   readonly leaseExpiresAt: Nullable<UtcInstant>;
@@ -44,4 +43,9 @@ export interface CommerceOutboxEvent {
   readonly createdAt: UtcInstant;
   readonly updatedAt: UtcInstant;
   readonly version: EntityVersion;
+}
+
+/** Durable Commerce event awaiting post-commit notification delivery. */
+export interface CommerceOutboxEvent extends CommerceOutboxEventMetadata {
+  readonly payload: CommerceOutboxPayload;
 }

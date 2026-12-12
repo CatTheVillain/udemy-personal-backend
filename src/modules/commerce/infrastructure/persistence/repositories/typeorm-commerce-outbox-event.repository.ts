@@ -2,6 +2,8 @@ import type { EntityManager } from 'typeorm';
 
 import type { Nullable } from '#shared/types/absence.types';
 import type {
+  ClaimedOutboxDispatchEvent,
+  RepoCheckOutboxLeaseInput,
   RepoClaimDueOutboxInput,
   RepoClaimDueOutboxResult,
   RepoInsertOutboxInput,
@@ -13,7 +15,7 @@ import type {
   RepoRecoverExpiredOutboxLeasesResult,
 } from '../../../application/contracts/commerce-outbox-event.contracts';
 import type { CommerceOutboxEventRepositoryPort } from '../../../application/interfaces/commerce-outbox-event.repository.port';
-import type { CommerceOutboxEvent } from '../../../domain/commerce-outbox-event.types';
+import type { CommerceOutboxEventMetadata } from '../../../domain/commerce-outbox-event.types';
 import type { CommerceOutboxEventRow } from '../entities/commerce-outbox-event.entity';
 import { CommerceOutboxEventPersistenceMapper } from '../mappers/commerce-outbox-event.persistence-mapper';
 import { parseCommerceInstant } from '../mappers/commerce-persistence-values';
@@ -25,6 +27,13 @@ type UpdateResult<Row> = [Row[], number];
 interface PostgresClockRow {
   readonly now: Date;
 }
+
+interface OutboxFailureUpdatedRow {
+  readonly kind: 'UPDATED';
+  readonly row: CommerceOutboxEventRow;
+}
+
+type OutboxFailureUpdate = OutboxMarkRejection | OutboxFailureUpdatedRow;
 
 /** Manages Commerce outbox rows through the caller's active transaction manager. */
 export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEventRepositoryPort {
@@ -68,6 +77,37 @@ export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEvent
   }
 
   public async claimDue(input: RepoClaimDueOutboxInput): Promise<RepoClaimDueOutboxResult> {
+    const rows = await this.claimRows(input, false);
+    return { events: rows.map((row) => this.mapper.toRecord(row)) };
+  }
+
+  public async claimDueForDispatch(
+    input: RepoClaimDueOutboxInput,
+  ): Promise<ReadonlyArray<ClaimedOutboxDispatchEvent>> {
+    const rows = await this.claimRows(input, true);
+    return rows.map((row) => this.mapper.toDispatchClaim(row));
+  }
+
+  /** Locks the event until the caller's sink transaction ends. */
+  public async lockClaimedForDispatch(input: RepoCheckOutboxLeaseInput): Promise<boolean> {
+    const event = await this.lock(input.eventId, false);
+    if (event === null) return false;
+    const now = await this.databaseNow();
+    return (
+      classify(
+        event,
+        input.ownerToken,
+        input.expectedVersion,
+        parseCommerceInstant(input.at),
+        now,
+      ) === null
+    );
+  }
+
+  private async claimRows(
+    input: RepoClaimDueOutboxInput,
+    requireElapsedLease: boolean,
+  ): Promise<ReadonlyArray<CommerceOutboxEventRow>> {
     if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 100)
       throw new CommercePersistenceError();
     const table = `${this.sql.transactionSchema()}.commerce_outbox_events`;
@@ -78,14 +118,15 @@ export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEvent
       `WITH due AS (
          SELECT id FROM ${table}
           WHERE (state = 'PENDING' AND next_attempt_at <= $1)
-             OR (state = 'LEASED' AND lease_expires_at <= $1)
+             OR (state = 'LEASED' AND lease_expires_at <= $1
+                 AND (NOT $5::boolean OR lease_expires_at <= clock_timestamp()))
           ORDER BY next_attempt_at, id LIMIT $2 FOR UPDATE SKIP LOCKED
        ) UPDATE ${table} event SET state = 'LEASED', owner_token = $3, lease_expires_at = $4,
          updated_at = $1, version = event.version + 1
          FROM due WHERE event.id = due.id RETURNING event.*`,
-      [now, input.limit, input.ownerToken, leaseUntil],
+      [now, input.limit, input.ownerToken, leaseUntil, requireElapsedLease],
     );
-    return { events: rows.map((row) => this.mapper.toRecord(row)) };
+    return rows;
   }
 
   public async markDelivered(input: RepoMarkOutboxDeliveredInput): Promise<RepoMarkOutboxResult> {
@@ -108,7 +149,22 @@ export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEvent
   }
 
   public async markFailure(input: RepoMarkOutboxFailureInput): Promise<RepoMarkOutboxResult> {
-    const event = await this.lock(input.eventId);
+    const result = await this.writeFailure(input, true);
+    return result.kind === 'UPDATED'
+      ? { kind: 'UPDATED', event: this.mapper.toRecord(result.row) }
+      : result;
+  }
+
+  /** Persists a fenced failure without decoding the payload that may have caused it. */
+  public async markDispatchFailure(input: RepoMarkOutboxFailureInput): Promise<boolean> {
+    return (await this.writeFailure(input, false)).kind === 'UPDATED';
+  }
+
+  private async writeFailure(
+    input: RepoMarkOutboxFailureInput,
+    validatePayload: boolean,
+  ): Promise<OutboxFailureUpdate> {
+    const event = await this.lock(input.eventId, validatePayload);
     if (event === null) return { kind: 'INVALID_STATE' };
     const at = parseCommerceInstant(input.failedAt);
     const next = parseCommerceInstant(input.nextAttemptAt);
@@ -138,7 +194,7 @@ export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEvent
     const updated = rows[0];
     if (affected !== 1 || rows.length !== 1 || updated === undefined)
       throw new CommercePersistenceError();
-    return { kind: 'UPDATED', event: this.mapper.toRecord(updated) };
+    return { kind: 'UPDATED', row: updated };
   }
 
   public async recoverExpiredLeases(
@@ -160,12 +216,16 @@ export class TypeOrmCommerceOutboxEventRepository implements CommerceOutboxEvent
   private table(): string {
     return `${this.sql.transactionSchema()}.commerce_outbox_events`;
   }
-  private async lock(id: string): Promise<Nullable<CommerceOutboxEvent>> {
+  private async lock(
+    id: string,
+    validatePayload = true,
+  ): Promise<Nullable<CommerceOutboxEventMetadata>> {
     const [row] = await this.sql.query<CommerceOutboxEventRow[]>(
       `SELECT * FROM ${this.table()} WHERE id = $1 FOR UPDATE`,
       [id],
     );
-    return row === undefined ? null : this.mapper.toRecord(row);
+    if (row === undefined) return null;
+    return validatePayload ? this.mapper.toRecord(row) : this.mapper.toMetadata(row);
   }
 
   private async databaseNow(): Promise<Date> {
@@ -188,7 +248,7 @@ type OutboxMarkRejection =
   | { readonly kind: 'VERSION_MISMATCH' };
 
 function classify(
-  event: CommerceOutboxEvent,
+  event: CommerceOutboxEventMetadata,
   ownerToken: string,
   expectedVersion: number,
   at: Date,
