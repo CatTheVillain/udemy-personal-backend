@@ -3,13 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { ProvisionFundingAccount } from '../../src/modules/commerce/application/services/provision-funding-account';
 import { provisionRequestFingerprint } from '../../src/modules/commerce/application/helpers/provision-funding-account.validation';
 import { TypeOrmCommerceTransactionAdapter } from '../../src/modules/commerce/infrastructure/persistence/typeorm-commerce-transaction.adapter';
+import { CommerceTransactionCommitRejectedError } from '../../src/modules/commerce/infrastructure/persistence/typeorm-commerce-transaction.adapter';
 import { TypeOrmCommerceTransactionScopeFactory } from '../../src/modules/commerce/infrastructure/persistence/typeorm-commerce-transaction-scope.factory';
+import { FundingAccountPersistenceError } from '../../src/modules/commerce/infrastructure/persistence/repositories/typeorm-funding-account.repository';
 import { captureFor, insertIdentity, publishInitialFixture } from '../learning/learning.fixture';
 import { FundingLedgerFixture } from './commerce-funding-ledger.fixture';
 
 const now = '2026-12-12T15:00:00.000Z';
 
-describe('BCM-001 Commerce transaction scope and trusted funding provision', () => {
+describe('Commerce transaction scope and trusted funding provision', () => {
   let database: FundingLedgerFixture;
 
   beforeAll(async () => {
@@ -88,6 +90,57 @@ describe('BCM-001 Commerce transaction scope and trusted funding provision', () 
     });
   });
 
+  it('RED: rejects a caught PostgreSQL statement failure instead of reporting rolled-back work as success', async () => {
+    const accountId = randomUUID();
+    const firstActorId = randomUUID();
+    const secondActorId = randomUUID();
+    const transaction = new TypeOrmCommerceTransactionAdapter({ dataSource: database.source });
+    let callbackReturned = false;
+    await expect(
+      transaction.run({
+        execute: async (scope) => {
+          const create = (actorId: string, currencyCode: string) =>
+            scope.fundingAccounts.create({
+              account: {
+                id: accountId,
+                actorId,
+                currencyCode,
+                initialMinorUnits: 1,
+                availableMinorUnits: 1,
+                heldMinorUnits: 0,
+                capturedMinorUnits: 0,
+                createdAt: now,
+                updatedAt: now,
+                version: 0,
+              },
+            });
+          await expect(create(firstActorId, 'USD')).resolves.toMatchObject({ kind: 'CREATED' });
+          let statementFailure: unknown;
+          try {
+            await create(secondActorId, 'EUR');
+          } catch (error: unknown) {
+            statementFailure = error;
+          }
+          expect(statementFailure).toBeInstanceOf(FundingAccountPersistenceError);
+          callbackReturned = true;
+          return 'caught-statement-failure';
+        },
+      }),
+    ).rejects.toMatchObject({
+      name: CommerceTransactionCommitRejectedError.name,
+      message: 'Commerce transaction cannot commit.',
+    });
+    expect(callbackReturned).toBe(true);
+    await database.withFreshObserver(async (observer) => {
+      await expect(
+        observer.query(
+          `SELECT id FROM ${database.table('commerce_funding_accounts')} WHERE id = $1`,
+          [accountId],
+        ),
+      ).resolves.toEqual([]);
+    });
+  });
+
   it('binds all Commerce, Catalog and Learning ports to one caller M and rolls every effect back', async () => {
     expect(() =>
       TypeOrmCommerceTransactionScopeFactory.withManager(database.source.manager),
@@ -98,7 +151,7 @@ describe('BCM-001 Commerce transaction scope and trusted funding provision', () 
       course,
     );
     const accountId = randomUUID();
-    const rollback = new Error('BCM-001 injected rollback');
+    const rollback = new Error('Injected transaction rollback');
 
     await expect(
       database.source.transaction('READ COMMITTED', async (manager) => {
@@ -184,6 +237,71 @@ describe('BCM-001 Commerce transaction scope and trusted funding provision', () 
         ),
       ).resolves.toEqual([]);
     });
+  });
+
+  it('keeps each Catalog port lock on its distinct caller M until rollback', async () => {
+    const purchasable = await publishInitialFixture(database.source, []);
+    const historical = await publishInitialFixture(database.source, []);
+    const observer = database.source.createQueryRunner();
+    const currentOwner = database.source.createQueryRunner();
+    const historicalOwner = database.source.createQueryRunner();
+    await observer.connect();
+    await currentOwner.connect();
+    await historicalOwner.connect();
+    try {
+      await currentOwner.startTransaction('READ COMMITTED');
+      const currentScope = TypeOrmCommerceTransactionScopeFactory.withManager(currentOwner.manager);
+      await expect(
+        currentScope.catalogCommerce.lockPurchasableSnapshots({
+          actorId: randomUUID(),
+          courseIds: [purchasable.id],
+        }),
+      ).resolves.toMatchObject({ kind: 'SUCCESS' });
+      await expect(
+        observer.query(
+          `SELECT id FROM "${database.schemaName}".catalog_courses WHERE id = $1 FOR UPDATE NOWAIT`,
+          [purchasable.id],
+        ),
+      ).rejects.toMatchObject({ code: '55P03' });
+      await currentOwner.rollbackTransaction();
+      await expect(
+        observer.query(
+          `SELECT id FROM "${database.schemaName}".catalog_courses WHERE id = $1 FOR UPDATE NOWAIT`,
+          [purchasable.id],
+        ),
+      ).resolves.toEqual([{ id: purchasable.id }]);
+
+      await historicalOwner.startTransaction('READ COMMITTED');
+      const historicalScope = TypeOrmCommerceTransactionScopeFactory.withManager(
+        historicalOwner.manager,
+      );
+      await expect(
+        historicalScope.historicalOrderSnapshots.lockImmutableOrderSnapshots({
+          orderItems: [{ courseId: historical.id, courseRevisionId: historical.revisionId }],
+        }),
+      ).resolves.toMatchObject({ kind: 'LOCKED' });
+      await expect(
+        observer.query(
+          `SELECT id FROM "${database.schemaName}".catalog_course_revisions
+            WHERE id = $1 FOR UPDATE NOWAIT`,
+          [historical.revisionId],
+        ),
+      ).rejects.toMatchObject({ code: '55P03' });
+      await historicalOwner.rollbackTransaction();
+      await expect(
+        observer.query(
+          `SELECT id FROM "${database.schemaName}".catalog_course_revisions
+            WHERE id = $1 FOR UPDATE NOWAIT`,
+          [historical.revisionId],
+        ),
+      ).resolves.toEqual([{ id: historical.revisionId }]);
+    } finally {
+      if (currentOwner.isTransactionActive) await currentOwner.rollbackTransaction();
+      if (historicalOwner.isTransactionActive) await historicalOwner.rollbackTransaction();
+      await currentOwner.release();
+      await historicalOwner.release();
+      await observer.release();
+    }
   });
 
   it('keeps same-transaction receipt busy distinct from replay and preserves Learning ALREADY_REVOKED', async () => {

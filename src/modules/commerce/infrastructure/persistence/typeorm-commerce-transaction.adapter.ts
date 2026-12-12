@@ -15,8 +15,28 @@ export class TypeOrmCommerceTransactionAdapter implements CommerceTransactionPor
   public constructor(private readonly input: TypeOrmCommerceTransactionAdapterInput) {}
 
   public run<Result>(work: CommerceTransactionWork<Result>): Promise<Result> {
-    return this.input.dataSource.transaction('READ COMMITTED', (manager) =>
-      work.execute(TypeOrmCommerceTransactionScopeFactory.withManager(manager)),
-    );
+    return this.input.dataSource.transaction('READ COMMITTED', async (manager) => {
+      const result = await work.execute(
+        TypeOrmCommerceTransactionScopeFactory.withManager(manager),
+      );
+      await assertTransactionUsable(manager.query('SELECT 1'));
+      return result;
+    });
+  }
+}
+
+async function assertTransactionUsable(query: Promise<unknown>): Promise<void> {
+  try {
+    await query;
+  } catch {
+    throw new CommerceTransactionCommitRejectedError();
+  }
+}
+
+/** The callback returned, but its PostgreSQL transaction cannot commit. */
+export class CommerceTransactionCommitRejectedError extends Error {
+  public constructor() {
+    super('Commerce transaction cannot commit.');
+    this.name = 'CommerceTransactionCommitRejectedError';
   }
 }
