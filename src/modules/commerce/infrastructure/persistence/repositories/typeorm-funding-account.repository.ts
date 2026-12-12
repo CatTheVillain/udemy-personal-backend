@@ -60,6 +60,19 @@ export class TypeOrmFundingAccountRepository implements FundingAccountRepository
     return row === undefined ? null : this.mapper.toRecord(row);
   }
 
+  public async findForReserveLocked(
+    input: RepoFindFundingAccountInput,
+  ): Promise<Nullable<FundingAccount>> {
+    const table = `${this.transactionSchema()}.commerce_funding_accounts`;
+    const [row] = await this.query<FundingAccountRow[]>(
+      `SELECT * FROM ${table} WHERE actor_id = $1
+       ORDER BY (currency_code = $2) DESC, currency_code
+       LIMIT 1 FOR UPDATE`,
+      [input.actorId, input.currencyCode],
+    );
+    return row === undefined ? null : this.mapper.toRecord(row);
+  }
+
   public async create(
     input: RepoCreateFundingAccountInput,
   ): Promise<RepoCreateFundingAccountResult> {

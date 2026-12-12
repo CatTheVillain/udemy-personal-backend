@@ -34,6 +34,7 @@ const RESERVE_PROBLEM_CODES = [
   'funding_account_unavailable',
   'currency_mismatch',
   'insufficient_funds',
+  'order_total_out_of_range',
   'idempotency_key_conflict',
   'idempotency_key_busy',
 ] as const;
@@ -187,6 +188,12 @@ function readOrderSuccess(value: PayloadFields, kind: OrderSuccessKind): FrozenR
 
   if (kind === 'RESERVE_SUCCESS') {
     requireValid(status === 201 && code === 'reserved', 'INVALID_STATUS_CODE_PAIR');
+    requireValid(
+      reservation.capturedAt === null &&
+        reservation.releasedAt === null &&
+        reservation.expiredAt === null,
+      'INVALID_TERMINAL_TIMESTAMPS',
+    );
     requireValid(Array.isArray(value.items), 'INVALID_FIELD');
     const items = Array.from(value.items, readReserveItem);
     return { kind, status, code, orderId, currencyCode, totalMinorUnits, items, reservation };

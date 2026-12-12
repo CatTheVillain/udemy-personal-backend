@@ -22,6 +22,8 @@ Identity authentication also requires `IDENTITY_THROTTLE_HMAC_SECRET`: a base64u
 of at least 32 bytes. Supply it through the runtime environment; do not place a secret value in
 source control or this example configuration.
 
+Fresh authenticated Cart reservations require `COMMERCE_CURRENCY_CODE`, exactly three uppercase ASCII letters, with no default.
+
 `DATABASE_SCHEMA` must be a lowercase PostgreSQL identifier. TypeORM schema synchronization is
 disabled. Create the selected database and schema before applying forward-only migrations:
 

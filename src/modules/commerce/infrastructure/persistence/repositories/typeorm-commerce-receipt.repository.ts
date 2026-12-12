@@ -3,6 +3,7 @@ import type { EntityManager } from 'typeorm';
 import type { Nullable } from '#shared/types/absence.types';
 import type {
   CommerceReceiptRepositoryPort,
+  PendingReserveReceiptIdentity,
   RepoAdmitReceiptInput,
   RepoAdmitReceiptResult,
   RepoCompleteReceiptInput,
@@ -33,13 +34,13 @@ export class TypeOrmCommerceReceiptRepository implements CommerceReceiptReposito
 
   public async admit(input: RepoAdmitReceiptInput): Promise<RepoAdmitReceiptResult> {
     const table = this.transactionTable();
-    if (input.receipt.state !== 'PENDING') throw new CommerceReceiptInvariantError();
-    const row = this.mapper.toRow(input.receipt);
+    const row =
+      'receipt' in input ? this.toTimedPendingRow(input.receipt) : untimedReserveRow(input.reserve);
     const [inserted] = await this.query<CommerceReceiptRow[]>(
       `INSERT INTO ${table}
         (id, actor_id, idempotency_key, operation, request_fingerprint, state,
          frozen_payload_json, created_at, completed_at, version)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::timestamptz, statement_timestamp()), $9, $10)
        ON CONFLICT (actor_id, idempotency_key) DO NOTHING
        RETURNING *`,
       [
@@ -94,15 +95,22 @@ export class TypeOrmCommerceReceiptRepository implements CommerceReceiptReposito
         ...receipt,
         state: 'COMPLETED',
         frozenPayload: input.payload,
-        completedAt: input.completedAt,
+        completedAt: input.completedAt ?? receipt.createdAt,
         version: receipt.version + 1,
       });
       const [rows] = await this.query<ReceiptUpdateResult>(
         `UPDATE ${table}
-         SET state = 'COMPLETED', frozen_payload_json = $2, completed_at = $3, version = $4
+         SET state = 'COMPLETED', frozen_payload_json = $2,
+             completed_at = COALESCE($3::timestamptz, statement_timestamp()), version = $4
          WHERE id = $1 AND state = 'PENDING' AND version = $5
          RETURNING *`,
-        [row.id, row.frozen_payload_json, row.completed_at, row.version, input.expectedVersion],
+        [
+          row.id,
+          row.frozen_payload_json,
+          input.completedAt === undefined ? null : row.completed_at,
+          row.version,
+          input.expectedVersion,
+        ],
       );
       const completed = rows[0];
       if (completed === undefined) return { kind: 'VERSION_MISMATCH' };
@@ -115,6 +123,11 @@ export class TypeOrmCommerceReceiptRepository implements CommerceReceiptReposito
 
   public async findLocked(input: RepoFindReceiptInput): Promise<Nullable<CommerceReceipt>> {
     return this.lockById(this.transactionTable(), input.receiptId);
+  }
+
+  private toTimedPendingRow(receipt: CommerceReceipt): CommerceReceiptRow {
+    if (receipt.state !== 'PENDING') throw new CommerceReceiptInvariantError();
+    return this.mapper.toRow(receipt);
   }
 
   private async lockById(table: string, id: Uuid): Promise<Nullable<CommerceReceipt>> {
@@ -150,6 +163,25 @@ export class TypeOrmCommerceReceiptRepository implements CommerceReceiptReposito
       throw new CommerceReceiptPersistenceError();
     }
   }
+}
+
+interface ReceiptAdmissionRow extends Omit<CommerceReceiptRow, 'created_at'> {
+  readonly created_at: Nullable<Date>;
+}
+
+function untimedReserveRow(reserve: PendingReserveReceiptIdentity): ReceiptAdmissionRow {
+  return {
+    id: reserve.id,
+    actor_id: reserve.actorId,
+    idempotency_key: reserve.idempotencyKey,
+    operation: 'RESERVE',
+    request_fingerprint: reserve.requestFingerprint,
+    state: 'PENDING',
+    frozen_payload_json: null,
+    created_at: null,
+    completed_at: null,
+    version: 0,
+  };
 }
 
 /** TypeORM's PostgreSQL raw UPDATE result is [returned rows, affected rows]. */

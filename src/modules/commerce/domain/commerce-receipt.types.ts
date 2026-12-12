@@ -75,18 +75,21 @@ export interface FrozenReserveSuccess {
 export interface FrozenReserveProblem {
   readonly kind: 'RESERVE_PROBLEM';
   readonly status: 404 | 409;
-  readonly code:
-    | 'cart_not_found'
-    | 'cart_empty'
-    | 'order_course_not_found'
-    | 'course_not_purchasable'
-    | 'catalog_snapshot_unavailable'
-    | 'funding_account_unavailable'
-    | 'currency_mismatch'
-    | 'insufficient_funds'
-    | 'idempotency_key_conflict'
-    | 'idempotency_key_busy';
+  readonly code: FrozenReserveProblemCode;
 }
+
+export type FrozenReserveProblemCode =
+  | 'cart_not_found'
+  | 'cart_empty'
+  | 'order_course_not_found'
+  | 'course_not_purchasable'
+  | 'catalog_snapshot_unavailable'
+  | 'funding_account_unavailable'
+  | 'currency_mismatch'
+  | 'insufficient_funds'
+  | 'order_total_out_of_range'
+  | 'idempotency_key_conflict'
+  | 'idempotency_key_busy';
 
 export interface FrozenTerminalSuccess {
   readonly kind: 'CAPTURE_SUCCESS' | 'RELEASE_SUCCESS';

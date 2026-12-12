@@ -15,6 +15,8 @@ import type {
 export interface FundingAccountRepositoryPort {
   /** Locks the actor's account for the currency and returns the current version. */
   findLocked(input: RepoFindFundingAccountInput): Promise<Nullable<FundingAccount>>;
+  /** Prefers the configured currency; an account in another currency proves a mismatch. */
+  findForReserveLocked(input: RepoFindFundingAccountInput): Promise<Nullable<FundingAccount>>;
   create(input: RepoCreateFundingAccountInput): Promise<RepoCreateFundingAccountResult>;
   /** Call after fresh reserve receipt admission. Complete the receipt before commit. */
   moveAvailableToHeld(input: RepoMoveAvailableToHeldInput): Promise<RepoMoveAvailableToHeldResult>;

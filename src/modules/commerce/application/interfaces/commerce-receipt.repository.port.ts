@@ -3,6 +3,8 @@ import type {
   CommerceReceipt,
   EntityVersion,
   FrozenReceiptPayload,
+  IdempotencyKey,
+  RequestFingerprint,
   UtcInstant,
   Uuid,
 } from '../../domain/commerce-receipt.types';
@@ -15,14 +17,30 @@ export interface CommerceReceiptRepositoryPort {
   findLocked(input: RepoFindReceiptInput): Promise<Nullable<CommerceReceipt>>;
 }
 
-export interface RepoAdmitReceiptInput {
+export interface RepoAdmitTimedReceiptInput {
   readonly receipt: CommerceReceipt;
 }
+
+export interface PendingReserveReceiptIdentity {
+  readonly id: Uuid;
+  readonly actorId: Uuid;
+  readonly idempotencyKey: IdempotencyKey;
+  readonly requestFingerprint: RequestFingerprint;
+}
+
+/** Reserve admission uses database time so replay never needs the business clock. */
+export interface RepoAdmitUntimedReserveReceiptInput {
+  readonly reserve: PendingReserveReceiptIdentity;
+}
+
+export type RepoAdmitReceiptInput =
+  RepoAdmitTimedReceiptInput | RepoAdmitUntimedReserveReceiptInput;
 
 export interface RepoCompleteReceiptInput {
   readonly receiptId: Uuid;
   readonly payload: FrozenReceiptPayload;
-  readonly completedAt: UtcInstant;
+  /** Omit to let the database record the time of the completion statement. */
+  readonly completedAt?: UtcInstant;
   readonly expectedVersion: EntityVersion;
 }
 
