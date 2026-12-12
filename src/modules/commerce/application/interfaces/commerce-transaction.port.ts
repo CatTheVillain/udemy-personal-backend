@@ -2,6 +2,7 @@ import type {
   CatalogCommerceHistoricalOrderSnapshotsPort,
   CatalogCommerceSnapshotPort,
 } from '../../../catalog/application/interfaces/catalog-commerce-snapshot.port';
+import type { CatalogMediaBindingCapturePort } from '../../../catalog/application/interfaces/catalog-media-binding.ports';
 import type { LearningCapturedAcquisitionPort } from '../../../learning/application/interfaces/learning-captured-acquisition.port';
 import type { AttemptReservationRepositoryPort } from './attempt-reservation.repository.port';
 import type { CartItemRepositoryPort } from './cart-item.repository.port';
@@ -31,11 +32,28 @@ export interface CommerceTransactionScope {
   readonly learningGrants: LearningCapturedAcquisitionPort;
 }
 
+export interface CommerceCaptureTransactionScope extends CommerceTransactionScope {
+  readonly catalogMediaBinding: CatalogMediaBindingCapturePort;
+}
+
 export interface CommerceTransactionWork<Result> {
+  readonly capture?: false;
+  /** Expiry selection and settlement must release their connections under contention. */
+  readonly expiry?: true;
   execute(scope: CommerceTransactionScope): Promise<Result>;
+}
+
+export interface CommerceCaptureTransactionWork<Result> {
+  readonly capture: true;
+  execute(scope: CommerceCaptureTransactionScope): Promise<Result>;
 }
 
 /** Opens a sole transaction for a Commerce use case. */
 export interface CommerceTransactionPort {
   run<Result>(work: CommerceTransactionWork<Result>): Promise<Result>;
+}
+
+/** Uses the same Commerce boundary with capture-only capabilities. */
+export interface CommerceCaptureTransactionPort {
+  run<Result>(work: CommerceCaptureTransactionWork<Result>): Promise<Result>;
 }

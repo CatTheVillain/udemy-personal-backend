@@ -1,7 +1,10 @@
 import { HttpStatus } from '@nestjs/common';
 
 import { PublicProblemException } from '#shared/http/public-problem.exception';
-import type { FrozenReserveProblem } from '../../../domain/commerce-receipt.types';
+import type {
+  FrozenReserveProblem,
+  FrozenTerminalProblem,
+} from '../../../domain/commerce-receipt.types';
 
 type CartProblemCode = 'cart_not_found' | 'cart_item_not_found' | 'cart_item_exists';
 
@@ -15,6 +18,10 @@ export class CommerceProblemMapper {
   }
 
   public static reserve(problem: FrozenReserveProblem): PublicProblemException {
+    return new PublicProblemException(problem.status, problem.code);
+  }
+
+  public static terminal(problem: FrozenTerminalProblem): PublicProblemException {
     return new PublicProblemException(problem.status, problem.code);
   }
 }

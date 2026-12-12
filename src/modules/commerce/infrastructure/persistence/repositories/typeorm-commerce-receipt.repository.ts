@@ -9,6 +9,8 @@ import type {
   RepoCompleteReceiptInput,
   RepoCompleteReceiptResult,
   RepoFindReceiptInput,
+  RepoAdmitTimedReceiptInput,
+  TerminalReceiptOperation,
 } from '../../../application/interfaces/commerce-receipt.repository.port';
 import type { CommerceReceipt, Uuid } from '../../../domain/commerce-receipt.types';
 import type { CommerceReceiptRow } from '../entities/commerce-receipt.entity';
@@ -34,8 +36,7 @@ export class TypeOrmCommerceReceiptRepository implements CommerceReceiptReposito
 
   public async admit(input: RepoAdmitReceiptInput): Promise<RepoAdmitReceiptResult> {
     const table = this.transactionTable();
-    const row =
-      'receipt' in input ? this.toTimedPendingRow(input.receipt) : untimedReserveRow(input.reserve);
+    const row = this.toAdmissionRow(input);
     const [inserted] = await this.query<CommerceReceiptRow[]>(
       `INSERT INTO ${table}
         (id, actor_id, idempotency_key, operation, request_fingerprint, state,
@@ -125,7 +126,13 @@ export class TypeOrmCommerceReceiptRepository implements CommerceReceiptReposito
     return this.lockById(this.transactionTable(), input.receiptId);
   }
 
-  private toTimedPendingRow(receipt: CommerceReceipt): CommerceReceiptRow {
+  private toAdmissionRow(input: RepoAdmitReceiptInput): ReceiptAdmissionRow {
+    if ('reserve' in input) return untimedRow(input.reserve, 'RESERVE');
+    if ('terminal' in input) return untimedRow(input.terminal, input.terminal.operation);
+    return this.toTimedPendingRow(input);
+  }
+
+  private toTimedPendingRow({ receipt }: RepoAdmitTimedReceiptInput): CommerceReceiptRow {
     if (receipt.state !== 'PENDING') throw new CommerceReceiptInvariantError();
     return this.mapper.toRow(receipt);
   }
@@ -169,13 +176,18 @@ interface ReceiptAdmissionRow extends Omit<CommerceReceiptRow, 'created_at'> {
   readonly created_at: Nullable<Date>;
 }
 
-function untimedReserveRow(reserve: PendingReserveReceiptIdentity): ReceiptAdmissionRow {
+type UntimedReceiptOperation = 'RESERVE' | TerminalReceiptOperation;
+
+function untimedRow(
+  identity: PendingReserveReceiptIdentity,
+  operation: UntimedReceiptOperation,
+): ReceiptAdmissionRow {
   return {
-    id: reserve.id,
-    actor_id: reserve.actorId,
-    idempotency_key: reserve.idempotencyKey,
-    operation: 'RESERVE',
-    request_fingerprint: reserve.requestFingerprint,
+    id: identity.id,
+    actor_id: identity.actorId,
+    idempotency_key: identity.idempotencyKey,
+    operation,
+    request_fingerprint: identity.requestFingerprint,
     state: 'PENDING',
     frozen_payload_json: null,
     created_at: null,

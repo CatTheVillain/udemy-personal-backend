@@ -1,6 +1,8 @@
 import type { DataSource } from 'typeorm';
 
 import type {
+  CommerceCaptureTransactionPort,
+  CommerceCaptureTransactionWork,
   CommerceTransactionPort,
   CommerceTransactionWork,
 } from '../../application/interfaces/commerce-transaction.port';
@@ -11,14 +13,23 @@ export interface TypeOrmCommerceTransactionAdapterInput {
 }
 
 /** Opens exactly one TypeORM transaction for a Commerce use case. */
-export class TypeOrmCommerceTransactionAdapter implements CommerceTransactionPort {
+export class TypeOrmCommerceTransactionAdapter
+  implements CommerceTransactionPort, CommerceCaptureTransactionPort
+{
   public constructor(private readonly input: TypeOrmCommerceTransactionAdapterInput) {}
 
-  public run<Result>(work: CommerceTransactionWork<Result>): Promise<Result> {
+  public run<Result>(
+    work: CommerceTransactionWork<Result> | CommerceCaptureTransactionWork<Result>,
+  ): Promise<Result> {
     return this.input.dataSource.transaction('READ COMMITTED', async (manager) => {
-      const result = await work.execute(
-        TypeOrmCommerceTransactionScopeFactory.withManager(manager),
-      );
+      if (work.capture === true || work.expiry === true) {
+        // A database timeout rejects the waiting statement and keeps the caller on its rollback path.
+        await manager.query("SET LOCAL lock_timeout = '3s'");
+      }
+      const result =
+        work.capture === true
+          ? await work.execute(TypeOrmCommerceTransactionScopeFactory.withCaptureManager(manager))
+          : await work.execute(TypeOrmCommerceTransactionScopeFactory.withManager(manager));
       await assertTransactionUsable(manager.query('SELECT 1'));
       return result;
     });

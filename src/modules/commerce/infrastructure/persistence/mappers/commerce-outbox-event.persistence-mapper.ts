@@ -1,10 +1,15 @@
 import { isUuid } from '#shared/validation/uuid.validation';
+import type { ClaimedOutboxDispatchEvent } from '../../../application/contracts/commerce-outbox-event.contracts';
 import type {
   CommerceOutboxEvent,
+  CommerceOutboxEventMetadata,
   CommerceOutboxPayload,
   OutboxState,
 } from '../../../domain/commerce-outbox-event.types';
-import { CommerceOutboxPayloadCodec } from '../codec/commerce-outbox-payload.codec';
+import {
+  CommerceOutboxPayloadCodec,
+  CommerceOutboxPayloadError,
+} from '../codec/commerce-outbox-payload.codec';
 import type { CommerceOutboxEventRow } from '../entities/commerce-outbox-event.entity';
 import {
   CommercePersistenceInvariantError,
@@ -39,20 +44,36 @@ export class CommerceOutboxEventPersistenceMapper {
       version: record.version,
     };
     validateRow(row);
-    validatePayloadBinding(record.payload, row);
+    if (!matchesPayloadBinding(record.payload, row)) throw new CommercePersistenceInvariantError();
     return row;
   }
 
   public toRecord(row: CommerceOutboxEventRow): CommerceOutboxEvent {
-    validateRow(row);
+    const metadata = this.toMetadata(row);
     const payload = this.codec.decode(row.payload_json);
-    validatePayloadBinding(payload, row);
+    if (!matchesPayloadBinding(payload, row)) throw new CommercePersistenceInvariantError();
+    return { ...metadata, payload };
+  }
+
+  /** Retains the lease of an invalid payload so the dispatcher can terminalize that row. */
+  public toDispatchClaim(row: CommerceOutboxEventRow): ClaimedOutboxDispatchEvent {
+    const metadata = this.toMetadata(row);
+    try {
+      const payload = this.codec.decode(row.payload_json);
+      return { ...metadata, payload: matchesPayloadBinding(payload, row) ? payload : null };
+    } catch (error: unknown) {
+      if (error instanceof CommerceOutboxPayloadError) return { ...metadata, payload: null };
+      throw error;
+    }
+  }
+
+  public toMetadata(row: CommerceOutboxEventRow): CommerceOutboxEventMetadata {
+    validateRow(row);
     return {
       id: row.id,
       orderId: row.order_id,
       dedupeKey: row.dedupe_key,
       payloadVersion: row.payload_version,
-      payload,
       state: row.state,
       ownerToken: row.owner_token,
       leaseExpiresAt: formatNullableCommerceInstant(row.lease_expires_at),
@@ -110,13 +131,15 @@ function isOutboxState(value: unknown): value is OutboxState {
 function validDate(value: unknown): value is Date {
   return value instanceof Date && Number.isFinite(value.getTime());
 }
-function validatePayloadBinding(payload: CommerceOutboxPayload, row: CommerceOutboxEventRow): void {
-  if (
-    payload.schemaVersion !== row.payload_version ||
-    !sameUuid(payload.eventId, row.id) ||
-    !sameUuid(payload.orderId, row.order_id)
-  )
-    throw new CommercePersistenceInvariantError();
+function matchesPayloadBinding(
+  payload: CommerceOutboxPayload,
+  row: CommerceOutboxEventRow,
+): boolean {
+  return (
+    payload.schemaVersion === row.payload_version &&
+    sameUuid(payload.eventId, row.id) &&
+    sameUuid(payload.orderId, row.order_id)
+  );
 }
 function sameUuid(left: string, right: string): boolean {
   return left.toLowerCase() === right.toLowerCase();
