@@ -443,6 +443,73 @@ describe('Commerce terminal settlement', () => {
     expect(response.body.data).toMatchObject({ status: 'RESERVED', totalMinorUnits: funding });
   });
 
+  it('dispatches a committed notification independently of a blocked expiry and later releases that hold once', async () => {
+    const due = await reserveOrder();
+    const captured = await reserveOrder();
+    await postTerminal(app, captured.actor, captured.orderId, 'capture').expect(200);
+    const pending = await database.graph(captured.orderId);
+    expect(pending.outbox).toEqual([expect.objectContaining({ state: 'PENDING' })]);
+    expect(pending.deliveries).toBe(0);
+    const receipts = await database.receipts(due.actor.id);
+    const { seal, grant } = traceAcquisition();
+    const worker = app.get(CommerceBackgroundWorker);
+    const pages = jest.spyOn(app.get(ReconcileExpiredReservationsUseCase), 'reconcilePage');
+    now.mockReturnValue(due.expiresAt);
+
+    try {
+      await database.withBlocker(
+        'commerce_funding_accounts',
+        due.before.account_id,
+        async (holder, pid) => {
+          worker.start();
+          await database.awaitWaiter([pid], 'commerce_funding_accounts');
+          await expect(
+            pollUntil(async () => {
+              const current = await database.graph(captured.orderId);
+              return current.outbox[0]?.state === 'DELIVERED' && current.deliveries === 1;
+            }),
+          ).resolves.toBe(true);
+          expect(holder.isTransactionActive).toBe(true);
+
+          const first = pages.mock.results[0];
+          if (first?.type !== 'return') throw new Error('Expected the first real expiry attempt.');
+          let finished = false;
+          void Promise.allSettled([first.value]).then(() => {
+            finished = true;
+          });
+          await expect(pollUntil(() => Promise.resolve(finished))).resolves.toBe(true);
+          await expect(first.value).resolves.toMatchObject({
+            result: { ...summary(1, 0, 0), failures: 1 },
+          });
+          expect(await database.graph(due.orderId)).toEqual(due.before);
+          expect(await database.receipts(due.actor.id)).toEqual(receipts);
+          await holder.commitTransaction();
+        },
+      );
+
+      await expect(
+        pollUntil(async () => (await database.graph(due.orderId)).reservation_state === 'EXPIRED'),
+      ).resolves.toBe(true);
+      const expired = await database.graph(due.orderId);
+      expectMovement(expired, due.before, 'EXPIRED', due.expiresAt);
+      expect(expired.enrollments).toEqual([]);
+      expect(expired.outbox).toEqual([]);
+      await expect(reconcile(due.expiresAt)).resolves.toEqual(summary(0, 0, 0));
+      expect(await database.graph(due.orderId)).toEqual(expired);
+      expect(await database.receipts(due.actor.id)).toEqual(receipts);
+      const delivered = await database.graph(captured.orderId);
+      expect(delivered.deliveries).toBe(1);
+      expect(delivered.outbox).toEqual([
+        expect.objectContaining({ id: pending.outbox[0]?.id, state: 'DELIVERED' }),
+      ]);
+      expect({ ...delivered, deliveries: 0, outbox: pending.outbox }).toEqual(pending);
+      expect(seal).not.toHaveBeenCalled();
+      expect(grant).not.toHaveBeenCalled();
+    } finally {
+      await worker.onModuleDestroy();
+    }
+  });
+
   it.each(['release', 'expiry'] as const)(
     'rolls back funding, terminal rows and receipt creation when %s fails after the real order update',
     async (operation) => {
@@ -689,6 +756,15 @@ function offsetInstant(instant: string, milliseconds: number): string {
   return new Date(Date.parse(instant) + milliseconds).toISOString();
 }
 
+async function pollUntil(observe: () => Promise<boolean>): Promise<boolean> {
+  const deadline = Date.now() + 7000;
+  do {
+    if (await observe()) return true;
+    await delay(100);
+  } while (Date.now() < deadline);
+  return false;
+}
+
 function summary(
   examined: number,
   expired: number,
@@ -759,10 +835,10 @@ function expectCaptureEvidence(graph: WorkflowGraph, order: ReservedOrder, insta
       acquired_course_revision_id: order.courseRevisionId,
       captured_order_id: order.orderId,
       captured_attempt_reservation_id: order.reservationId,
-      captured_at: new Date(instant).toISOString().replace('Z', '+00:00'),
       status: 'ACTIVE',
     }),
   ]);
+  expect(Date.parse(graph.enrollments[0]?.captured_at ?? '')).toBe(Date.parse(instant));
   expect(graph.outbox).toEqual([
     expect.objectContaining({
       order_id: order.orderId,

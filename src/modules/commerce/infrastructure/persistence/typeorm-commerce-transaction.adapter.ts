@@ -22,6 +22,10 @@ export class TypeOrmCommerceTransactionAdapter
     work: CommerceTransactionWork<Result> | CommerceCaptureTransactionWork<Result>,
   ): Promise<Result> {
     return this.input.dataSource.transaction('READ COMMITTED', async (manager) => {
+      if (work.capture === true || work.expiry === true) {
+        // A database timeout rejects the waiting statement and keeps the caller on its rollback path.
+        await manager.query("SET LOCAL lock_timeout = '3s'");
+      }
       const result =
         work.capture === true
           ? await work.execute(TypeOrmCommerceTransactionScopeFactory.withCaptureManager(manager))

@@ -34,12 +34,20 @@ export interface CommerceBackgroundWorkerDependencies {
   readonly logger: CommerceBackgroundWorkerLogger;
 }
 
-/** Runs one reconciliation page and one outbox batch per tick after server startup. */
+interface CommercePoll {
+  readonly run: () => Promise<void>;
+  timer: Nullable<NodeJS.Timeout>;
+  inFlight: Nullable<Promise<void>>;
+}
+
+/** Polls bounded reconciliation pages and outbox batches independently after server startup. */
 export class CommerceBackgroundWorker {
   private started = false;
-  private timer: Nullable<NodeJS.Timeout> = null;
-  private inFlight: Nullable<Promise<void>> = null;
   private expiryCursor: Nullable<ExpirySelectionCursor> = null;
+  private readonly polls: ReadonlyArray<CommercePoll> = [
+    { run: () => this.reconcile(), timer: null, inFlight: null },
+    { run: () => this.dispatch(), timer: null, inFlight: null },
+  ];
 
   public constructor(private readonly dependencies: CommerceBackgroundWorkerDependencies) {}
 
@@ -47,30 +55,32 @@ export class CommerceBackgroundWorker {
   public start(): void {
     if (this.started) return;
     this.started = true;
-    this.schedule();
+    for (const poll of this.polls) this.schedule(poll);
   }
 
-  /** Stops future ticks and lets the currently running batch conclude before shutdown. */
+  /** Cancels future polls and waits for both active batches before shutdown. */
   public async onModuleDestroy(): Promise<void> {
     this.started = false;
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = null;
-    await this.inFlight;
+    for (const poll of this.polls) {
+      if (poll.timer !== null) clearTimeout(poll.timer);
+      poll.timer = null;
+    }
+    await Promise.all(this.polls.map((poll) => poll.inFlight));
   }
 
-  private schedule(): void {
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      this.inFlight = this.tick().finally(() => {
-        this.inFlight = null;
-        if (this.started) this.schedule();
+  private schedule(poll: CommercePoll): void {
+    poll.timer = setTimeout(() => {
+      poll.timer = null;
+      poll.inFlight = poll.run().finally(() => {
+        poll.inFlight = null;
+        if (this.started) this.schedule(poll);
       });
     }, COMMERCE_POLL_INTERVAL_MS);
-    this.timer.unref();
+    poll.timer.unref();
   }
 
-  private async tick(): Promise<void> {
-    const { clock, dispatcher, logger, reconciliation } = this.dependencies;
+  private async reconcile(): Promise<void> {
+    const { clock, logger, reconciliation } = this.dependencies;
     try {
       const page = await reconciliation.reconcilePage({
         selectionNow: clock.now(),
@@ -82,8 +92,10 @@ export class CommerceBackgroundWorker {
     } catch {
       logger.error('Commerce expiry reconciliation batch did not complete.');
     }
+  }
 
-    if (!this.started) return;
+  private async dispatch(): Promise<void> {
+    const { clock, dispatcher, logger } = this.dependencies;
     try {
       await dispatcher.execute({ now: clock.now(), limit: COMMERCE_POLL_BATCH_LIMIT });
     } catch {

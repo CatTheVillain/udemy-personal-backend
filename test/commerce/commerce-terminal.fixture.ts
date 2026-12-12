@@ -52,14 +52,19 @@ export interface WorkflowGraph {
   readonly attempt_captured_at: Date | null;
   readonly attempt_released_at: Date | null;
   readonly attempt_expired_at: Date | null;
-  readonly enrollments: unknown;
+  readonly enrollments: readonly EnrollmentEvidence[];
   readonly outbox: readonly OutboxEvidence[];
   readonly deliveries: number;
+}
+
+interface EnrollmentEvidence {
+  readonly captured_at: string;
 }
 
 interface OutboxEvidence {
   readonly id: string;
   readonly payload_json: string;
+  readonly state: string;
 }
 
 export interface TerminalReceiptRow {
@@ -185,8 +190,10 @@ export class TerminalDatabase {
 
   public async graph(orderId: string): Promise<WorkflowGraph> {
     const schema = `"${this.schemaName}"`;
-    const [row] = await this.withFreshObserver((observer) =>
-      observer.manager.query<WorkflowGraph[]>(
+    const [row] = await this.withFreshObserver(async (observer) => {
+      // JSON aggregation renders timestamptz using this disposable observer session's zone.
+      await observer.query("SET TIME ZONE 'Asia/Kathmandu'");
+      return observer.manager.query<WorkflowGraph[]>(
         `SELECT o.status AS order_status, o.version AS order_version,
                 a.state AS attempt_state, a.version AS attempt_version,
                 a.captured_at AS attempt_captured_at, a.released_at AS attempt_released_at,
@@ -209,8 +216,8 @@ export class TerminalDatabase {
          JOIN ${schema}.commerce_funding_accounts f ON f.id = r.account_id
          WHERE o.id = $1`,
         [orderId],
-      ),
-    );
+      );
+    });
     if (row === undefined) throw new Error(`Expected complete durable order graph for ${orderId}.`);
     return row;
   }

@@ -232,6 +232,33 @@ export async function expectCourseBlocking(
   waiter: number,
   blocker: number,
 ): Promise<void> {
+  await expectPostgresBlocking(
+    database,
+    waiter,
+    blocker,
+    /catalog_courses[\s\S]+FOR (?:NO KEY )?UPDATE/iu,
+  );
+}
+
+export async function expectSealBlocking(
+  database: TerminalDatabase,
+  waiter: number,
+  blocker: number,
+): Promise<void> {
+  await expectPostgresBlocking(
+    database,
+    waiter,
+    blocker,
+    /catalog_media_binding_seals[\s\S]+FOR UPDATE/iu,
+  );
+}
+
+async function expectPostgresBlocking(
+  database: TerminalDatabase,
+  waiter: number,
+  blocker: number,
+  statement: RegExp,
+): Promise<void> {
   expect(waiter).not.toBe(blocker);
   await database.withFreshObserver(async (observer) => {
     const deadline = Date.now() + 8_000;
@@ -241,13 +268,13 @@ export async function expectCourseBlocking(
         [waiter, blocker],
       );
       if (edges[0] !== undefined) {
-        expect(edges[0].query).toMatch(/catalog_courses[\s\S]+FOR (?:NO KEY )?UPDATE/iu);
+        expect(edges[0].query).toMatch(statement);
         return;
       }
       await delay(20);
     } while (Date.now() < deadline);
     throw new Error(
-      'The separate capture connection did not wait at the shared Catalog Course lock.',
+      `The separate capture connection did not wait at the expected lock ${statement}.`,
     );
   });
 }

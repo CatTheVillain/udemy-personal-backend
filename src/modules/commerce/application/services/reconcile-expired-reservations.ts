@@ -24,6 +24,7 @@ export class ReconcileExpiredReservationsUseCase {
     input: ReconcileExpiredReservationsPageInput,
   ): Promise<ReconcileExpiredReservationsPageResult> {
     const candidates = await this.dependencies.transactions.run({
+      expiry: true,
       execute: ({ attemptReservations }) =>
         attemptReservations.selectExpiryCandidates({
           limit: input.limit,
@@ -55,6 +56,7 @@ export class ReconcileExpiredReservationsUseCase {
 
   private expireCandidate(candidate: AttemptReservationExpiryCandidate): Promise<boolean> {
     return this.dependencies.transactions.run({
+      expiry: true,
       execute: async (scope) => {
         const locked = await lockTerminalOrder(scope, {
           actorId: candidate.actorId,

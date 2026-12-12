@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { INestApplication } from '@nestjs/common';
+import type { Response } from 'supertest';
 import type { EntityManager } from 'typeorm';
 
 import { CatalogMediaBindingUnavailableError } from '../../src/modules/catalog/application/contracts/catalog-media-binding.contracts';
@@ -13,6 +14,7 @@ import {
   captureItems,
   connectionOf,
   expectCourseBlocking,
+  expectSealBlocking,
   expectOpaqueFailure,
   insertCaptureMediaCourse,
   observeCapture,
@@ -285,6 +287,83 @@ describe('Commerce capture with Catalog Media bindings', () => {
     },
   );
 
+  it('bounds a real Catalog seal lock wait during normal capture and allows a later request', async () => {
+    const target = await insertCaptureMediaCourse(database);
+    const order = await reserveCapture(database, app, target);
+    const before = await observeCapture(database, order);
+    const key = randomUUID();
+    const locker = database.source.createQueryRunner();
+    const captureStarted = signal<number>();
+    const trace = traceCapture({
+      beforeSeal: async ({ manager }) => {
+        captureStarted.resolve((await connectionOf(manager)).pid);
+      },
+    });
+    let pending: Promise<Response> | undefined;
+    let responseWhileLocked: Response | null = null;
+
+    try {
+      await locker.startTransaction();
+      const holder = await connectionOf(locker.manager);
+      await locker.query(
+        `LOCK TABLE "${database.schemaName}".catalog_media_binding_seals IN ACCESS EXCLUSIVE MODE`,
+      );
+      pending = postTerminal(app, order.actor, order.orderId, 'capture', key).then(
+        (response) => response,
+      );
+      await expectSealBlocking(database, await boundedSignal(captureStarted.promise), holder.pid);
+      responseWhileLocked = await responseBeforeFixtureRelease(pending);
+      expect(locker.isTransactionActive).toBe(true);
+    } finally {
+      try {
+        if (locker.isTransactionActive) await locker.rollbackTransaction();
+      } finally {
+        try {
+          await locker.release();
+        } finally {
+          if (pending !== undefined) await Promise.allSettled([pending]);
+        }
+      }
+    }
+
+    if (responseWhileLocked === null) {
+      const afterRelease = await pending;
+      throw new Error(
+        `Normal capture did not return while PostgreSQL held the seal lock. HTTP after fixture released it: ${afterRelease?.status}.`,
+      );
+    }
+    expectOpaqueFailure(responseWhileLocked);
+    expect(trace.scopeCalls).toHaveBeenCalledTimes(1);
+    expect(trace.sealInputs).toHaveLength(1);
+    expect(trace.seals).toHaveLength(0);
+    expect(trace.grants).toHaveLength(0);
+    expect(trace.rejected).toHaveLength(1);
+    expect(trace.rejected[0]).toBeInstanceOf(CatalogMediaBindingUnavailableError);
+    expect(trace.rejected[0]).toMatchObject({ code: 'LOCK_FAILURE' });
+    expect(trace.mapped).toEqual([]);
+    expect(await observeCapture(database, order)).toEqual(before);
+
+    await postTerminal(app, order.actor, order.orderId, 'capture', key).expect(200);
+    expect(trace.scopeCalls).toHaveBeenCalledTimes(2);
+    expect(trace.managers[1]).not.toBe(trace.managers[0]);
+    expect(trace.rejected).toHaveLength(1);
+    expect(trace.seals.map((seal) => seal.result.kind)).toEqual(['SEALED', 'SEALED']);
+    const committed = await observeCapture(database, order);
+    expect(committed).toMatchObject({
+      order_row: { status: 'CAPTURED' },
+      reservation: { state: 'CAPTURED' },
+      funding: { held_minor_units: 0, captured_minor_units: 25 },
+      outbox: [{ order_id: order.orderId, state: 'PENDING' }],
+    });
+    expect(committed.receipts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ operation: 'CAPTURE', idempotency_key: key, state: 'COMPLETED' }),
+      ]),
+    );
+    expect(committed.seals).toHaveLength(2);
+    expect(committed.enrollments).toHaveLength(2);
+  });
+
   it.each(['seal', 'Learning grant', ...storageFaults] as const)(
     'rolls back the real seal and the entire transaction after successful %s',
     async (stage) => {
@@ -455,6 +534,19 @@ async function boundedSignal<Value>(promise: Promise<Value>): Promise<Value> {
   });
   try {
     return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function responseBeforeFixtureRelease(pending: Promise<Response>): Promise<Response | null> {
+  let timer: NodeJS.Timeout | undefined;
+  // Give the application deadline headroom. This timer only releases the fixture on a regression.
+  const watchdog = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), 8_000);
+  });
+  try {
+    return await Promise.race([pending, watchdog]);
   } finally {
     clearTimeout(timer);
   }

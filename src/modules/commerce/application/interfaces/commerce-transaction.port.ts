@@ -38,6 +38,8 @@ export interface CommerceCaptureTransactionScope extends CommerceTransactionScop
 
 export interface CommerceTransactionWork<Result> {
   readonly capture?: false;
+  /** Expiry selection and settlement must release their connections under contention. */
+  readonly expiry?: true;
   execute(scope: CommerceTransactionScope): Promise<Result>;
 }
 
