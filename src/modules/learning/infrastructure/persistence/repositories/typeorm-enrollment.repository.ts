@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { EntityManager } from 'typeorm';
 import { paginate } from 'nestjs-paginate';
 
+import type { Nullable } from '#shared/types/absence.types';
 import { CapturedAcquisitionPersistenceUnavailableError } from '../../../application/contracts/captured-acquisition.contracts';
 import type {
   FindEnrollmentByAcquisitionIdInput,
@@ -13,6 +14,13 @@ import type {
   LockEnrollmentByAcquisitionIdInput,
   LockEnrollmentByAcquisitionIdResult,
 } from '../../../application/contracts/enrollment.contracts';
+import type {
+  FindActiveReviewEnrollmentCandidatesInput,
+  LearnerReviewEnrollmentRepository,
+  LockedReviewEnrollment,
+  LockActiveReviewEnrollmentInput,
+  ReviewEnrollmentCandidate,
+} from '../../../application/contracts/learner-review.contracts';
 import type {
   ActorEnrollmentPage,
   ListMyLearningInput,
@@ -27,7 +35,9 @@ export interface TypeOrmEnrollmentRepositoryConstructorInput {
   readonly mapper: EnrollmentPersistenceMapper;
 }
 
-export class TypeOrmEnrollmentRepository implements EnrollmentRepository {
+export class TypeOrmEnrollmentRepository
+  implements EnrollmentRepository, LearnerReviewEnrollmentRepository
+{
   public constructor(private readonly dependencies: TypeOrmEnrollmentRepositoryConstructorInput) {}
 
   public async findByAcquisitionId(
@@ -93,6 +103,39 @@ export class TypeOrmEnrollmentRepository implements EnrollmentRepository {
     return {
       enrollment: row === null ? null : this.dependencies.mapper.toLockedActorEnrollment(row),
     };
+  }
+
+  public async findActiveReviewCandidates(
+    input: FindActiveReviewEnrollmentCandidatesInput,
+  ): Promise<readonly ReviewEnrollmentCandidate[]> {
+    const rows = await this.dependencies.manager.getRepository(EnrollmentEntity).find({
+      where: { courseId: input.courseId, learnerId: input.learnerId, status: 'ACTIVE' },
+      select: { acquiredCourseRevisionId: true, enrollmentId: true },
+      order: { acquiredCourseRevisionId: 'ASC', enrollmentId: 'ASC' },
+    });
+    return rows.map((row) => this.dependencies.mapper.toReviewCandidate(row));
+  }
+
+  /** The exact row is reread under lock, including when a competing revoke won. */
+  public async lockReviewEnrollment(
+    input: LockActiveReviewEnrollmentInput,
+  ): Promise<Nullable<LockedReviewEnrollment>> {
+    const row = await this.dependencies.manager.getRepository(EnrollmentEntity).findOne({
+      where: {
+        enrollmentId: input.enrollmentId,
+        courseId: input.courseId,
+        learnerId: input.learnerId,
+      },
+      select: {
+        enrollmentId: true,
+        courseId: true,
+        learnerId: true,
+        acquiredCourseRevisionId: true,
+        status: true,
+      },
+      lock: { mode: 'pessimistic_write' },
+    });
+    return row === null ? null : this.dependencies.mapper.toLockedReviewEnrollment(row);
   }
 
   public async listOwned(input: ListMyLearningInput): Promise<ActorEnrollmentPage> {

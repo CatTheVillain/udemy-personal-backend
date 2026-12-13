@@ -57,7 +57,9 @@ import { AddMediaIngestDurability1761868800000 } from '../../../../../migrations
 
 import { AddCatalogMediaBindingSeals1761955200000 } from '../../../../../migrations/1761955200000-add-catalog-media-binding-seals';
 import { AddLearningEnrollmentAndProgress1762041600000 } from '../../../../../migrations/1762041600000-add-learning-enrollment-and-progress';
+import { AddLearningLearnerReviews1762128000000 } from '../../../../../migrations/1762128000000-add-learning-learner-reviews';
 import { EnrollmentEntity } from '../../../../learning/infrastructure/persistence/entities/enrollment.entity';
+import { LearnerReviewEntity } from '../../../../learning/infrastructure/persistence/entities/learner-review.entity';
 import { LessonProgressEntity } from '../../../../learning/infrastructure/persistence/entities/lesson-progress.entity';
 
 const POSTGRES_IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -119,6 +121,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       SyntheticNotificationDeliveryEntity,
       EnrollmentEntity,
       LessonProgressEntity,
+      LearnerReviewEntity,
     ],
     migrations: [
       InitialIdentityPersistence1760194800000,
@@ -141,6 +144,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddMediaIngestDurability1761868800000,
       AddCatalogMediaBindingSeals1761955200000,
       AddLearningEnrollmentAndProgress1762041600000,
+      AddLearningLearnerReviews1762128000000,
     ],
   };
 }
