@@ -1,14 +1,15 @@
 import { EntityManager } from 'typeorm';
 
+import type { CatalogMediaBindingPreparationIdentity } from '../../../application/contracts/catalog-media-binding-preparation.contracts';
 import {
   CatalogMediaBindingInvariantError,
   CatalogMediaBindingPreconditionError,
   CatalogMediaBindingUnavailableError,
 } from '../../../application/contracts/catalog-media-binding.contracts';
-import { catalogPostgresSchema } from './catalog-postgres-schema';
 import { CoursePublicationHistoryEntity } from '../entities/course-publication-history.entity';
 import { CourseRevisionEntity } from '../entities/course-revision.entity';
 import { CourseRevisionLessonEntity } from '../entities/course-revision-lesson.entity';
+import { catalogPostgresSchema } from './catalog-postgres-schema';
 import { TypeOrmCatalogCourseRepository } from './typeorm-catalog-course.repository';
 
 export interface CatalogMediaBindingSource {
@@ -27,7 +28,7 @@ export class TypeOrmCatalogMediaBindingSourceRepository {
 
   public async lockDescribeForSeal(catalogSnapshotId: string): Promise<CatalogMediaBindingSource> {
     try {
-      return await this.lockSource(catalogSnapshotId);
+      return await this.lockAcquisitionSource(catalogSnapshotId);
     } catch (error) {
       if (
         error instanceof CatalogMediaBindingPreconditionError ||
@@ -38,26 +39,41 @@ export class TypeOrmCatalogMediaBindingSourceRepository {
     }
   }
 
-  private async lockSource(catalogSnapshotId: string): Promise<CatalogMediaBindingSource> {
-    const revisions = this.manager.getRepository(CourseRevisionEntity);
+  /** Locks immutable preparation source rows only after Course and receipt are retained. */
+  public async lockDescribeForPreparation(
+    identity: CatalogMediaBindingPreparationIdentity,
+  ): Promise<CatalogMediaBindingSource> {
+    const revision = await this.lockAcceptedRevision(identity.catalogSnapshotId, identity.courseId);
+    if (revision.kind !== 'MINOR')
+      throw new CatalogMediaBindingInvariantError('PUBLICATION_HISTORY_MISMATCH');
+
+    const history = await this.manager.getRepository(CoursePublicationHistoryEntity).findOne({
+      where: {
+        id: identity.publicationHistoryId,
+        courseId: revision.courseId,
+        publishedRevisionId: revision.id,
+        transitionKind: 'LATER_PUBLICATION',
+      },
+      lock: { mode: 'pessimistic_read' },
+    });
+    if (history === null)
+      throw new CatalogMediaBindingInvariantError('PUBLICATION_HISTORY_MISMATCH');
+    return this.lockMembership(revision);
+  }
+
+  private async lockAcquisitionSource(
+    catalogSnapshotId: string,
+  ): Promise<CatalogMediaBindingSource> {
     // The immutable owner lookup takes no lock. Course must be the first locked row.
-    const hint = await revisions.findOne({
+    const hint = await this.manager.getRepository(CourseRevisionEntity).findOne({
       select: { courseId: true },
       where: { id: catalogSnapshotId },
     });
     if (hint === null) throw new CatalogMediaBindingPreconditionError('SNAPSHOT_NOT_FOUND');
 
     const course = await this.courses.lockById(hint.courseId);
-    const revision = await revisions.findOne({
-      where: { id: catalogSnapshotId },
-      lock: { mode: 'pessimistic_write' },
-    });
-    if (course === null || revision === null || revision.courseId !== course.id) {
-      throw new CatalogMediaBindingInvariantError('COURSE_MISMATCH');
-    }
-    if (revision.lifecycle !== 'ACCEPTED') {
-      throw new CatalogMediaBindingPreconditionError('REVISION_NOT_ACCEPTED');
-    }
+    if (course === null) throw new CatalogMediaBindingInvariantError('COURSE_MISMATCH');
+    const revision = await this.lockAcceptedRevision(catalogSnapshotId, course.id);
 
     const history = await this.manager.getRepository(CoursePublicationHistoryEntity).findOne({
       where: { courseId: course.id, publishedRevisionId: revision.id },
@@ -71,6 +87,25 @@ export class TypeOrmCatalogMediaBindingSourceRepository {
       throw new CatalogMediaBindingInvariantError('PUBLICATION_HISTORY_MISMATCH');
     }
 
+    return this.lockMembership(revision);
+  }
+
+  private async lockAcceptedRevision(
+    catalogSnapshotId: string,
+    courseId: string,
+  ): Promise<CourseRevisionEntity> {
+    const revision = await this.manager.getRepository(CourseRevisionEntity).findOne({
+      where: { id: catalogSnapshotId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (revision === null || revision.courseId !== courseId)
+      throw new CatalogMediaBindingInvariantError('COURSE_MISMATCH');
+    if (revision.lifecycle !== 'ACCEPTED')
+      throw new CatalogMediaBindingPreconditionError('REVISION_NOT_ACCEPTED');
+    return revision;
+  }
+
+  private async lockMembership(revision: CourseRevisionEntity): Promise<CatalogMediaBindingSource> {
     const schema = catalogPostgresSchema(this.manager);
     const membershipSeal = await this.manager.query<unknown[]>(
       `SELECT 1 FROM ${schema}.catalog_course_revision_membership_seals
@@ -88,6 +123,6 @@ export class TypeOrmCatalogMediaBindingSourceRepository {
       .orderBy('lesson.stableLessonId', 'ASC')
       .setLock('pessimistic_read')
       .getMany();
-    return { courseId: course.id, catalogSnapshotId: revision.id, lessons };
+    return { courseId: revision.courseId, catalogSnapshotId: revision.id, lessons };
   }
 }

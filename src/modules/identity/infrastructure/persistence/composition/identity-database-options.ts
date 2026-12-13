@@ -12,6 +12,7 @@ import { PasswordResetTokenEntity } from '../entities/password-reset-token.entit
 import { SessionEntity } from '../entities/session.entity';
 import { UserEntity } from '../entities/user.entity';
 import { CatalogMediaBindingEntity } from '../../../../catalog/infrastructure/persistence/entities/catalog-media-binding.entity';
+import { CatalogMediaBindingPreparationReceiptEntity } from '../../../../catalog/infrastructure/persistence/entities/catalog-media-binding-preparation-receipt.entity';
 import { CatalogMediaBindingSealEntity } from '../../../../catalog/infrastructure/persistence/entities/catalog-media-binding-seal.entity';
 import { CourseEntity } from '../../../../catalog/infrastructure/persistence/entities/course.entity';
 import { CourseRevisionEntity } from '../../../../catalog/infrastructure/persistence/entities/course-revision.entity';
@@ -58,6 +59,7 @@ import { AddMediaIngestDurability1761868800000 } from '../../../../../migrations
 import { AddCatalogMediaBindingSeals1761955200000 } from '../../../../../migrations/1761955200000-add-catalog-media-binding-seals';
 import { AddLearningEnrollmentAndProgress1762041600000 } from '../../../../../migrations/1762041600000-add-learning-enrollment-and-progress';
 import { AddLearningLearnerReviews1762128000000 } from '../../../../../migrations/1762128000000-add-learning-learner-reviews';
+import { AddCatalogMediaBindingPreparationReceipts1762300800000 } from '../../../../../migrations/1762300800000-add-catalog-media-binding-preparation-receipts';
 import { AddLearningDirectFreeAcquisitions1762214400000 } from '../../../../../migrations/1762214400000-add-learning-direct-free-acquisitions';
 import { DirectFreeAcquisitionRequestEntity } from '../../../../learning/infrastructure/persistence/entities/direct-free-acquisition-request.entity';
 import { EnrollmentEntity } from '../../../../learning/infrastructure/persistence/entities/enrollment.entity';
@@ -103,6 +105,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       CourseRevisionLessonEntity,
       CatalogMediaBindingEntity,
       CatalogMediaBindingSealEntity,
+      CatalogMediaBindingPreparationReceiptEntity,
       MediaSourceAssociationEntity,
       MediaFileOperationEntity,
       MediaOwnerIngestLeaseEntity,
@@ -149,6 +152,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddLearningEnrollmentAndProgress1762041600000,
       AddLearningLearnerReviews1762128000000,
       AddLearningDirectFreeAcquisitions1762214400000,
+      AddCatalogMediaBindingPreparationReceipts1762300800000,
     ],
   };
 }

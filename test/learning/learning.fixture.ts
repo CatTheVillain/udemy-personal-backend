@@ -4,15 +4,20 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { INestApplication, Type } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import request, { type Response, type Test } from 'supertest';
-import type { DataSource, EntityManager, QueryRunner } from 'typeorm';
+import { DataSource, type EntityManager, type QueryRunner } from 'typeorm';
 
+import { AddLearningDirectFreeAcquisitions1762214400000 } from '../../src/migrations/1762214400000-add-learning-direct-free-acquisitions';
 import { TypeOrmCatalogPublicVisibilityRepository } from '../../src/modules/catalog/infrastructure/persistence/repositories/typeorm-catalog-authoring.repository';
-import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
+import {
+  createIdentityDatabaseOptions,
+  createIdentityDataSource,
+} from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import { allocateLoopbackPort } from '../fixtures/catalog-publication-lock.fixture';
 import {
   createIsolatedPostgresDatabaseOptions,
   createIsolatedPostgresEnvironment,
   createIsolatedPostgresPlan,
+  type IsolatedPostgresMigrationFactory,
   type IsolatedPostgresRun,
   startIsolatedPostgres,
 } from '../support/isolated-postgres-harness';
@@ -151,17 +156,35 @@ export function beforeRunnerQuery(
   });
 }
 
-export async function startLearningDatabase(): Promise<LearningDatabase> {
+export function startLearningDatabaseAtDirectFreeMigration(): Promise<LearningDatabase> {
+  return startLearningDatabase({
+    createDataSource(options): DataSource {
+      const database = createIdentityDatabaseOptions(options);
+      if (!Array.isArray(database.migrations)) {
+        throw new Error('Expected ordered identity migrations.');
+      }
+      const cutoff = database.migrations.indexOf(AddLearningDirectFreeAcquisitions1762214400000);
+      if (cutoff === -1) {
+        throw new Error('Expected the registered Learning Direct Free migration.');
+      }
+      return new DataSource({ ...database, migrations: database.migrations.slice(0, cutoff + 1) });
+    },
+  });
+}
+
+export async function startLearningDatabase(
+  factory: IsolatedPostgresMigrationFactory = { createDataSource: createIdentityDataSource },
+): Promise<LearningDatabase> {
   const plan = createIsolatedPostgresPlan(
     createIsolatedPostgresEnvironment(
       randomBytes(32).toString('hex'),
       await allocateLoopbackPort(),
     ),
   );
+  const source = factory.createDataSource(createIsolatedPostgresDatabaseOptions(plan));
   const run = await startIsolatedPostgres(plan);
-  const source = createIdentityDataSource(createIsolatedPostgresDatabaseOptions(plan));
   try {
-    await run.migrate({ createDataSource: createIdentityDataSource });
+    await run.migrate(factory);
     await source.initialize();
     return {
       source,
