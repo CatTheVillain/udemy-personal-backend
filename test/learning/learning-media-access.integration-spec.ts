@@ -5,6 +5,7 @@ import { DataSource, type EntityManager, QueryFailedError, type QueryRunner } fr
 
 import {
   CatalogMediaBindingInvariantError,
+  type CatalogMediaBindingReadResult,
   type ResolveCatalogMediaBindingInput,
 } from '../../src/modules/catalog/application/contracts/catalog-media-binding.contracts';
 import { TypeOrmCatalogCourseRepository } from '../../src/modules/catalog/infrastructure/persistence/repositories/typeorm-catalog-course.repository';
@@ -1014,30 +1015,50 @@ describe('Learning internal media access with the real CMB export', () => {
     }
   });
 
-  it.each(['VERSION_MISMATCH', 'FAULT', 'UNSUPPORTED', 'CONTRADICTORY_ABSENCE'] as const)(
+  it.each([
+    'VERSION_MISMATCH',
+    'FAULT',
+    'UNSUPPORTED',
+    'CONTRADICTORY_ABSENCE',
+    'FOUND_WRONG_CONTENT_REF',
+    'FOUND_WRONG_LESSON_CONTENT_VERSION',
+    'FOUND_WRONG_CONTENT_KIND',
+  ] as const)(
     'after READY, %s rolls back the caller with exactly one real CMB read',
     async (failure) => {
-      const { fixture, effective } = await publishSelectedMinor();
+      const { fixture, effective, contentRef } = await publishSelectedMinor();
       await completePreparation(database, effective);
       const before = await preparationRows(database, effective);
       const sentinel = randomUUID();
+      let inserted: readonly RollbackSentinelRow[] = [];
+      const expectedFound = {
+        kind: 'FOUND',
+        contentRef,
+        lessonContentVersion: 0,
+        contentKind: 'TEXT',
+      } as const;
+      const injectedFault = new Error('p7-test-private-cmb-fault');
+      const injectedResults = {
+        UNSUPPORTED: { kind: 'p7-test-invalid-kind' } as never,
+        CONTRADICTORY_ABSENCE: { kind: 'ABSENT' },
+        FOUND_WRONG_CONTENT_REF: { ...expectedFound, contentRef: 'p7-test-wrong-content-ref' },
+        FOUND_WRONG_LESSON_CONTENT_VERSION: { ...expectedFound, lessonContentVersion: 1 },
+        FOUND_WRONG_CONTENT_KIND: { ...expectedFound, contentKind: 'VIDEO' },
+      } as const;
+      const interpose = jest.fn(
+        (result: CatalogMediaBindingReadResult): CatalogMediaBindingReadResult => {
+          if (failure === 'FAULT') throw injectedFault;
+          return failure === 'VERSION_MISMATCH' ? result : injectedResults[failure];
+        },
+      );
       const sql: ObservedSql[] = [];
       const trace = observeSql(app.get(DataSource), (entry) => {
         sql.push(entry);
       });
       const cmb = observeCmb(
         async ({ manager, result }) => {
-          await putRollbackSentinel(manager, sentinel);
-          switch (failure) {
-            case 'FAULT':
-              throw new Error('p7-test-private-cmb-fault');
-            case 'UNSUPPORTED':
-              return { kind: 'p7-test-invalid-kind' } as never;
-            case 'CONTRADICTORY_ABSENCE':
-              return { kind: 'ABSENT' };
-            case 'VERSION_MISMATCH':
-              return result;
-          }
+          inserted = await putRollbackSentinel(manager, sentinel);
+          return interpose(result);
         },
         (key) =>
           failure === 'VERSION_MISMATCH' ? { ...key, expectedLessonContentVersion: 129 } : key,
@@ -1046,8 +1067,7 @@ describe('Learning internal media access with the real CMB export', () => {
         await expect(port.resolve(readFor(fixture))).resolves.toStrictEqual({
           kind: 'UNAVAILABLE',
         });
-        await expectRollback(sentinel);
-        await expect(preparationRows(database, effective)).resolves.toStrictEqual(before);
+        expect(inserted).toStrictEqual([{ id: sentinel }]);
         expect(cmb.factory).toHaveBeenCalledTimes(1);
         expect(cmb.calls).toHaveLength(1);
         const [call] = cmb.calls;
@@ -1056,12 +1076,28 @@ describe('Learning internal media access with the real CMB export', () => {
           catalogSnapshotId: effective.revisionId,
           stableLessonId: fixture.lesson.id,
         });
-        expect(call.result.kind).toBe(
-          failure === 'VERSION_MISMATCH' ? 'VERSION_MISMATCH' : 'FOUND',
+        expect(call.result).toStrictEqual(
+          failure === 'VERSION_MISMATCH' ? { kind: 'VERSION_MISMATCH' } : expectedFound,
         );
+        expect(interpose.mock.calls).toStrictEqual([[call.result]]);
+        if (failure === 'FAULT') {
+          expect(interpose.mock.results).toStrictEqual([{ type: 'throw', value: injectedFault }]);
+        } else {
+          expect(interpose.mock.results).toStrictEqual([
+            {
+              type: 'return',
+              value:
+                failure === 'VERSION_MISMATCH'
+                  ? { kind: 'VERSION_MISMATCH' }
+                  : injectedResults[failure],
+            },
+          ]);
+        }
         expect(sql.filter(({ runner }) => runner === call.manager.queryRunner).at(-1)?.sql).toBe(
           'rollback',
         );
+        await expectRollback(sentinel);
+        await expect(preparationRows(database, effective)).resolves.toStrictEqual(before);
       } finally {
         cmb.factory.mockRestore();
         trace.mockRestore();
@@ -1087,9 +1123,12 @@ describe('Learning internal media access with the real CMB export', () => {
     }
   }
 
-  async function putRollbackSentinel(manager: EntityManager, sentinel: string): Promise<void> {
-    await manager.query(
-      `INSERT INTO ${database.schema}.learning_test_media_effects (id) VALUES ($1)`,
+  async function putRollbackSentinel(
+    manager: EntityManager,
+    sentinel: string,
+  ): Promise<readonly RollbackSentinelRow[]> {
+    return manager.query<readonly RollbackSentinelRow[]>(
+      `INSERT INTO ${database.schema}.learning_test_media_effects (id) VALUES ($1) RETURNING id`,
       [sentinel],
     );
   }
@@ -1176,6 +1215,10 @@ describe('Learning internal media access with the real CMB export', () => {
     );
   }
 });
+
+interface RollbackSentinelRow {
+  readonly id: string;
+}
 
 interface SelectedMinorFixture {
   readonly fixture: MediaFixture;
