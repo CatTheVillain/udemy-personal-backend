@@ -161,18 +161,22 @@ describe('BDF-001 direct free and frozen paid capture under contention', () => {
           }
         },
       });
-      const leading = (winner === 'paid' ? captureCall() : freeCall()).then((response) => response);
+      const leading = trackRequest(
+        (winner === 'paid' ? captureCall() : freeCall()).then((response) => response),
+      );
       let following: Promise<Response> | undefined;
       let free: Response;
       let captured: Response;
       try {
         const blocker = await gate.reached;
-        following = (winner === 'paid' ? freeCall() : captureCall()).then((response) => response);
-        await waitBehind(database, blocker, courseLock);
         expect(await observeCapture(database, order)).toEqual(before);
         expect(await commerceState(database, order.actor.id)).toEqual(commerceBefore);
         expect(await enrollments(database, order.actor.id, course.courseId)).toEqual([]);
         await expectFreeRows(database, order.actor.id, []);
+        following = trackRequest(
+          (winner === 'paid' ? freeCall() : captureCall()).then((response) => response),
+        );
+        await waitBehind(database, blocker, courseLock);
         gate.release();
         if (afterFreeCommit !== undefined) {
           await afterFreeCommit.reached;
@@ -375,25 +379,30 @@ describe('BDF-001 direct free and frozen paid capture under contention', () => {
     });
 
     // Capture only the status of the original call, modelling a client without its response body.
-    const first = postFree(app, actor, course.courseId, originalKey).then(
-      (response) => response.status,
+    const first = trackRequest(
+      postFree(app, actor, course.courseId, originalKey).then((response) => response.status),
     );
     const followers: Promise<Response>[] = [];
     try {
       const blocker = await gate.reached;
-      const same = postFree(app, actor, course.courseId, originalKey).then((response) => response);
-      followers.push(same);
-      const sameKeyPid = await waitBehind(database, blocker, keyLock);
-      const different = postFree(app, actor, course.courseId, secondKey).then(
-        (response) => response,
-      );
-      followers.push(different);
-      const differentKeyPid = await waitBehind(database, blocker, courseLock);
-      expect(differentKeyPid).not.toBe(sameKeyPid);
       await expectFreeRows(database, actor.id, []);
       expect(await enrollments(database, actor.id, course.courseId)).toEqual([]);
       expect(await sealCount(database, course)).toBe(0);
+
+      // The same-key follower stays blocked during both observations. Share one budget below 3s.
+      const deadline = performance.now() + 2_500;
+      const same = trackRequest(
+        postFree(app, actor, course.courseId, originalKey).then((response) => response),
+      );
+      followers.push(same);
+      const sameKeyPid = await waitBehind(database, blocker, keyLock, deadline);
+      const different = trackRequest(
+        postFree(app, actor, course.courseId, secondKey).then((response) => response),
+      );
+      followers.push(different);
+      const differentKeyPid = await waitBehind(database, blocker, courseLock, deadline);
       gate.release();
+      expect(differentKeyPid).not.toBe(sameKeyPid);
 
       const [createdStatus, replay, reuse] = await Promise.all([first, same, different]);
       expect(createdStatus).toBe(201);
@@ -475,7 +484,9 @@ describe('BDF-001 direct free and frozen paid capture under contention', () => {
       await blocker.query(`LOCK TABLE ${scope}.${requests} IN SHARE MODE`);
       const pid = await backendPid(blocker);
       const started = performance.now();
-      const pending = postFree(app, actor, course.courseId, key).then((response) => response);
+      const pending = trackRequest(
+        postFree(app, actor, course.courseId, key).then((response) => response),
+      );
       try {
         await waitBehind(database, pid, new RegExp(`INSERT INTO[\\s\\S]*${requests}`, 'iu'));
         expect(trace.seals).toHaveLength(1);
@@ -497,8 +508,11 @@ describe('BDF-001 direct free and frozen paid capture under contention', () => {
           ]),
         ).resolves.toEqual([{ id: course.courseId }]);
       } finally {
-        await blocker.rollbackTransaction();
-        await Promise.allSettled([pending]);
+        try {
+          await blocker.rollbackTransaction();
+        } finally {
+          await Promise.allSettled([pending]);
+        }
       }
     });
 
@@ -616,11 +630,21 @@ function transactionGate(): DbGate {
   };
 }
 
-function waitBehind(database: TerminalDatabase, blocker: number, sql: RegExp): Promise<number> {
+function trackRequest<Value>(request: Promise<Value>): Promise<Value> {
+  // Handle early rejection during the database observations. Callers still await the original.
+  void request.catch(() => undefined);
+  return request;
+}
+
+function waitBehind(
+  database: TerminalDatabase,
+  blocker: number,
+  sql: RegExp,
+  deadline = performance.now() + 2_500,
+): Promise<number> {
   return database.withFreshObserver(async (observer) => {
     const observerPid = await backendPid(observer);
-    const deadline = performance.now() + 2_500;
-    do {
+    while (performance.now() < deadline) {
       const waiting = await observer.manager.query<BlockingEdge[]>(
         `SELECT pid, query FROM pg_stat_activity
           WHERE datname = current_database() AND wait_event_type = 'Lock'
@@ -628,7 +652,7 @@ function waitBehind(database: TerminalDatabase, blocker: number, sql: RegExp): P
         [blocker],
       );
       const edge = waiting.find(({ query }) => sql.test(query));
-      if (edge !== undefined) {
+      if (edge !== undefined && performance.now() < deadline) {
         expect(new Set([edge.pid, blocker, observerPid]).size).toBe(3);
         process.stdout.write(
           `BDF-001 lock ${sql} waiter=${edge.pid} blocker=${blocker} observer=${observerPid}\n`,
@@ -636,7 +660,7 @@ function waitBehind(database: TerminalDatabase, blocker: number, sql: RegExp): P
         return edge.pid;
       }
       await delay(20);
-    } while (performance.now() < deadline);
+    }
     throw new Error(`No distinct session reached ${sql} behind PID ${blocker}.`);
   });
 }

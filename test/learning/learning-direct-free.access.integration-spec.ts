@@ -199,7 +199,8 @@ describe('BDF-001 access after direct-free acquisition', () => {
     const newerTarget = await createAcquisition(learner, edition, randomUUID());
     expect(newerTarget).not.toBe(target);
     expect(await expectCurriculum(learner, target, original, minor)).toEqual(effective);
-    await expectCurriculum(learner, newerTarget, edition, edition);
+    const newerLessons = await expectCurriculum(learner, newerTarget, edition, edition);
+    expect(newerLessons).toMatchObject([{ stableLessonId: original.lessonId, completedAt: null }]);
     await expectProgress(learner, target, original.lessonId, completedAt);
     await expectProgress(learner, newerTarget, edition.lessonId, null);
     await expect(readProgress(learner.id)).resolves.toEqual(originalProgress);
@@ -284,6 +285,13 @@ describe('BDF-001 access after direct-free acquisition', () => {
     expect(stillRevoked.body.code).toBe('direct_free_acquisition_revoked');
     await withIdentity(client.get(curriculumPath(target)), learner).expect(404);
 
+    // Pin the page order independently of clock precision or adjustments during the test.
+    const newUpdatedAt = new Date(clock.revoked_at.getTime() + 1).toISOString();
+    await database.source.query(
+      `UPDATE ${database.schema}.learning_enrollments
+       SET updated_at = $2 WHERE enrollment_id = $1 AND learner_id = $3`,
+      [newTarget, newUpdatedAt, learner.id],
+    );
     const first = await withIdentity(
       client.get(`${LEARNING_HISTORY}?page=1&limit=1`),
       learner,
@@ -292,7 +300,9 @@ describe('BDF-001 access after direct-free acquisition', () => {
       client.get(`${LEARNING_HISTORY}?page=2&limit=1`),
       learner,
     ).expect(200);
-    expect(first.body.data).toEqual([historyItem(newTarget, edition, 'AVAILABLE')]);
+    expect(first.body.data).toEqual([
+      { ...historyItem(newTarget, edition, 'AVAILABLE'), updatedAt: newUpdatedAt },
+    ]);
     expect(second.body.data).toEqual([
       { ...historyItem(target, edition, 'REVOKED'), updatedAt: revokedAt },
     ]);

@@ -50,7 +50,12 @@ export function ApiAcquireDirectFreeCourse(): MethodDecorator {
     }),
     ApiCreatedResponse({ ...success, description: 'A free Enrollment was created.' }),
     ApiOkResponse({ ...success, description: 'An existing Enrollment was used or replayed.' }),
-    ApiBadRequestResponse(problem('The request is invalid. Code REQUEST_INVALID.')),
+    ApiBadRequestResponse(
+      problem(
+        'Invalid requests that reach this route return REQUEST_INVALID with the no-store Cache-Control directive. ' +
+          'Malformed JSON syntax follows the application JSON parser’s problem response path.',
+      ),
+    ),
     ApiUnauthorizedResponse(
       problem('An active session is required. Code AUTHENTICATION_REQUIRED.'),
     ),

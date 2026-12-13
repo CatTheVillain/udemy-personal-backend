@@ -186,6 +186,23 @@ describe('BDF-001 direct-free mounted HTTP', () => {
       withIdentity(client.post(DIRECT_FREE_PATH), learner)
         .set('X-Request-Id', requestId)
         .type('application/json');
+    // The malformed body reaches the application parser with otherwise valid admission inputs.
+    const malformed = await post()
+      .set('Idempotency-Key', key)
+      .send(`{"courseId":"${courseId}"`)
+      .expect(400)
+      .expect('Content-Type', /application\/problem\+json/u);
+    expect(malformed.headers['x-request-id']).toBe(requestId);
+    expect(malformed.body).toEqual({
+      type: 'about:blank',
+      title: 'Bad Request',
+      status: 400,
+      detail: 'The request is invalid.',
+      code: 'REQUEST_INVALID',
+      requestId,
+    });
+    await expect(observeDirectFreeRows(database, learner.id)).resolves.toEqual([[], []]);
+
     const invalid = [
       post().send(body),
       post()
@@ -327,6 +344,7 @@ describe('BDF-001 direct-free mounted HTTP', () => {
     ).toEqual(expect.arrayContaining(['origin', 'x-csrf-token', 'idempotency-key']));
     expect(headers).toEqual(
       expect.arrayContaining([
+        expect.objectContaining({ name: 'Origin', in: 'header', required: true }),
         expect.objectContaining({
           name: expect.stringMatching(/^idempotency-key$/iu),
           required: true,
@@ -348,12 +366,18 @@ describe('BDF-001 direct-free mounted HTTP', () => {
     const success = expect.objectContaining({
       content: {
         'application/json': {
-          schema: { $ref: expect.stringMatching(/^#\/components\/schemas\/\w+$/u) },
+          schema: { $ref: '#/components/schemas/AcquireDirectFreeCourseApiResponseDto' },
         },
       },
     });
     expect(operation?.responses['200']).toEqual(success);
     expect(operation?.responses['201']).toEqual(success);
+    expect(document.components?.schemas?.AcquireDirectFreeCourseApiResponseDto).toMatchObject({
+      properties: {
+        data: { $ref: '#/components/schemas/AcquireDirectFreeCourseResponseDto' },
+      },
+      required: ['data'],
+    });
     for (const status of ['400', '401', '403', '404', '409', '500', '503']) {
       expect(operation?.responses[status]).toMatchObject({
         content: {
