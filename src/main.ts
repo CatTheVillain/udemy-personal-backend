@@ -8,6 +8,7 @@ import pino from 'pino';
 import { pinoHttp } from 'pino-http';
 
 import { AppModule } from './app.module';
+import { CatalogMediaBindingPreparationWorker } from './modules/catalog/infrastructure/jobs/catalog-media-binding-preparation-worker';
 import { CommerceBackgroundWorker } from './modules/commerce/infrastructure/jobs/commerce-background-worker';
 import { configureCommerceCommandJsonBodyParsing } from './modules/commerce/presentation/http/commerce-command-json-body-parsing';
 import { configureMediaSourceBodyParsing } from './modules/media/presentation/http/catalog-media-source-body-parsing';
@@ -84,6 +85,7 @@ export async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
   await app.listen(config.port);
   app.get(CommerceBackgroundWorker).start();
+  app.get(CatalogMediaBindingPreparationWorker).start();
 }
 
 if (require.main === module) {

@@ -5,6 +5,8 @@ import type {
   CatalogMediaBindingCapturePort,
   CatalogMediaBindingReadPort,
 } from '../../application/interfaces/catalog-media-binding.ports';
+import { CatalogMediaBindingLockedFacts } from '../../application/services/catalog-media-binding-locked-facts';
+import { CatalogMediaBindingPreparationApplicationService } from '../../application/services/catalog-media-binding-preparation.service';
 import { CatalogMediaBindingSealApplicationService } from '../../application/services/catalog-media-binding-seal.service';
 import { CatalogMediaBindingLockedRevisionBridgeProvider } from './catalog-media-binding-locked-revision-bridge.provider';
 import { CatalogMediaBindingMapper } from './mappers/catalog-media-binding.mapper';
@@ -41,16 +43,20 @@ export class CmbMediaReadExportUnavailableError extends Error {
   }
 }
 
+interface CatalogMediaBindingScopedComponents {
+  readonly mapper: CatalogMediaBindingMapper;
+  readonly source: TypeOrmCatalogMediaBindingSourceRepository;
+  readonly bindings: TypeOrmCatalogMediaBindingRepository;
+  readonly seals: TypeOrmCatalogMediaBindingSealRepository;
+  readonly seal: TypeOrmCatalogMediaBindingSealPort;
+  readonly provider: CatalogMediaBindingLockedRevisionBridgeProvider;
+}
+
 /** Binds Catalog's capture and read capabilities to the caller's active manager. */
 export class TypeOrmCatalogMediaBindingFactory {
   public static withManager(manager: EntityManager): CatalogMediaBindingScopedPorts {
-    if (!hasActiveCatalogMediaBindingTransaction(manager)) {
-      throw new CatalogMediaBindingUnavailableError('LOCK_FAILURE');
-    }
-    const mapper = new CatalogMediaBindingMapper();
-    const source = new TypeOrmCatalogMediaBindingSourceRepository(manager);
-    const bindings = new TypeOrmCatalogMediaBindingRepository(manager);
-    const seals = new TypeOrmCatalogMediaBindingSealRepository(manager);
+    const { mapper, source, bindings, seals, seal, provider } =
+      TypeOrmCatalogMediaBindingFactory.bind(manager);
     const snapshot = new TypeOrmCatalogMediaBindingSnapshotPort(
       manager,
       source,
@@ -58,8 +64,6 @@ export class TypeOrmCatalogMediaBindingFactory {
       seals,
       mapper,
     );
-    const seal = new TypeOrmCatalogMediaBindingSealPort(manager, bindings, seals, mapper);
-    const provider = new CatalogMediaBindingLockedRevisionBridgeProvider(manager);
     const capture = new CatalogMediaBindingSealApplicationService(snapshot, seal, mapper, provider);
     const read = new TypeOrmCatalogMediaBindingReadPort(manager, bindings, mapper);
 
@@ -67,6 +71,39 @@ export class TypeOrmCatalogMediaBindingFactory {
       sealService: { sealForAcquisition: (input) => capture.sealForAcquisition(input) },
       readPort: { resolve: (input) => read.resolve(input) },
     };
+  }
+
+  /** Call only while the preparation transaction retains its Course and receipt row locks. */
+  public static forPreparation(
+    manager: EntityManager,
+  ): CatalogMediaBindingPreparationApplicationService {
+    const { mapper, source, bindings, seals, seal, provider } =
+      TypeOrmCatalogMediaBindingFactory.bind(manager);
+    return new CatalogMediaBindingPreparationApplicationService(
+      {
+        lockPreparationContext: async (identity) => {
+          const authored = await source.lockDescribeForPreparation(identity);
+          const rows = await bindings.lockBindings(authored.catalogSnapshotId);
+          const existingSeal = await seals.lockSeal(authored.catalogSnapshotId);
+          return mapper.mapPreparationContext(authored, rows, existingSeal);
+        },
+      },
+      seal,
+      new CatalogMediaBindingLockedFacts(mapper, provider),
+    );
+  }
+
+  private static bind(manager: EntityManager): CatalogMediaBindingScopedComponents {
+    if (!hasActiveCatalogMediaBindingTransaction(manager)) {
+      throw new CatalogMediaBindingUnavailableError('LOCK_FAILURE');
+    }
+    const mapper = new CatalogMediaBindingMapper();
+    const source = new TypeOrmCatalogMediaBindingSourceRepository(manager);
+    const bindings = new TypeOrmCatalogMediaBindingRepository(manager);
+    const seals = new TypeOrmCatalogMediaBindingSealRepository(manager);
+    const seal = new TypeOrmCatalogMediaBindingSealPort(manager, bindings, seals, mapper);
+    const provider = new CatalogMediaBindingLockedRevisionBridgeProvider(manager);
+    return { mapper, source, bindings, seals, seal, provider };
   }
 
   /** Exposes only the exact read operation within this caller transaction. */

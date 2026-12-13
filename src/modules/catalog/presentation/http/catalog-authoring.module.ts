@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
+import pino from 'pino';
 import { DataSource } from 'typeorm';
 
+import { createPinoHttpOptions } from '#shared/logging/pino-http-options';
 import type { Nullable } from '#shared/types/absence.types';
 
 import { CatalogAuthoringService } from '../../application/services/catalog-authoring.service';
@@ -20,6 +22,8 @@ import {
 } from '../../application/interfaces/immutable-content-provenance.port';
 import { AcquiredRevisionMinorResolver } from '../../application/services/acquired-revision-minor-resolver';
 import { IdentityAuthModule } from '../../../identity/presentation/http/identity-auth.module';
+import { CatalogMediaBindingPreparationWorker } from '../../infrastructure/jobs/catalog-media-binding-preparation-worker';
+import { TypeOrmCatalogMediaBindingPreparationAdapter } from '../../infrastructure/persistence/typeorm-catalog-media-binding-preparation.adapter';
 import { TypeOrmCatalogTransactionAdapter } from '../../infrastructure/persistence/typeorm-catalog-transaction.adapter';
 import { TypeOrmPublicCatalogRepository } from '../../infrastructure/persistence/repositories/typeorm-public-catalog.repository';
 import { TypeOrmEffectiveMinorRevisionRepository } from '../../infrastructure/persistence/repositories/typeorm-effective-minor-revision.repository';
@@ -63,6 +67,15 @@ const CATALOG_IMMUTABLE_LESSON_READ_SCOPED_PORTS = Symbol('CatalogImmutableLesso
     CatalogMediaSourcesController,
   ],
   providers: [
+    {
+      provide: CatalogMediaBindingPreparationWorker,
+      useFactory: (dataSource: DataSource): CatalogMediaBindingPreparationWorker =>
+        new CatalogMediaBindingPreparationWorker({
+          preparation: new TypeOrmCatalogMediaBindingPreparationAdapter(dataSource),
+          logger: pino(createPinoHttpOptions()),
+        }),
+      inject: [DataSource],
+    },
     CatalogAuthoringService,
     CatalogPublicReadService,
     CatalogAuthorReadService,
@@ -128,6 +141,10 @@ const CATALOG_IMMUTABLE_LESSON_READ_SCOPED_PORTS = Symbol('CatalogImmutableLesso
       inject: [CATALOG_IMMUTABLE_LESSON_READ_SCOPED_PORTS],
     },
   ],
-  exports: [STABLE_LESSON_MEMBERSHIP_PORT, IMMUTABLE_CONTENT_PROVENANCE_PORT],
+  exports: [
+    CatalogMediaBindingPreparationWorker,
+    STABLE_LESSON_MEMBERSHIP_PORT,
+    IMMUTABLE_CONTENT_PROVENANCE_PORT,
+  ],
 })
 export class CatalogAuthoringModule {}

@@ -21,6 +21,7 @@ import {
   publishLaterFixture,
   releaseLearningRunner,
   startLearningDatabase,
+  startLearningDatabaseAtDirectFreeMigration,
   type LearningDatabase,
 } from './learning.fixture';
 
@@ -30,7 +31,7 @@ const COMPLETION_FK = 'fk_learning_enrollment_df_created_request';
 
 describe('Learning Direct Free PostgreSQL migration', () => {
   it('DF-AC-02/05: down and re-upgrade preserve preexisting paid-only rows and constraints', async () => {
-    const database = await startLearningDatabase();
+    const database = await startLearningDatabaseAtDirectFreeMigration();
     const { source, schema } = database;
     try {
       await expectLatestMigration(database);
@@ -360,7 +361,7 @@ describe('Learning Direct Free history-preserving down', () => {
   it.each(['paid result only', 'revoked free history only'])(
     'DF-AC-02/05: populated down rejects and preserves %s',
     async (history) => {
-      const database = await startLearningDatabase();
+      const database = await startLearningDatabaseAtDirectFreeMigration();
       const { source, schema } = database;
       try {
         await expectLatestMigration(database);

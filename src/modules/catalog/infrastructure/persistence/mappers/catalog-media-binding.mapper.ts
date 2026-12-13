@@ -1,4 +1,5 @@
 import type { MediaCatalogBindingBatchRequest } from '../../../../media/application/contracts/media-catalog-binding.contracts';
+import type { CatalogMediaBindingPreparationLockedContext } from '../../../application/contracts/catalog-media-binding-preparation.contracts';
 import type { MediaContentKind } from '../../../../media/application/contracts/media-source.contracts';
 import {
   CatalogMediaBindingInvariantError,
@@ -75,6 +76,32 @@ export class CatalogMediaBindingMapper implements CatalogMediaBindingObservation
       remaining.delete(row.stableLessonId);
     }
     return { context, isSealed: true };
+  }
+
+  public mapPreparationContext(
+    source: CatalogMediaBindingSource,
+    bindings: readonly CatalogMediaBindingEntity[],
+    seal: Nullable<CatalogMediaBindingSealEntity>,
+  ): CatalogMediaBindingPreparationLockedContext {
+    const { context } = this.mapSealContext(source, bindings, seal);
+    return {
+      context,
+      members: source.lessons.map(({ stableLessonId, contentProvenanceId, mediaSourceKind }) => ({
+        stableLessonId,
+        contentProvenanceId,
+        mediaSourceKind,
+      })),
+      existing:
+        seal === null
+          ? null
+          : {
+              seal,
+              bindings: bindings.map((row) => ({
+                ...row,
+                lessonContentVersion: Number(row.lessonContentVersion),
+              })),
+            },
+    };
   }
 
   public mapRequest(context: CatalogMediaBindingSealContext): MediaCatalogBindingBatchRequest {
