@@ -284,9 +284,11 @@ export async function readEffects(
     `SELECT
       (SELECT count(*)::int FROM ${schema}.commerce_orders) AS orders,
       (SELECT count(*)::int FROM ${schema}.commerce_order_items) AS order_items,
+      (SELECT count(*)::int FROM ${schema}.learning_direct_free_acquisition_requests) AS direct_free_acquisition_requests,
       (SELECT count(*)::int FROM information_schema.tables WHERE table_schema = $1
          AND table_name ~ '(enrollment|acquisition)'
-         AND table_name <> 'learning_enrollments') AS unexpected_acquisition_or_enrollment_tables`,
+         AND table_name NOT IN ('learning_enrollments', 'learning_direct_free_acquisition_requests')
+      ) AS unexpected_acquisition_or_enrollment_tables`,
     [schema.slice(1, -1)],
   );
   return { bindings, seals, caller, foreign };

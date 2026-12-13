@@ -1,4 +1,8 @@
 import { CapturedAcquisitionPersistenceUnavailableError } from '../../../application/contracts/captured-acquisition.contracts';
+import type {
+  CreateDirectFreeEnrollmentInput,
+  DirectFreeEnrollmentTarget,
+} from '../../../application/contracts/direct-free-acquisition.contracts';
 import type { LockedActorEnrollment } from '../../../application/contracts/enrollment.contracts';
 import type {
   LockedReviewEnrollment,
@@ -9,7 +13,42 @@ import type { Enrollment } from '../../../domain/enrollment';
 import { EnrollmentEntity } from '../entities/enrollment.entity';
 
 export class EnrollmentPersistenceMapper {
-  public toDomain(row: EnrollmentEntity): Enrollment {
+  public toDirectFreeRow(input: CreateDirectFreeEnrollmentInput): EnrollmentEntity {
+    const row = new EnrollmentEntity();
+    row.learnerId = input.learnerId;
+    row.courseId = input.courseId;
+    row.acquiredCourseRevisionId = input.acquiredCourseRevisionId;
+    row.directFreeOriginKey = input.idempotencyKey;
+    row.capturedOrderId = null;
+    row.capturedAttemptReservationId = null;
+    row.capturedAt = null;
+    row.status = 'ACTIVE';
+    row.revocationSourceOrderId = null;
+    row.revocationSourceEventId = null;
+    row.revokedAt = null;
+    return row;
+  }
+
+  public toDirectFreeTarget(row: EnrollmentEntity): DirectFreeEnrollmentTarget {
+    return {
+      learnerId: row.learnerId,
+      courseId: row.courseId,
+      acquiredCourseRevisionId: row.acquiredCourseRevisionId,
+      enrollmentId: row.enrollmentId,
+      status: row.status,
+      directFreeOriginKey: row.directFreeOriginKey,
+    };
+  }
+
+  public toPaidDomain(row: EnrollmentEntity): Enrollment {
+    if (
+      row.directFreeOriginKey !== null ||
+      row.capturedOrderId === null ||
+      row.capturedAttemptReservationId === null ||
+      row.capturedAt === null
+    ) {
+      throw new CapturedAcquisitionPersistenceUnavailableError();
+    }
     try {
       return {
         enrollmentId: row.enrollmentId,
@@ -31,7 +70,7 @@ export class EnrollmentPersistenceMapper {
     }
   }
 
-  public toRow(enrollment: Enrollment): EnrollmentEntity {
+  public toPaidRow(enrollment: Enrollment): EnrollmentEntity {
     const row = new EnrollmentEntity();
     row.enrollmentId = enrollment.enrollmentId;
     row.acquisitionId = enrollment.acquisitionId;
@@ -41,6 +80,7 @@ export class EnrollmentPersistenceMapper {
     row.capturedOrderId = enrollment.capturedOrderId;
     row.capturedAttemptReservationId = enrollment.capturedAttemptReservationId;
     row.capturedAt = new Date(enrollment.capturedAt);
+    row.directFreeOriginKey = null;
     row.status = enrollment.status;
     row.revocationSourceOrderId = enrollment.revocationSourceOrderId;
     row.revocationSourceEventId = enrollment.revocationSourceEventId;

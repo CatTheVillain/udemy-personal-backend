@@ -38,7 +38,14 @@ const NO_EFFECTS = {
   bindings: [],
   seals: [],
   caller: [],
-  foreign: [{ orders: 0, order_items: 0, unexpected_acquisition_or_enrollment_tables: 0 }],
+  foreign: [
+    {
+      orders: 0,
+      order_items: 0,
+      direct_free_acquisition_requests: 0,
+      unexpected_acquisition_or_enrollment_tables: 0,
+    },
+  ],
 };
 
 describe('Catalog immutable Media binding seal', () => {

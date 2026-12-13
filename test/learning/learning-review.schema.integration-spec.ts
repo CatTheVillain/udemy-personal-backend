@@ -1,9 +1,14 @@
 import { randomUUID } from 'node:crypto';
 
 import type { INestApplication } from '@nestjs/common';
+import { MigrationExecutor } from 'typeorm';
 
 import { AppModule } from '../../src/app.module';
 import { configureApplication } from '../../src/main';
+import {
+  DIRECT_FREE_MIGRATION_TIMESTAMP,
+  DIRECT_FREE_REQUEST_TABLE,
+} from './learning-direct-free.schema.fixture';
 import {
   authenticateLearningActor,
   captureFor,
@@ -52,6 +57,20 @@ describe('Private learner review PostgreSQL schema', () => {
     const enrollmentTable = `${schema}.learning_enrollments`;
     const course = await publishInitialFixture(source, []);
     const learnerId = await insertIdentity(source.manager, schema);
+    // Recreate the historical review migration's window after checking its successor is empty.
+    await expect(
+      source.query(`SELECT timestamp FROM ${schema}.migrations ORDER BY id DESC LIMIT 1`),
+    ).resolves.toEqual([{ timestamp: String(DIRECT_FREE_MIGRATION_TIMESTAMP) }]);
+    await expect(
+      source.query(`SELECT count(*)::int AS count FROM ${schema}.${DIRECT_FREE_REQUEST_TABLE}`),
+    ).resolves.toEqual([{ count: 0 }]);
+    await expect(
+      source.query(
+        `SELECT count(*)::int AS count FROM ${enrollmentTable} WHERE direct_free_origin_key IS NOT NULL`,
+      ),
+    ).resolves.toEqual([{ count: 0 }]);
+    await source.undoLastMigration();
+
     const migrations: readonly AppliedMigration[] = await source.query(
       `SELECT timestamp FROM ${schema}.migrations ORDER BY id DESC LIMIT 1`,
     );
@@ -73,9 +92,16 @@ describe('Private learner review PostgreSQL schema', () => {
     await expect(
       source.query('SELECT to_regclass($1) IS NOT NULL AS enrollment', [enrollmentTable]),
     ).resolves.toEqual([{ enrollment: true }]);
-    await expect(source.runMigrations()).resolves.toEqual([
-      expect.objectContaining({ timestamp: REVIEW_MIGRATION_TIMESTAMP }),
-    ]);
+    const pending = await new MigrationExecutor(source).getPendingMigrations();
+    const review = pending.find((migration) => migration.timestamp === REVIEW_MIGRATION_TIMESTAMP);
+    if (review === undefined)
+      throw new Error('Expected the historical review migration to be pending.');
+    await source.transaction(async (manager) => {
+      const executor = new MigrationExecutor(source, manager.queryRunner);
+      await expect(executor.executeMigration(review)).resolves.toEqual(
+        expect.objectContaining({ timestamp: REVIEW_MIGRATION_TIMESTAMP }),
+      );
+    });
 
     const insert = `INSERT INTO ${reviewTable}
        (id, course_id, learner_id, rating, body, created_at, updated_at)
@@ -123,6 +149,10 @@ describe('Private learner review PostgreSQL schema', () => {
     await expect(
       source.query(`SELECT timestamp FROM ${schema}.migrations ORDER BY id DESC LIMIT 1`),
     ).resolves.toEqual(migrations);
+    // Restore the current schema for the mounted application cases that share this database.
+    await expect(source.runMigrations()).resolves.toEqual([
+      expect.objectContaining({ timestamp: DIRECT_FREE_MIGRATION_TIMESTAMP }),
+    ]);
   });
 
   it('LR-AC-02/04/06: competing combined PUTs keep one entire submission and one identity', async () => {
