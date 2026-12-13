@@ -95,6 +95,18 @@ interface DeferredSignal {
   release(): void;
 }
 
+interface PreparationCourseQueryBarrier {
+  readonly reached: DeferredSignal;
+  readonly lockTimeout: unknown;
+  readonly databaseError: unknown;
+  release(): void;
+  restore(): void;
+}
+
+interface LockTimeoutRow {
+  readonly lock_timeout: string;
+}
+
 type FixtureCapability = 'instructor' | 'content_moderator';
 type FixtureMediaKind = 'TEXT' | 'VIDEO';
 
@@ -502,35 +514,50 @@ describe('Catalog standalone P7 preparation', () => {
         );
         if (hint === undefined)
           throw new Error('Expected materialization under a held Course lock.');
-        const transaction = adapter.attempt(hint);
         const publicRequest = Promise.resolve(acquire).then(
           () => ({ ok: true }),
           (error: unknown) => ({ ok: false, error }),
         );
-        let failure: Awaited<typeof transaction>;
         try {
-          await expect(waitForBlockedCourse(observer, holderPid, 2)).resolves.toHaveLength(2);
-          // A receipt-first contender would block this NOWAIT lock while waiting for Course.
-          await observer.transaction(async (manager) => {
-            await manager.query(
-              `SELECT state FROM ${schema}.${RECEIPTS}
-               WHERE catalog_snapshot_id = $1 FOR UPDATE NOWAIT`,
-              [revision],
-            );
-          });
-          failure = await transaction;
-          expect(failure).toMatchObject({ kind: 'FAILED', outcome: 'UNAVAILABLE' });
-          expect(await readReceipt(observer, schema, revision)).toMatchObject({
-            state: 'PENDING',
-            attempts: 0,
-          });
+          await expect(waitForBlockedCourse(observer, holderPid)).resolves.toHaveLength(1);
+          const courseQuery = pausePreparationCourseQuery(observer, later.courseId);
+          const transaction = adapter.attempt(hint);
+          try {
+            await waitForSignal(courseQuery.reached);
+            // A receipt-first contender already owns the row at this pre-query barrier.
+            await observer.transaction(async (manager) => {
+              await expect(
+                manager.query(
+                  `SELECT state FROM ${schema}.${RECEIPTS}
+                   WHERE catalog_snapshot_id = $1 FOR UPDATE NOWAIT`,
+                  [revision],
+                ),
+              ).resolves.toEqual([{ state: 'PENDING' }]);
+            });
+
+            courseQuery.release();
+            const failure = await transaction;
+            expect(courseQuery.lockTimeout).toBe('250ms');
+            expect(courseQuery.databaseError).toMatchObject({ driverError: { code: '55P03' } });
+            expect(failure).toMatchObject({ kind: 'FAILED', outcome: 'UNAVAILABLE' });
+            expect(await readReceipt(observer, schema, revision)).toMatchObject({
+              state: 'PENDING',
+              attempts: 0,
+            });
+            return { failure, hint };
+          } finally {
+            courseQuery.release();
+            try {
+              await transaction;
+            } finally {
+              courseQuery.restore();
+            }
+          }
         } finally {
           await holder.rollbackTransaction();
-          await transaction;
           const response = await publicRequest;
           if ('error' in response) throw response.error;
         }
-        return { failure, hint };
       } finally {
         if (holder.isTransactionActive) await holder.rollbackTransaction();
         await holder.release();
@@ -1055,6 +1082,49 @@ describe('Catalog standalone P7 preparation', () => {
       `);
     }
   });
+
+  it('bounds a receipted raw discovery window before exposing the eligible tail', async () => {
+    const adapter = new TypeOrmCatalogMediaBindingPreparationAdapter(observer);
+    const previous = await adapter.findDiscoveryUpperBound();
+    const prefix: string[] = [];
+    for (let batch = 0; batch < 8; batch++) {
+      const targets = await Promise.all(
+        Array.from({ length: 16 }, async () =>
+          insertLaterPublication(
+            binding,
+            await insertBindingCourse(binding, [newBindingLesson(null)]),
+          ),
+        ),
+      );
+      prefix.push(...targets.map(({ catalogSnapshotId }) => catalogSnapshotId));
+    }
+    const receipts: IdentifierRow[] = await observer.query(
+      `INSERT INTO ${schema}.${RECEIPTS} (catalog_snapshot_id, course_id, publication_history_id)
+       SELECT published_revision_id, course_id, id FROM ${schema}.catalog_course_publication_history
+       WHERE published_revision_id = ANY($1::uuid[]) AND transition_kind = 'LATER_PUBLICATION'
+       RETURNING catalog_snapshot_id AS id`,
+      [prefix],
+    );
+    expect(receipts.map(({ id }) => id).sort()).toEqual([...prefix].sort());
+    const prefixEnd = await adapter.findDiscoveryUpperBound();
+    if (prefixEnd === null) throw new Error('Expected a committed raw history ceiling.');
+
+    const tail = await insertLaterPublication(
+      binding,
+      await insertBindingCourse(binding, [newBindingLesson(null)]),
+    );
+    const through = await adapter.findDiscoveryUpperBound();
+    if (through === null) throw new Error('Expected a committed eligible tail.');
+    expect(through).not.toEqual(prefixEnd);
+
+    const first = await adapter.scanUnreceipted(previous, through);
+    expect(first).toEqual({ hints: [], next: prefixEnd });
+    const second = await adapter.scanUnreceipted(first.next, through);
+    expect(second).toEqual({
+      hints: [{ catalogSnapshotId: tail.catalogSnapshotId, courseId: tail.courseId, ...through }],
+      next: null,
+    });
+  });
 });
 
 async function materializeTestReceipt(
@@ -1108,11 +1178,7 @@ async function waitForSignal(signal: DeferredSignal, timeout = 5_000): Promise<v
   }
 }
 
-async function waitForBlockedCourse(
-  source: DataSource,
-  blocker: number,
-  expected: number,
-): Promise<BlockingRow[]> {
+async function waitForBlockedCourse(source: DataSource, blocker: number): Promise<BlockingRow[]> {
   const deadline = Date.now() + 2_000;
   while (Date.now() < deadline) {
     const rows: BlockingRow[] = await source.query(
@@ -1128,12 +1194,55 @@ async function waitForBlockedCourse(
        WHERE activity.pid <> $1 AND activity.query LIKE '%catalog_courses%'`,
       [blocker],
     );
-    if (rows.length === expected) return rows;
+    if (rows.length === 1) return rows;
     await delay(10);
   }
-  throw new Error(
-    'PostgreSQL did not observe preparation and acquisition waiting on the same Course.',
-  );
+  throw new Error('PostgreSQL did not observe direct-free acquisition waiting on the held Course.');
+}
+
+function pausePreparationCourseQuery(
+  source: DataSource,
+  courseId: string,
+): PreparationCourseQueryBarrier {
+  const reached = deferredSignal();
+  const forward = deferredSignal();
+  const create = source.createQueryRunner.bind(source);
+  let lockTimeout: unknown;
+  let databaseError: unknown;
+  const factory = jest.spyOn(source, 'createQueryRunner').mockImplementationOnce((mode) => {
+    const runner = create(mode);
+    const query = runner.query.bind(runner);
+    jest.spyOn(runner, 'query').mockImplementation(async (...args) => {
+      if (
+        !/\bcatalog_courses\b[\s\S]*\bFOR UPDATE\b/iu.test(args[0]) ||
+        !args[1]?.includes(courseId)
+      ) {
+        return query(...args);
+      }
+      const settings: LockTimeoutRow[] = await query('SHOW lock_timeout');
+      lockTimeout = settings[0]?.lock_timeout;
+      reached.release();
+      await forward.ready;
+      try {
+        return await query(...args);
+      } catch (error) {
+        databaseError = error;
+        throw error;
+      }
+    });
+    return runner;
+  });
+  return {
+    reached,
+    release: () => forward.release(),
+    restore: () => factory.mockRestore(),
+    get lockTimeout(): unknown {
+      return lockTimeout;
+    },
+    get databaseError(): unknown {
+      return databaseError;
+    },
+  };
 }
 
 async function startRealWorkers(app: INestApplication): Promise<void> {

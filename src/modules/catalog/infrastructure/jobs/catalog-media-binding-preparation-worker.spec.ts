@@ -48,8 +48,8 @@ describe('CatalogMediaBindingPreparationWorker', () => {
   beforeEach(() => {
     jest.useFakeTimers();
     preparation = {
-      findUnreceiptedUpperBound: jest.fn().mockResolvedValue(discoveryUpper),
-      findUnreceipted: jest.fn().mockResolvedValue([]),
+      findDiscoveryUpperBound: jest.fn().mockResolvedValue(discoveryUpper),
+      scanUnreceipted: jest.fn().mockResolvedValue({ hints: [], next: null }),
       materialize: jest.fn().mockResolvedValue(undefined),
       findDueUpperBound: jest.fn().mockResolvedValue(dueUpper),
       findDue: jest.fn().mockResolvedValue([]),
@@ -71,10 +71,13 @@ describe('CatalogMediaBindingPreparationWorker', () => {
 
   it('starts only on request, unrefs its timer and drains a single in-flight operation', async () => {
     const held = holdMaterialization();
-    preparation.findUnreceipted.mockResolvedValue([firstHistory, secondHistory]);
+    preparation.scanUnreceipted.mockResolvedValue({
+      hints: [firstHistory, secondHistory],
+      next: null,
+    });
     preparation.materialize.mockReturnValueOnce(held.result);
     await jest.advanceTimersByTimeAsync(1_000);
-    expect(preparation.findUnreceipted).not.toHaveBeenCalled();
+    expect(preparation.scanUnreceipted).not.toHaveBeenCalled();
 
     const schedule = jest.spyOn(global, 'setTimeout');
     worker.start();
@@ -94,7 +97,7 @@ describe('CatalogMediaBindingPreparationWorker', () => {
     let stopped = false;
     try {
       await jest.advanceTimersByTimeAsync(5_000);
-      expect(preparation.findUnreceipted).toHaveBeenCalledTimes(1);
+      expect(preparation.scanUnreceipted).toHaveBeenCalledTimes(1);
       expect(preparation.materialize).toHaveBeenCalledTimes(1);
       const closing = worker.onModuleDestroy().then(() => {
         stopped = true;
@@ -109,13 +112,16 @@ describe('CatalogMediaBindingPreparationWorker', () => {
     expect(stopped).toBe(true);
     worker.start();
     await jest.advanceTimersByTimeAsync(5_000);
-    expect(preparation.findUnreceipted).toHaveBeenCalledTimes(1);
+    expect(preparation.scanUnreceipted).toHaveBeenCalledTimes(1);
     expect(preparation.materialize).toHaveBeenCalledTimes(1);
     expect(preparation.findDue).not.toHaveBeenCalled();
   });
 
   it('continues past a failed insert and stale hint, then wraps after short pages', async () => {
-    preparation.findUnreceipted.mockResolvedValueOnce([firstHistory, secondHistory]);
+    preparation.scanUnreceipted.mockResolvedValueOnce({
+      hints: [firstHistory, secondHistory],
+      next: null,
+    });
     preparation.materialize.mockRejectedValueOnce(new Error('private SQL'));
     preparation.findDue.mockResolvedValueOnce([first, second]).mockResolvedValueOnce([]);
     preparation.attempt.mockResolvedValueOnce({ kind: 'SKIPPED' });
@@ -134,13 +140,13 @@ describe('CatalogMediaBindingPreparationWorker', () => {
       observed: second,
       outcome: 'NOT_READY',
     });
-    expect(preparation.findUnreceipted.mock.calls).toEqual(
+    expect(preparation.scanUnreceipted.mock.calls).toEqual(
       Array.from({ length: 3 }, () => [null, discoveryUpper]),
     );
     expect(preparation.findDue.mock.calls).toEqual(
       Array.from({ length: 3 }, () => [null, dueUpper]),
     );
-    expect(preparation.findUnreceiptedUpperBound).toHaveBeenCalledTimes(3);
+    expect(preparation.findDiscoveryUpperBound).toHaveBeenCalledTimes(3);
     expect(preparation.findDueUpperBound).toHaveBeenCalledTimes(3);
     expect(logError.mock.calls).toEqual([
       ['Catalog Media preparation receipt materialization failed.'],
@@ -148,8 +154,28 @@ describe('CatalogMediaBindingPreparationWorker', () => {
     ]);
   });
 
+  it('advances discovery through a window with no eligible hints and wraps at exhaustion', async () => {
+    const next = {
+      publicationHistoryId: firstHistory.publicationHistoryId,
+      publishedAt: firstHistory.publishedAt,
+    };
+    preparation.scanUnreceipted
+      .mockResolvedValueOnce({ hints: [], next })
+      .mockResolvedValueOnce({ hints: [secondHistory], next: null });
+
+    worker.start();
+    await jest.advanceTimersByTimeAsync(3_000);
+    expect(preparation.scanUnreceipted.mock.calls).toEqual([
+      [null, discoveryUpper],
+      [next, discoveryUpper],
+      [null, discoveryUpper],
+    ]);
+    expect(preparation.findDiscoveryUpperBound).toHaveBeenCalledTimes(2);
+    expect(preparation.materialize.mock.calls).toEqual([[secondHistory]]);
+  });
+
   it('keeps the continuation across a due read failure and reads due when discovery fails', async () => {
-    preparation.findUnreceipted.mockRejectedValueOnce(new Error('private discovery'));
+    preparation.scanUnreceipted.mockRejectedValueOnce(new Error('private discovery'));
     const fullPage = Array.from(
       { length: CATALOG_MEDIA_BINDING_PREPARATION_DUE_LIMIT - 1 },
       (_, index) => ({ ...first, catalogSnapshotId: String(index).padStart(2, '0') }),

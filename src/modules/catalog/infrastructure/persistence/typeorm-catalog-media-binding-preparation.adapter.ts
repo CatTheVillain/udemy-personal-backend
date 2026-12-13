@@ -7,6 +7,7 @@ import type {
   CatalogMediaBindingPreparationCursor,
   CatalogMediaBindingPreparationDiscoveryCursor,
   CatalogMediaBindingPreparationDiscoveryHint,
+  CatalogMediaBindingPreparationDiscoveryPage,
   CatalogMediaBindingPreparationFailure,
   CatalogMediaBindingPreparationFailureOutcome,
   CatalogMediaBindingPreparationHint,
@@ -26,17 +27,23 @@ import { TypeOrmCatalogMediaBindingFactory } from './typeorm-catalog-media-bindi
 export class TypeOrmCatalogMediaBindingPreparationAdapter implements CatalogMediaBindingPreparationPort {
   public constructor(private readonly source: DataSource) {}
 
-  public findUnreceiptedUpperBound(): Promise<
+  public findDiscoveryUpperBound(): Promise<
     Nullable<CatalogMediaBindingPreparationDiscoveryCursor>
   > {
-    return this.readReceipts((receipts) => receipts.findUnreceiptedUpperBound());
+    return this.readReceipts((receipts) => receipts.findDiscoveryUpperBound());
   }
 
-  public findUnreceipted(
-    after: Nullable<CatalogMediaBindingPreparationDiscoveryCursor> = null,
-    through: Nullable<CatalogMediaBindingPreparationDiscoveryCursor> = null,
-  ): Promise<readonly CatalogMediaBindingPreparationDiscoveryHint[]> {
-    return this.readReceipts((receipts) => receipts.findUnreceipted(after, through));
+  /** Reads direct hints from the first bounded history window. */
+  public async findUnreceipted(): Promise<readonly CatalogMediaBindingPreparationDiscoveryHint[]> {
+    const { hints } = await this.readReceipts((receipts) => receipts.scanUnreceipted(null, null));
+    return hints;
+  }
+
+  public scanUnreceipted(
+    after: Nullable<CatalogMediaBindingPreparationDiscoveryCursor>,
+    through: CatalogMediaBindingPreparationDiscoveryCursor,
+  ): Promise<CatalogMediaBindingPreparationDiscoveryPage> {
+    return this.readReceipts((receipts) => receipts.scanUnreceipted(after, through));
   }
 
   public materialize(identity: CatalogMediaBindingPreparationIdentity): Promise<void> {

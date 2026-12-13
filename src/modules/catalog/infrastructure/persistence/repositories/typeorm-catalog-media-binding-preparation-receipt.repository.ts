@@ -8,7 +8,7 @@ import {
   type CatalogMediaBindingPreparationCompletion,
   type CatalogMediaBindingPreparationCursor,
   type CatalogMediaBindingPreparationDiscoveryCursor,
-  type CatalogMediaBindingPreparationDiscoveryHint,
+  type CatalogMediaBindingPreparationDiscoveryPage,
   type CatalogMediaBindingPreparationFailure,
   type CatalogMediaBindingPreparationHint,
   type CatalogMediaBindingPreparationIdentity,
@@ -19,11 +19,13 @@ import {
   CATALOG_MEDIA_BINDING_PREPARATION_DUE_STATES_SQL as DUE_STATES,
   CatalogMediaBindingPreparationReceiptMapper,
   type CatalogMediaBindingPreparationDiscoveryCursorRow,
-  type CatalogMediaBindingPreparationDiscoveryRow,
+  type CatalogMediaBindingPreparationDiscoveryWindowRow,
   type CatalogMediaBindingPreparationDueCursorRow,
   type CatalogMediaBindingPreparationDueRow,
 } from '../mappers/catalog-media-binding-preparation-receipt.mapper';
 import { catalogPostgresSchema } from './catalog-postgres-schema';
+
+const DISCOVERY_WINDOW_LIMIT = 128;
 
 /** Reads unclaimed hints and persists state changes within the supplied manager. */
 export class TypeOrmCatalogMediaBindingPreparationReceiptRepository {
@@ -38,40 +40,83 @@ export class TypeOrmCatalogMediaBindingPreparationReceiptRepository {
     this.table = `${this.schema}.catalog_media_binding_preparation_receipts`;
   }
 
-  /** Captures the last currently eligible history key without claiming it. */
-  public async findUnreceiptedUpperBound(): Promise<
+  /** Captures the last raw LATER history key for the current process-local pass. */
+  public async findDiscoveryUpperBound(): Promise<
     Nullable<CatalogMediaBindingPreparationDiscoveryCursor>
   > {
     const [row] = await this.manager.query<CatalogMediaBindingPreparationDiscoveryCursorRow[]>(
       `SELECT history.id AS publication_history_id, history.published_at::text AS published_at
-       ${this.unreceiptedSource()}
+       FROM ${this.schema}.catalog_course_publication_history history
+       WHERE history.transition_kind = 'LATER_PUBLICATION'
        ORDER BY history.published_at DESC, history.id DESC LIMIT 1`,
     );
     return row === undefined ? null : this.mapper.toDiscoveryCursor(row);
   }
 
-  public async findUnreceipted(
+  public async scanUnreceipted(
     after: Nullable<CatalogMediaBindingPreparationDiscoveryCursor>,
     through: Nullable<CatalogMediaBindingPreparationDiscoveryCursor>,
-  ): Promise<readonly CatalogMediaBindingPreparationDiscoveryHint[]> {
-    const rows = await this.manager.query<CatalogMediaBindingPreparationDiscoveryRow[]>(
-      `SELECT history.published_revision_id AS catalog_snapshot_id, history.course_id,
-              history.id AS publication_history_id, history.published_at::text AS published_at
-        ${this.unreceiptedSource()}
-          AND ($2::timestamptz IS NULL OR
-               (history.published_at, history.id) > ($2::timestamptz, $3::uuid))
-          AND ($4::timestamptz IS NULL OR
-               (history.published_at, history.id) <= ($4::timestamptz, $5::uuid))
-        ORDER BY history.published_at, history.id LIMIT $1`,
-      [
-        DISCOVERY_LIMIT,
-        after?.publishedAt ?? null,
-        after?.publicationHistoryId ?? null,
-        through?.publishedAt ?? null,
-        through?.publicationHistoryId ?? null,
-      ],
+  ): Promise<CatalogMediaBindingPreparationDiscoveryPage> {
+    const parameters: (number | string)[] = [DISCOVERY_WINDOW_LIMIT, DISCOVERY_LIMIT];
+    const bounds: string[] = [];
+    if (after !== null) {
+      parameters.push(after.publishedAt, after.publicationHistoryId);
+      bounds.push('AND (history.published_at, history.id) > ($3::timestamptz, $4::uuid)');
+    }
+    if (through !== null) {
+      const timestamp = parameters.length + 1;
+      parameters.push(through.publishedAt, through.publicationHistoryId);
+      bounds.push(
+        `AND (history.published_at, history.id) <= ($${timestamp}::timestamptz, $${timestamp + 1}::uuid)`,
+      );
+    }
+    // Apply the indexed window before eligibility and use scalar per-key existence probes.
+    const [page] = await this.manager.query<CatalogMediaBindingPreparationDiscoveryWindowRow[]>(
+      `WITH history_window AS MATERIALIZED (
+         SELECT history.id, history.published_at, history.published_revision_id,
+                history.course_id, history.course_version
+         FROM ${this.schema}.catalog_course_publication_history history
+         WHERE history.transition_kind = 'LATER_PUBLICATION' ${bounds.join(' ')}
+         ORDER BY history.published_at, history.id LIMIT $1
+       ), candidates AS (
+         SELECT history.*
+         FROM history_window history
+         WHERE (SELECT 1 FROM ${this.table} receipt
+                WHERE receipt.catalog_snapshot_id = history.published_revision_id LIMIT 1) IS NULL
+           AND (SELECT 1 FROM ${this.schema}.catalog_course_revisions revision
+                WHERE (revision.id, revision.course_id) = (history.published_revision_id, history.course_id)
+                  AND revision.lifecycle = 'ACCEPTED' AND revision.kind = 'MINOR' LIMIT 1) IS NOT NULL
+           AND (SELECT 1 FROM ${this.schema}.catalog_course_publication_history prior
+                WHERE prior.published_revision_id = history.published_revision_id
+                  AND prior.course_id = history.course_id
+                  AND prior.transition_kind = 'LATER_PUBLICATION'
+                  AND prior.course_version < history.course_version LIMIT 1) IS NULL
+         ORDER BY history.published_at, history.id LIMIT $2
+       )
+       SELECT scan_end.id AS publication_history_id, scan_end.published_at::text AS published_at,
+              (SELECT count(*)::integer FROM history_window) AS inspected_count,
+              COALESCE((
+                SELECT json_agg(json_build_object(
+                  'catalog_snapshot_id', candidate.published_revision_id,
+                  'course_id', candidate.course_id,
+                  'publication_history_id', candidate.id,
+                  'published_at', candidate.published_at::text
+                ) ORDER BY candidate.published_at, candidate.id)
+                FROM candidates candidate
+              ), '[]'::json) AS hints
+       FROM (
+         SELECT history.id, history.published_at FROM history_window history
+         ORDER BY history.published_at DESC, history.id DESC LIMIT 1
+       ) scan_end`,
+      parameters,
     );
-    return rows.map((row) => this.mapper.toDiscoveryHint(row));
+    if (page === undefined) return { hints: [], next: null };
+    const lastOffered = page.hints[DISCOVERY_LIMIT - 1];
+    const next =
+      lastOffered === undefined && page.inspected_count < DISCOVERY_WINDOW_LIMIT
+        ? null
+        : this.mapper.toDiscoveryCursor(lastOffered ?? page);
+    return { hints: page.hints.map((row) => this.mapper.toDiscoveryHint(row)), next };
   }
 
   public async materialize(identity: CatalogMediaBindingPreparationIdentity): Promise<void> {
@@ -180,25 +225,6 @@ export class TypeOrmCatalogMediaBindingPreparationReceiptRepository {
           AND state IN (${DUE_STATES})`,
       [observed.catalogSnapshotId, observed.state, observed.attempts, outcome],
     );
-  }
-
-  private unreceiptedSource(): string {
-    return `FROM ${this.schema}.catalog_course_publication_history history
-        JOIN ${this.schema}.catalog_course_revisions revision
-          ON (revision.id, revision.course_id) = (history.published_revision_id, history.course_id)
-       WHERE history.transition_kind = 'LATER_PUBLICATION'
-         AND revision.lifecycle = 'ACCEPTED' AND revision.kind = 'MINOR'
-         AND NOT EXISTS (
-           SELECT 1 FROM ${this.table} receipt
-            WHERE receipt.catalog_snapshot_id = history.published_revision_id
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM ${this.schema}.catalog_course_publication_history prior
-            WHERE prior.published_revision_id = history.published_revision_id
-              AND prior.course_id = history.course_id
-              AND prior.transition_kind = 'LATER_PUBLICATION'
-              AND prior.course_version < history.course_version
-         )`;
   }
 
   private dueSource(): string {

@@ -25,6 +25,11 @@ export interface CatalogMediaBindingPreparationDiscoveryRow
     CatalogMediaBindingPreparationIdentityRow,
     CatalogMediaBindingPreparationDiscoveryCursorRow {}
 
+export interface CatalogMediaBindingPreparationDiscoveryWindowRow extends CatalogMediaBindingPreparationDiscoveryCursorRow {
+  readonly inspected_count: number;
+  readonly hints: readonly CatalogMediaBindingPreparationDiscoveryRow[];
+}
+
 export interface CatalogMediaBindingPreparationDueCursorRow {
   readonly catalog_snapshot_id: string;
   readonly due_at: string;

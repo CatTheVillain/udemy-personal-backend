@@ -4,7 +4,7 @@ import type {
   CatalogMediaBindingPreparationAttempt,
   CatalogMediaBindingPreparationCursor,
   CatalogMediaBindingPreparationDiscoveryCursor,
-  CatalogMediaBindingPreparationDiscoveryHint,
+  CatalogMediaBindingPreparationDiscoveryPage,
   CatalogMediaBindingPreparationFailure,
   CatalogMediaBindingPreparationHint,
   CatalogMediaBindingPreparationIdentity,
@@ -12,11 +12,11 @@ import type {
 } from '../contracts/catalog-media-binding-preparation.contracts';
 
 export interface CatalogMediaBindingPreparationPort {
-  findUnreceiptedUpperBound(): Promise<Nullable<CatalogMediaBindingPreparationDiscoveryCursor>>;
-  findUnreceipted(
+  findDiscoveryUpperBound(): Promise<Nullable<CatalogMediaBindingPreparationDiscoveryCursor>>;
+  scanUnreceipted(
     after: Nullable<CatalogMediaBindingPreparationDiscoveryCursor>,
     through: CatalogMediaBindingPreparationDiscoveryCursor,
-  ): Promise<readonly CatalogMediaBindingPreparationDiscoveryHint[]>;
+  ): Promise<CatalogMediaBindingPreparationDiscoveryPage>;
   materialize(identity: CatalogMediaBindingPreparationIdentity): Promise<void>;
   findDueUpperBound(): Promise<Nullable<CatalogMediaBindingPreparationCursor>>;
   findDue(

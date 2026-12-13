@@ -1,7 +1,6 @@
 import type { Nullable } from '#shared/types/absence.types';
 
 import {
-  CATALOG_MEDIA_BINDING_PREPARATION_DISCOVERY_LIMIT as DISCOVERY_LIMIT,
   CATALOG_MEDIA_BINDING_PREPARATION_DUE_LIMIT as DUE_LIMIT,
   type CatalogMediaBindingPreparationCursor,
   type CatalogMediaBindingPreparationDiscoveryCursor,
@@ -74,14 +73,14 @@ export class CatalogMediaBindingPreparationWorker {
     const { preparation, logger } = this.dependencies;
     try {
       if (this.discoveryPass === null) {
-        const through = await preparation.findUnreceiptedUpperBound();
+        const through = await preparation.findDiscoveryUpperBound();
         if (through === null || this.state !== 'RUNNING') return;
         this.discoveryPass = { through, after: null };
       }
       const pass = this.discoveryPass;
-      const hints = await preparation.findUnreceipted(pass.after, pass.through);
-      for (const hint of hints) {
-        if (this.state !== 'RUNNING') break;
+      const page = await preparation.scanUnreceipted(pass.after, pass.through);
+      for (const hint of page.hints) {
+        if (this.state !== 'RUNNING') return;
         // An INSERT failure leaves this history eligible for the next pass.
         pass.after = {
           publishedAt: hint.publishedAt,
@@ -93,7 +92,8 @@ export class CatalogMediaBindingPreparationWorker {
           logger.error('Catalog Media preparation receipt materialization failed.');
         }
       }
-      if (hints.length < DISCOVERY_LIMIT) this.discoveryPass = null;
+      if (page.next === null) this.discoveryPass = null;
+      else pass.after = page.next;
     } catch {
       logger.error('Catalog Media preparation discovery failed.');
     }

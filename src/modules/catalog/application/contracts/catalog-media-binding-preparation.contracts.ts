@@ -26,6 +26,12 @@ export interface CatalogMediaBindingPreparationDiscoveryCursor {
 export interface CatalogMediaBindingPreparationDiscoveryHint
   extends CatalogMediaBindingPreparationIdentity, CatalogMediaBindingPreparationDiscoveryCursor {}
 
+export interface CatalogMediaBindingPreparationDiscoveryPage {
+  readonly hints: readonly CatalogMediaBindingPreparationDiscoveryHint[];
+  /** Advances through inspected history while leaving unoffered candidates for the next page. */
+  readonly next: Nullable<CatalogMediaBindingPreparationDiscoveryCursor>;
+}
+
 /** Bounds one process-local pass while each page still reads freshly committed rows. */
 export interface CatalogMediaBindingPreparationPass<Cursor> {
   readonly through: Cursor;
