@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { EntityManager } from 'typeorm';
+import { IsNull, type EntityManager } from 'typeorm';
 import { paginate } from 'nestjs-paginate';
 
 import type { Nullable } from '#shared/types/absence.types';
@@ -27,6 +27,7 @@ import type {
 } from '../../../application/contracts/my-learning.contracts';
 import type { RevokeAcquisitionAccessInput } from '../../../application/contracts/revoke-acquisition.contracts';
 import type { EnrollmentRepository } from '../../../application/interfaces/enrollment.repository';
+import { AcquisitionBindingConflict } from '../../../domain/learning.errors';
 import { EnrollmentEntity } from '../entities/enrollment.entity';
 import type { EnrollmentPersistenceMapper } from '../mappers/enrollment.persistence-mapper';
 
@@ -46,24 +47,25 @@ export class TypeOrmEnrollmentRepository
     const row = await this.dependencies.manager.getRepository(EnrollmentEntity).findOneBy({
       acquisitionId: input.acquisitionId,
     });
-    return { enrollment: row === null ? null : this.dependencies.mapper.toDomain(row) };
+    if (row !== null && row.directFreeOriginKey !== null) throw new AcquisitionBindingConflict();
+    return { enrollment: row === null ? null : this.dependencies.mapper.toPaidDomain(row) };
   }
 
   public async lockByAcquisitionId(
     input: LockEnrollmentByAcquisitionIdInput,
   ): Promise<LockEnrollmentByAcquisitionIdResult> {
     const row = await this.dependencies.manager.getRepository(EnrollmentEntity).findOne({
-      where: { acquisitionId: input.acquisitionId },
+      where: { acquisitionId: input.acquisitionId, directFreeOriginKey: IsNull() },
       lock: { mode: 'pessimistic_write' },
     });
-    return { enrollment: row === null ? null : this.dependencies.mapper.toDomain(row) };
+    return { enrollment: row === null ? null : this.dependencies.mapper.toPaidDomain(row) };
   }
 
   /** A collision on acquisition ID leaves the outer transaction able to reread and compare. */
   public async insertActiveIfAbsent(
     input: InsertActiveEnrollmentIfAbsentInput,
   ): Promise<InsertActiveEnrollmentIfAbsentResult> {
-    const row = this.dependencies.mapper.toRow({
+    const row = this.dependencies.mapper.toPaidRow({
       ...input,
       enrollmentId: randomUUID(),
       status: 'ACTIVE',
@@ -177,7 +179,7 @@ export class TypeOrmEnrollmentRepository
 
   public async revokeLocked(input: RevokeAcquisitionAccessInput): Promise<void> {
     const result = await this.dependencies.manager.getRepository(EnrollmentEntity).update(
-      { acquisitionId: input.acquisitionId, status: 'ACTIVE' },
+      { acquisitionId: input.acquisitionId, status: 'ACTIVE', directFreeOriginKey: IsNull() },
       {
         status: 'REVOKED',
         revocationSourceOrderId: input.sourceOrderId,

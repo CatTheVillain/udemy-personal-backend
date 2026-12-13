@@ -58,6 +58,8 @@ import { AddMediaIngestDurability1761868800000 } from '../../../../../migrations
 import { AddCatalogMediaBindingSeals1761955200000 } from '../../../../../migrations/1761955200000-add-catalog-media-binding-seals';
 import { AddLearningEnrollmentAndProgress1762041600000 } from '../../../../../migrations/1762041600000-add-learning-enrollment-and-progress';
 import { AddLearningLearnerReviews1762128000000 } from '../../../../../migrations/1762128000000-add-learning-learner-reviews';
+import { AddLearningDirectFreeAcquisitions1762214400000 } from '../../../../../migrations/1762214400000-add-learning-direct-free-acquisitions';
+import { DirectFreeAcquisitionRequestEntity } from '../../../../learning/infrastructure/persistence/entities/direct-free-acquisition-request.entity';
 import { EnrollmentEntity } from '../../../../learning/infrastructure/persistence/entities/enrollment.entity';
 import { LearnerReviewEntity } from '../../../../learning/infrastructure/persistence/entities/learner-review.entity';
 import { LessonProgressEntity } from '../../../../learning/infrastructure/persistence/entities/lesson-progress.entity';
@@ -120,6 +122,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       CommerceOutboxEventEntity,
       SyntheticNotificationDeliveryEntity,
       EnrollmentEntity,
+      DirectFreeAcquisitionRequestEntity,
       LessonProgressEntity,
       LearnerReviewEntity,
     ],
@@ -145,6 +148,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddCatalogMediaBindingSeals1761955200000,
       AddLearningEnrollmentAndProgress1762041600000,
       AddLearningLearnerReviews1762128000000,
+      AddLearningDirectFreeAcquisitions1762214400000,
     ],
   };
 }

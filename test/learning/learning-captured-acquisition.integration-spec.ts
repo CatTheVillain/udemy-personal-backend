@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { EntityManager } from 'typeorm';
 
 import { AddLearningEnrollmentAndProgress1762041600000 } from '../../src/migrations/1762041600000-add-learning-enrollment-and-progress';
+import { AddLearningDirectFreeAcquisitions1762214400000 } from '../../src/migrations/1762214400000-add-learning-direct-free-acquisitions';
 import { TypeOrmCatalogLearningSnapshotFactory } from '../../src/modules/catalog/infrastructure/persistence/typeorm-catalog-learning-snapshot.factory';
 import type { GrantCapturedAcquisitionResult } from '../../src/modules/learning/application/contracts/captured-acquisition.contracts';
 import { LearningCapturedAcquisitionScopeFactory } from '../../src/modules/learning/infrastructure/persistence/learning-captured-acquisition-scope.factory';
@@ -41,6 +42,14 @@ describe('Learning captured-acquisition caller scope (PostgreSQL)', () => {
 
   it('migration down drops the empty Learning shape and refuses to erase populated history', async () => {
     const migration = new AddLearningEnrollmentAndProgress1762041600000();
+    const successor = new AddLearningDirectFreeAcquisitions1762214400000();
+    const downToPreLearning = async (manager: EntityManager): Promise<void> => {
+      if (manager.queryRunner === undefined)
+        throw new Error('Expected migration caller transaction.');
+      // Recreate the original migration boundary inside the same rollback-scoped transaction.
+      await successor.down(manager.queryRunner);
+      await migration.down(manager.queryRunner);
+    };
     const restoreEmpty = new Error('Restore schema after observing empty-test DDL.');
     const learningTables = `SELECT to_regclass($1) AS enrollment, to_regclass($2) AS progress`;
     const tableNames = [
@@ -49,9 +58,7 @@ describe('Learning captured-acquisition caller scope (PostgreSQL)', () => {
     ];
     await expect(
       db.source.transaction(async (manager) => {
-        if (manager.queryRunner === undefined)
-          throw new Error('Expected migration caller transaction.');
-        await migration.down(manager.queryRunner);
+        await downToPreLearning(manager);
         await expect(manager.query(learningTables, tableNames)).resolves.toEqual([
           { enrollment: null, progress: null },
         ]);
@@ -70,13 +77,7 @@ describe('Learning captured-acquisition caller scope (PostgreSQL)', () => {
     const capture = captureFor(await insertIdentity(db.source.manager, db.schema), course);
     const enrollment = await db.source.transaction((manager) => grant(manager, capture));
     const rejectDowngrade = async (): Promise<void> => {
-      await expect(
-        db.source.transaction(async (manager) => {
-          if (manager.queryRunner === undefined)
-            throw new Error('Expected migration caller transaction.');
-          await migration.down(manager.queryRunner);
-        }),
-      ).rejects.toMatchObject({
+      await expect(db.source.transaction(downToPreLearning)).rejects.toMatchObject({
         driverError: { code: 'P0001', message: 'Learning history requires a forward migration' },
       });
     };

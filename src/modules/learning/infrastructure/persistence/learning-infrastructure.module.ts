@@ -10,6 +10,7 @@ import {
   type LearnerReviewTransactionPort,
 } from '../../application/interfaces/learner-review-transaction.port';
 import { LearningCurriculumService } from '../../application/services/learning-curriculum.service';
+import { AcquireDirectFreeCourse } from '../../application/services/acquire-direct-free-course';
 import { LessonProgressService } from '../../application/services/lesson-progress.service';
 import { MyLearningService } from '../../application/services/my-learning.service';
 import { RevokeAcquisitionAccess } from '../../application/services/revoke-acquisition-access';
@@ -18,9 +19,16 @@ import { EnrollmentTargetHintReadMapper } from './mappers/enrollment-target-hint
 import { RevokeAcquisitionInputMapper } from './revoke-acquisition-input.mapper';
 import { TypeOrmLearningReviewTransactionAdapter } from './typeorm-learning-review-transaction.adapter';
 import { TypeOrmLearningTransactionAdapter } from './typeorm-learning-transaction.adapter';
+import { TypeOrmDirectFreeAcquisitionTransactionAdapter } from './typeorm-direct-free-acquisition-transaction.adapter';
 
 @Module({
   providers: [
+    {
+      provide: AcquireDirectFreeCourse,
+      inject: [DataSource],
+      useFactory: (dataSource: DataSource): AcquireDirectFreeCourse =>
+        new AcquireDirectFreeCourse(new TypeOrmDirectFreeAcquisitionTransactionAdapter(dataSource)),
+    },
     {
       provide: TypeOrmLearningTransactionAdapter,
       inject: [DataSource],
@@ -77,6 +85,7 @@ import { TypeOrmLearningTransactionAdapter } from './typeorm-learning-transactio
     },
   ],
   exports: [
+    AcquireDirectFreeCourse,
     LearningCurriculumService,
     LessonProgressService,
     MyLearningService,

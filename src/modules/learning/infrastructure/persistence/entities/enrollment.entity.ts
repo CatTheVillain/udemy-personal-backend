@@ -19,14 +19,17 @@ export class EnrollmentEntity {
   @Column({ name: 'acquired_course_revision_id', type: 'uuid' })
   public acquiredCourseRevisionId!: string;
 
-  @Column({ name: 'captured_order_id', type: 'uuid' })
-  public capturedOrderId!: string;
+  @Column({ name: 'captured_order_id', type: 'uuid', nullable: true })
+  public capturedOrderId!: Nullable<string>;
 
-  @Column({ name: 'captured_attempt_reservation_id', type: 'uuid' })
-  public capturedAttemptReservationId!: string;
+  @Column({ name: 'captured_attempt_reservation_id', type: 'uuid', nullable: true })
+  public capturedAttemptReservationId!: Nullable<string>;
 
-  @Column({ name: 'captured_at', type: 'timestamptz', precision: 3 })
-  public capturedAt!: Date;
+  @Column({ name: 'captured_at', type: 'timestamptz', precision: 3, nullable: true })
+  public capturedAt!: Nullable<Date>;
+
+  @Column({ name: 'direct_free_origin_key', type: 'uuid', nullable: true })
+  public directFreeOriginKey!: Nullable<string>;
 
   @Column({ type: 'varchar', length: 7 })
   public status!: EnrollmentStatus;
