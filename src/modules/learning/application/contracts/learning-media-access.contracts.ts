@@ -1,3 +1,7 @@
+import type {
+  CatalogSelectedMinorReadinessResult,
+  ResolveCatalogSelectedMinorReadinessInput,
+} from '../../../catalog/application/contracts/catalog-selected-minor-readiness.contracts';
 import type { LearningContentKind } from '../../domain/learning.types';
 import type { LearningAccessDenial, LearningLessonTargetInput } from './learning-access.contracts';
 
@@ -46,14 +50,9 @@ export interface LearningCatalogMediaReadAdapter {
   resolveExact(input: LearningCatalogMediaReadInput): Promise<LearningCatalogMediaReadResult>;
 }
 
-export interface LearningSelectedMinorReadinessBranchInput {
-  readonly acquiredCourseRevisionId: string;
-  readonly effectiveCourseRevisionId: string;
-  readonly stableLessonId: string;
-}
+export type LearningSelectedMinorReadinessBranchInput = ResolveCatalogSelectedMinorReadinessInput;
 
-export type LearningSelectedMinorReadinessBranchResult =
-  { readonly kind: 'READY' } | { readonly kind: 'NOT_READY' };
+export type LearningSelectedMinorReadinessBranchResult = CatalogSelectedMinorReadinessResult;
 
 export interface LearningSelectedMinorReadinessBranch {
   resolve(

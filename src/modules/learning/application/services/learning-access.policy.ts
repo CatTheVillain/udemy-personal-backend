@@ -1,5 +1,6 @@
 import type { Nullable } from '#shared/types/absence.types';
 import type { CatalogLearningSnapshot } from '../../../catalog/application/contracts/catalog-learning-snapshot.contracts';
+import type { CatalogSelectedMinorExactBinding } from '../../../catalog/application/contracts/catalog-selected-minor-readiness.contracts';
 import type { CatalogLearningScopedPorts } from '../../../catalog/application/interfaces/catalog-learning-scoped-ports';
 import type { CatalogLearningSnapshotPort } from '../../../catalog/application/interfaces/catalog-learning-snapshot.port';
 import type {
@@ -22,6 +23,7 @@ import type {
 import {
   LearningMediaAccessUnavailableError,
   type LearningCatalogMediaReadAdapter,
+  type LearningCatalogMediaReadResult,
   type LearningSelectedMinorReadinessBranch,
   type ResolveLearningMediaAccessInput,
   type ResolveLearningMediaAccessResult,
@@ -203,6 +205,7 @@ export class LearningAccessPolicy {
 
     const { enrollment, snapshot } = access;
     const stableLessonId = input.stableLessonId.toLowerCase();
+    let preparedBinding: Nullable<CatalogSelectedMinorExactBinding> = null;
     if (snapshot.authorizedContentRevisionId !== enrollment.acquiredCourseRevisionId) {
       if (snapshot.authorizedContentKind !== 'MINOR') {
         throw new LearningMediaAccessUnavailableError();
@@ -215,14 +218,25 @@ export class LearningAccessPolicy {
       if (readiness.kind === 'NOT_READY') {
         return { kind: 'DENIED', denial: 'BINDING_NOT_READY' };
       }
+      if (
+        readiness.kind !== 'READY' ||
+        (readiness.expectedBinding?.kind !== 'FOUND' &&
+          readiness.expectedBinding?.kind !== 'ABSENT')
+      ) {
+        throw new LearningMediaAccessUnavailableError();
+      }
+      preparedBinding = readiness.expectedBinding;
     }
-    // Learning has no trusted expected content version at this boundary.
+    // The CMB request omits the version even when selected-MINOR preparation supplied a fact to verify.
     const binding = await mediaRead.resolveExact({
       catalogSnapshotId: snapshot.authorizedContentRevisionId,
       stableLessonId,
     });
+    if (preparedBinding !== null && !matchesPreparedBinding(binding, preparedBinding)) {
+      throw new LearningMediaAccessUnavailableError();
+    }
     if (binding.kind === 'ABSENT') return { kind: 'DENIED', denial: 'BINDING_ABSENT' };
-    if (binding.kind === 'VERSION_MISMATCH') throw new LearningMediaAccessUnavailableError();
+    if (binding.kind !== 'FOUND') throw new LearningMediaAccessUnavailableError();
     return {
       kind: 'AUTHORIZED',
       context: {
@@ -237,4 +251,17 @@ export class LearningAccessPolicy {
       },
     };
   }
+}
+
+function matchesPreparedBinding(
+  binding: LearningCatalogMediaReadResult,
+  prepared: CatalogSelectedMinorExactBinding,
+): boolean {
+  if (prepared.kind === 'ABSENT') return binding.kind === 'ABSENT';
+  return (
+    binding.kind === 'FOUND' &&
+    binding.contentRef === prepared.contentRef &&
+    binding.lessonContentVersion === prepared.lessonContentVersion &&
+    binding.contentKind === prepared.contentKind
+  );
 }
