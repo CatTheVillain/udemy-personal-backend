@@ -12,6 +12,7 @@ import { CatalogMediaBindingPreparationWorker } from './modules/catalog/infrastr
 import { CommerceBackgroundWorker } from './modules/commerce/infrastructure/jobs/commerce-background-worker';
 import { configureCommerceCommandJsonBodyParsing } from './modules/commerce/presentation/http/commerce-command-json-body-parsing';
 import { configureMediaSourceBodyParsing } from './modules/media/presentation/http/catalog-media-source-body-parsing';
+import { configureLearningOrganizationNoStore } from './modules/learning/presentation/http/middleware/learning-organization-no-store.middleware';
 import { AppConfig } from '#shared/config/app-config';
 import { ApiResponseInterceptor } from '#shared/http/api-response.interceptor';
 import { ProblemDetailsFilter } from '#shared/http/problem-details.filter';
@@ -43,6 +44,7 @@ export function configureApplication(
   app.use(requestCorrelationMiddleware);
   app.use(pinoHttp(createPinoHttpOptions(), options.logDestination));
   app.setGlobalPrefix(API_PREFIX);
+  configureLearningOrganizationNoStore(app, API_PREFIX);
   configureCommerceCommandJsonBodyParsing(app, API_PREFIX);
   configureMediaSourceBodyParsing(app, API_PREFIX);
   const corsOptions: CorsOptions = {

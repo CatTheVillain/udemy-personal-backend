@@ -66,7 +66,9 @@ export type PublicProblemCode =
   | 'order_total_out_of_range'
   | 'idempotency_key_conflict'
   | 'idempotency_key_busy'
-  | 'ACQUISITION_BINDING_CONFLICT';
+  | 'ACQUISITION_BINDING_CONFLICT'
+  | 'LEARNING_ORGANIZATION_CONFLICT'
+  | 'LEARNING_ORGANIZATION_UNAVAILABLE';
 
 export class PublicProblemException extends HttpException {
   public constructor(

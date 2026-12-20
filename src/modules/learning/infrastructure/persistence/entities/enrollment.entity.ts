@@ -43,6 +43,12 @@ export class EnrollmentEntity {
   @Column({ name: 'revoked_at', type: 'timestamptz', precision: 3, nullable: true })
   public revokedAt!: Nullable<Date>;
 
+  @Column({ name: 'archived_at', type: 'timestamptz', precision: 3, nullable: true })
+  public archivedAt!: Nullable<Date>;
+
+  @Column({ name: 'organization_version', type: 'bigint', default: 0 })
+  public organizationVersion!: string;
+
   @Column({
     name: 'updated_at',
     type: 'timestamptz',

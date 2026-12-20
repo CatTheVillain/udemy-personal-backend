@@ -13,6 +13,7 @@ import { LearningCurriculumService } from '../../application/services/learning-c
 import { AcquireDirectFreeCourse } from '../../application/services/acquire-direct-free-course';
 import { LessonProgressService } from '../../application/services/lesson-progress.service';
 import { MyLearningService } from '../../application/services/my-learning.service';
+import { LearningOrganizationService } from '../../application/services/learning-organization.service';
 import { RevokeAcquisitionAccess } from '../../application/services/revoke-acquisition-access';
 import { ActorEnrollmentTargetHintReadAdapter } from './actor-enrollment-target-hint.read-adapter';
 import { EnrollmentTargetHintReadMapper } from './mappers/enrollment-target-hint.read-mapper';
@@ -67,6 +68,12 @@ import { TypeOrmDirectFreeAcquisitionTransactionAdapter } from './typeorm-direct
         new MyLearningService(transaction),
     },
     {
+      provide: LearningOrganizationService,
+      inject: [TypeOrmLearningTransactionAdapter],
+      useFactory: (transaction: TypeOrmLearningTransactionAdapter): LearningOrganizationService =>
+        new LearningOrganizationService(transaction),
+    },
+    {
       provide: REVOKE_ACQUISITION_ACCESS_PORT,
       inject: [TypeOrmLearningTransactionAdapter],
       useFactory: (transaction: TypeOrmLearningTransactionAdapter): RevokeAcquisitionAccessPort => {
@@ -89,6 +96,7 @@ import { TypeOrmDirectFreeAcquisitionTransactionAdapter } from './typeorm-direct
     LearningCurriculumService,
     LessonProgressService,
     MyLearningService,
+    LearningOrganizationService,
     REVOKE_ACQUISITION_ACCESS_PORT,
     LEARNER_REVIEW_TRANSACTION_PORT,
   ],

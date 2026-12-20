@@ -7,16 +7,38 @@ import type {
 } from '../../../application/contracts/learning-access.contracts';
 import type { SetLessonProgressInput } from '../../../application/contracts/lesson-progress.contracts';
 import type { ListMyLearningInput } from '../../../application/contracts/my-learning.contracts';
+import type { SetEnrollmentOrganizationInput } from '../../../application/contracts/learning-organization.contracts';
 import type {
   EnrollmentTargetParamDto,
   MyLearningQueryDto,
   SetLessonProgressRequestDto,
+  SetEnrollmentOrganizationRequestDto,
   StableLessonParamDto,
 } from '../dto/learning.request.dto';
 
 export class LearningTransportMapper {
   public static toList(actorId: string, query: MyLearningQueryDto): ListMyLearningInput {
-    return { actorId, page: query.page ?? 1, limit: query.limit ?? 20 };
+    return {
+      actorId,
+      page: query.page ?? 1,
+      limit: query.limit ?? 20,
+      ...(query.organizationState === undefined
+        ? {}
+        : { organizationState: query.organizationState }),
+    };
+  }
+
+  public static toSetOrganization(
+    actorId: string,
+    params: EnrollmentTargetParamDto,
+    body: SetEnrollmentOrganizationRequestDto,
+  ): SetEnrollmentOrganizationInput {
+    return {
+      actorId,
+      enrollmentTarget: params.enrollmentTarget,
+      organizationState: body.organizationState,
+      expectedOrganizationVersion: body.expectedOrganizationVersion,
+    };
   }
 
   public static toTarget(actorId: string, params: EnrollmentTargetParamDto): LearningTargetInput {

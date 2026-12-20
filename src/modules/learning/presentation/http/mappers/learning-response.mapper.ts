@@ -4,8 +4,11 @@ import type {
   MyLearningPage,
   MyLearningPageQuery,
 } from '../../../application/contracts/my-learning.contracts';
+import type { EnrollmentOrganizationState } from '../../../domain/learning.types';
+import type { EnrollmentOrganization } from '../../../application/contracts/learning-organization.contracts';
 import {
   LearningCurriculumResponseDto,
+  EnrollmentOrganizationResponseDto,
   LessonProgressResponseDto,
   MyLearningPaginationLinksDto,
   MyLearningPaginationMetaDto,
@@ -17,11 +20,15 @@ export class LearningResponseMapper {
     const totalPages = Math.ceil(result.totalItems / query.limit);
     const lastPage = Math.max(1, totalPages);
     const links = new MyLearningPaginationLinksDto(
-      pageLink(query.page, query.limit),
-      pageLink(1, query.limit),
-      pageLink(lastPage, query.limit),
-      query.page > 1 ? pageLink(Math.min(query.page - 1, lastPage), query.limit) : undefined,
-      query.page < lastPage ? pageLink(query.page + 1, query.limit) : undefined,
+      pageLink(query.page, query.limit, query.organizationState),
+      pageLink(1, query.limit, query.organizationState),
+      pageLink(lastPage, query.limit, query.organizationState),
+      query.page > 1
+        ? pageLink(Math.min(query.page - 1, lastPage), query.limit, query.organizationState)
+        : undefined,
+      query.page < lastPage
+        ? pageLink(query.page + 1, query.limit, query.organizationState)
+        : undefined,
     );
     return new MyLearningResponseDto(
       result.items.map((row) => ({
@@ -32,10 +39,23 @@ export class LearningResponseMapper {
         accessState: row.accessState,
         restrictionNotice: row.restrictionNotice,
         updatedAt: row.updatedAt,
+        ...(query.organizationState === undefined
+          ? {}
+          : {
+              organizationState: row.organizationState,
+              archivedAt: row.archivedAt,
+              organizationVersion: row.organizationVersion,
+            }),
       })),
       new MyLearningPaginationMetaDto(query.page, query.limit, result.totalItems, totalPages),
       links,
     );
+  }
+
+  public static toOrganization(
+    organization: EnrollmentOrganization,
+  ): EnrollmentOrganizationResponseDto {
+    return new EnrollmentOrganizationResponseDto(organization);
   }
 
   public static toCurriculum(curriculum: LearningCurriculum): LearningCurriculumResponseDto {
@@ -62,6 +82,11 @@ export class LearningResponseMapper {
   }
 }
 
-function pageLink(page: number, limit: number): string {
-  return `/api/v1/learning?page=${page}&limit=${limit}`;
+function pageLink(
+  page: number,
+  limit: number,
+  organizationState?: EnrollmentOrganizationState,
+): string {
+  const selector = organizationState === undefined ? '' : `&organizationState=${organizationState}`;
+  return `/api/v1/learning?page=${page}&limit=${limit}${selector}`;
 }
