@@ -10,6 +10,10 @@ import type {
 } from '../contracts/enrollment.contracts';
 import type { ActorEnrollmentPage, ListMyLearningInput } from '../contracts/my-learning.contracts';
 import type { RevokeAcquisitionAccessInput } from '../contracts/revoke-acquisition.contracts';
+import type {
+  SetEnrollmentOrganizationInput,
+  SetEnrollmentOrganizationResult,
+} from '../contracts/learning-organization.contracts';
 
 /** Narrow Enrollment persistence operations supplied by a Learning transaction. */
 export interface EnrollmentRepository {
@@ -26,5 +30,6 @@ export interface EnrollmentRepository {
     input: LockActorEnrollmentForMediaInput,
   ): Promise<LockActorEnrollmentForMediaResult>;
   listOwned(input: ListMyLearningInput): Promise<ActorEnrollmentPage>;
+  setOrganization(input: SetEnrollmentOrganizationInput): Promise<SetEnrollmentOrganizationResult>;
   revokeLocked(input: RevokeAcquisitionAccessInput): Promise<void>;
 }

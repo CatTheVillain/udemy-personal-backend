@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { IsNull, type EntityManager } from 'typeorm';
 import { paginate } from 'nestjs-paginate';
 
-import type { Nullable } from '#shared/types/absence.types';
+import type { Nullable, Optional } from '#shared/types/absence.types';
 import { CapturedAcquisitionPersistenceUnavailableError } from '../../../application/contracts/captured-acquisition.contracts';
 import type {
   FindEnrollmentByAcquisitionIdInput,
@@ -23,11 +23,20 @@ import type {
 } from '../../../application/contracts/learner-review.contracts';
 import type {
   ActorEnrollmentPage,
+  ActorEnrollmentHistoryItem,
+  ActorEnrollmentOrganizationHistoryItem,
   ListMyLearningInput,
 } from '../../../application/contracts/my-learning.contracts';
 import type { RevokeAcquisitionAccessInput } from '../../../application/contracts/revoke-acquisition.contracts';
+import type {
+  EnrollmentOrganization,
+  SetEnrollmentOrganizationInput,
+  SetEnrollmentOrganizationResult,
+} from '../../../application/contracts/learning-organization.contracts';
+import { MAX_ORGANIZATION_VERSION } from '../../../application/contracts/learning-organization.contracts';
 import type { EnrollmentRepository } from '../../../application/interfaces/enrollment.repository';
 import { AcquisitionBindingConflict } from '../../../domain/learning.errors';
+import type { EnrollmentOrganizationState } from '../../../domain/learning.types';
 import { EnrollmentEntity } from '../entities/enrollment.entity';
 import type { EnrollmentPersistenceMapper } from '../mappers/enrollment.persistence-mapper';
 
@@ -145,6 +154,12 @@ export class TypeOrmEnrollmentRepository
       .getRepository(EnrollmentEntity)
       .createQueryBuilder('enrollment')
       .where({ learnerId: input.actorId });
+    if (input.organizationState === 'ACTIVE') {
+      scoped.andWhere('enrollment.archived_at IS NULL');
+    }
+    if (input.organizationState === 'ARCHIVED') {
+      scoped.andWhere('enrollment.archived_at IS NOT NULL');
+    }
     const offset = (BigInt(input.page) - 1n) * BigInt(input.limit);
     if (offset > BigInt(Number.MAX_SAFE_INTEGER)) {
       return { enrollments: [], totalItems: await scoped.getCount() };
@@ -153,27 +168,64 @@ export class TypeOrmEnrollmentRepository
       { page: input.page, limit: input.limit, path: '/api/v1/learning' },
       scoped,
       {
-        sortableColumns: ['updatedAt', 'enrollmentId'],
+        sortableColumns: ['updatedAt', 'archivedAt', 'enrollmentId'],
         defaultSortBy: [
-          ['updatedAt', 'DESC'],
+          [input.organizationState === 'ARCHIVED' ? 'archivedAt' : 'updatedAt', 'DESC'],
           ['enrollmentId', 'DESC'],
         ],
         defaultLimit: 20,
         maxLimit: 50,
-        select: [
-          'learnerId',
-          'enrollmentId',
-          'courseId',
-          'acquiredCourseRevisionId',
-          'status',
-          'updatedAt',
-        ],
+        select: listSelect(input.organizationState),
         searchableColumns: [],
       },
     );
     return {
-      enrollments: page.data.map((row) => this.dependencies.mapper.toHistory(row)),
+      enrollments: page.data.map((row) =>
+        input.organizationState === undefined
+          ? this.dependencies.mapper.toHistory(row)
+          : this.dependencies.mapper.toOrganizationHistory(row),
+      ),
       totalItems: page.meta.totalItems ?? 0,
+    };
+  }
+
+  /** Serializes a learner's own archive state without touching entitlement fields. */
+  public async setOrganization(
+    input: SetEnrollmentOrganizationInput,
+  ): Promise<SetEnrollmentOrganizationResult> {
+    const row = await this.dependencies.manager.getRepository(EnrollmentEntity).findOne({
+      where: { learnerId: input.actorId, enrollmentId: input.enrollmentTarget },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (row === null) return { kind: 'NOT_FOUND' };
+
+    const current = this.dependencies.mapper.toOrganizationHistory(row);
+    const desiredAlreadyHolds = current.organizationState === input.organizationState;
+    const expected = BigInt(input.expectedOrganizationVersion);
+    const version = BigInt(current.organizationVersion);
+    if ((expected === version || expected + 1n === version) && desiredAlreadyHolds) {
+      return { kind: 'APPLIED', organization: organizationResult(current) };
+    }
+    if (expected !== version) return { kind: 'CONFLICT' };
+    if (version === MAX_ORGANIZATION_VERSION) return { kind: 'UNAVAILABLE' };
+
+    await this.dependencies.manager
+      .createQueryBuilder()
+      .update(EnrollmentEntity)
+      .set({
+        archivedAt: input.organizationState === 'ARCHIVED' ? () => 'clock_timestamp()' : null,
+        organizationVersion: () => 'organization_version + 1',
+      })
+      .where('enrollment_id = :enrollmentId', { enrollmentId: row.enrollmentId })
+      .execute();
+    const changed = await this.dependencies.manager
+      .getRepository(EnrollmentEntity)
+      .findOneByOrFail({
+        enrollmentId: row.enrollmentId,
+      });
+    return {
+      kind: 'APPLIED',
+      organization: organizationResult(this.dependencies.mapper.toOrganizationHistory(changed)),
     };
   }
 
@@ -190,4 +242,27 @@ export class TypeOrmEnrollmentRepository
     );
     if (result.affected !== 1) throw new Error('Locked enrollment could not be revoked.');
   }
+}
+
+function listSelect(organizationState: Optional<EnrollmentOrganizationState>): string[] {
+  const legacy = [
+    'learnerId',
+    'enrollmentId',
+    'courseId',
+    'acquiredCourseRevisionId',
+    'status',
+    'updatedAt',
+  ];
+  return organizationState === undefined
+    ? legacy
+    : [...legacy, 'archivedAt', 'organizationVersion'];
+}
+
+function organizationResult(input: ActorEnrollmentOrganizationHistoryItem): EnrollmentOrganization {
+  return {
+    enrollmentTarget: input.enrollmentTarget,
+    organizationState: input.organizationState,
+    archivedAt: input.archivedAt,
+    organizationVersion: input.organizationVersion,
+  };
 }

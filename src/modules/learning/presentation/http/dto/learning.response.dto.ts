@@ -8,6 +8,7 @@ import {
 } from '#shared/http/api-response';
 import type { Nullable } from '#shared/types/absence.types';
 import type { MyLearningAccessState } from '../../../domain/learning.types';
+import type { EnrollmentOrganizationState } from '../../../domain/learning.types';
 
 export class MyLearningItemResponseDto {
   @ApiProperty({ format: 'uuid' }) declare public readonly enrollmentTarget: string;
@@ -19,6 +20,27 @@ export class MyLearningItemResponseDto {
   @ApiProperty({ type: String, nullable: true })
   declare public readonly restrictionNotice: Nullable<string>;
   @ApiProperty({ format: 'date-time' }) declare public readonly updatedAt: string;
+  @ApiPropertyOptional({ enum: ['ACTIVE', 'ARCHIVED'] })
+  declare public readonly organizationState?: EnrollmentOrganizationState;
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
+  declare public readonly archivedAt?: Nullable<string>;
+  @ApiPropertyOptional({ pattern: '^(?:0|[1-9][0-9]{0,18})$' })
+  declare public readonly organizationVersion?: string;
+}
+
+export class EnrollmentOrganizationDataDto {
+  @ApiProperty({ format: 'uuid' }) declare public readonly enrollmentTarget: string;
+  @ApiProperty({ enum: ['ACTIVE', 'ARCHIVED'] })
+  declare public readonly organizationState: EnrollmentOrganizationState;
+  @ApiProperty({ type: String, format: 'date-time', nullable: true })
+  declare public readonly archivedAt: Nullable<string>;
+  @ApiProperty({ pattern: '^(?:0|[1-9][0-9]{0,18})$' })
+  declare public readonly organizationVersion: string;
+}
+
+export class EnrollmentOrganizationResponseDto extends ApiResponse<EnrollmentOrganizationDataDto> {
+  @ApiProperty({ type: () => EnrollmentOrganizationDataDto })
+  declare public readonly data: EnrollmentOrganizationDataDto;
 }
 
 export class MyLearningPaginationMetaDto extends PaginationMeta {

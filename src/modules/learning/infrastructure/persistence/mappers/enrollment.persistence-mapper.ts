@@ -8,9 +8,15 @@ import type {
   LockedReviewEnrollment,
   ReviewEnrollmentCandidate,
 } from '../../../application/contracts/learner-review.contracts';
-import type { ActorEnrollmentHistoryItem } from '../../../application/contracts/my-learning.contracts';
+import type {
+  ActorEnrollmentHistoryItem,
+  ActorEnrollmentOrganizationHistoryItem,
+} from '../../../application/contracts/my-learning.contracts';
 import type { Enrollment } from '../../../domain/enrollment';
+import type { EnrollmentOrganizationState } from '../../../domain/learning.types';
+import type { Nullable } from '#shared/types/absence.types';
 import { EnrollmentEntity } from '../entities/enrollment.entity';
+import { ORGANIZATION_VERSION_PATTERN } from '../../../application/contracts/learning-organization.contracts';
 
 export class EnrollmentPersistenceMapper {
   public toDirectFreeRow(input: CreateDirectFreeEnrollmentInput): EnrollmentEntity {
@@ -112,6 +118,15 @@ export class EnrollmentPersistenceMapper {
     };
   }
 
+  public toOrganizationHistory(row: EnrollmentEntity): ActorEnrollmentOrganizationHistoryItem {
+    return {
+      ...this.toHistory(row),
+      organizationState: organizationState(row.archivedAt),
+      archivedAt: row.archivedAt?.toISOString() ?? null,
+      organizationVersion: canonicalOrganizationVersion(row.organizationVersion),
+    };
+  }
+
   public toReviewCandidate(row: EnrollmentEntity): ReviewEnrollmentCandidate {
     return {
       enrollmentId: row.enrollmentId,
@@ -127,4 +142,15 @@ export class EnrollmentPersistenceMapper {
       status: row.status,
     };
   }
+}
+
+function organizationState(archivedAt: Nullable<Date>): EnrollmentOrganizationState {
+  return archivedAt === null ? 'ACTIVE' : 'ARCHIVED';
+}
+
+function canonicalOrganizationVersion(value: string): string {
+  if (!ORGANIZATION_VERSION_PATTERN.test(value)) {
+    throw new CapturedAcquisitionPersistenceUnavailableError();
+  }
+  return value;
 }

@@ -887,8 +887,16 @@ describe('Learning HTTP contract', () => {
       '/api/v1/learning/enrollments/{enrollmentTarget}/lessons/{stableLessonId}/progress';
     const courseReview = '/api/v1/learning/courses/{courseId}/review';
     const directFree = '/api/v1/learning/direct-free-acquisitions';
+    const organization = '/api/v1/learning/enrollments/{enrollmentTarget}/organization';
     expect(Object.keys(paths).sort()).toEqual(
-      ['/api/v1/learning', curriculum, lessonProgress, courseReview, directFree].sort(),
+      [
+        '/api/v1/learning',
+        curriculum,
+        lessonProgress,
+        courseReview,
+        directFree,
+        organization,
+      ].sort(),
     );
     const methods = new Set(['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace']);
     const operations = Object.entries(paths).flatMap(([path, pathItem]) =>
@@ -905,6 +913,7 @@ describe('Learning HTTP contract', () => {
         `get ${courseReview}`,
         `put ${courseReview}`,
         `post ${directFree}`,
+        `put ${organization}`,
       ].sort(),
     );
     for (const operation of [

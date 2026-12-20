@@ -1,10 +1,14 @@
 import type { Nullable } from '#shared/types/absence.types';
-import type { MyLearningAccessState } from '../../domain/learning.types';
+import type {
+  EnrollmentOrganizationState,
+  MyLearningAccessState,
+} from '../../domain/learning.types';
 import type { LockedActorEnrollment } from './enrollment.contracts';
 
 export interface MyLearningPageQuery {
   readonly page: number;
   readonly limit: number;
+  readonly organizationState?: EnrollmentOrganizationState;
 }
 
 export interface ListMyLearningInput extends MyLearningPageQuery {
@@ -12,13 +16,22 @@ export interface ListMyLearningInput extends MyLearningPageQuery {
 }
 
 export interface ActorEnrollmentPage {
-  readonly enrollments: readonly ActorEnrollmentHistoryItem[];
+  readonly enrollments: readonly ActorEnrollmentListItem[];
   readonly totalItems: number;
 }
 
 export interface ActorEnrollmentHistoryItem extends LockedActorEnrollment {
   readonly updatedAt: string;
 }
+
+export interface ActorEnrollmentOrganizationHistoryItem extends ActorEnrollmentHistoryItem {
+  readonly organizationState: EnrollmentOrganizationState;
+  readonly archivedAt: Nullable<string>;
+  readonly organizationVersion: string;
+}
+
+export type ActorEnrollmentListItem =
+  ActorEnrollmentHistoryItem | ActorEnrollmentOrganizationHistoryItem;
 
 export interface MyLearningItem {
   readonly enrollmentTarget: string;
@@ -28,6 +41,9 @@ export interface MyLearningItem {
   readonly accessState: MyLearningAccessState;
   readonly restrictionNotice: Nullable<string>;
   readonly updatedAt: string;
+  readonly organizationState?: EnrollmentOrganizationState;
+  readonly archivedAt?: Nullable<string>;
+  readonly organizationVersion?: string;
 }
 
 export interface MyLearningPage {

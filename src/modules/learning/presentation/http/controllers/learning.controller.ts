@@ -1,22 +1,40 @@
-import { Body, Controller, Get, Header, Param, Put, Query, Req, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  HttpStatus,
+  Param,
+  Put,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiExtraModels, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
 
 import { ProblemDetailsDto } from '#shared/http/problem-details';
+import { PublicProblemException } from '#shared/http/public-problem.exception';
 import { CurrentAuthenticatedIdentity } from '../../../../identity/presentation/http/decorators/current-authenticated-identity.decorator';
 import { CurrentAuthenticatedSession } from '../../../../identity/presentation/http/decorators/current-authenticated-session.decorator';
 import type { AuthenticatedSessionContext } from '../../../../identity/application/authentication/contracts/identity-authentication.contracts';
 import { LearningCurriculumService } from '../../../application/services/learning-curriculum.service';
 import { LessonProgressService } from '../../../application/services/lesson-progress.service';
-import { MyLearningService } from '../../../application/services/my-learning.service';
+import {
+  MyLearningOrganizationUnavailableError,
+  MyLearningService,
+} from '../../../application/services/my-learning.service';
+import { LearningOrganizationService } from '../../../application/services/learning-organization.service';
 import {
   EnrollmentTargetParamDto,
   MyLearningQueryDto,
   SetLessonProgressRequestDto,
+  SetEnrollmentOrganizationRequestDto,
   StableLessonParamDto,
 } from '../dto/learning.request.dto';
 import {
   LearningCurriculumResponseDto,
+  EnrollmentOrganizationResponseDto,
   LessonProgressResponseDto,
   MyLearningResponseDto,
 } from '../dto/learning.response.dto';
@@ -32,6 +50,7 @@ import {
   ApiGetLessonProgress,
   ApiListMyLearning,
   ApiSetLessonProgress,
+  ApiSetEnrollmentOrganization,
 } from '../metadata/learning.openapi';
 
 @ApiTags('learning')
@@ -42,6 +61,7 @@ export class LearningController {
     private readonly myLearning: MyLearningService,
     private readonly curriculum: LearningCurriculumService,
     private readonly progress: LessonProgressService,
+    private readonly organization: LearningOrganizationService,
   ) {}
 
   @Get()
@@ -55,7 +75,46 @@ export class LearningController {
   ): Promise<MyLearningResponseDto> {
     LearningTransportMapper.requireNoBody(request);
     const input = LearningTransportMapper.toList(actorId, query);
-    return LearningResponseMapper.toList(await this.myLearning.list(input), input);
+    try {
+      return LearningResponseMapper.toList(await this.myLearning.list(input), input);
+    } catch (error: unknown) {
+      if (error instanceof MyLearningOrganizationUnavailableError) {
+        throw new PublicProblemException(
+          HttpStatus.SERVICE_UNAVAILABLE,
+          'LEARNING_ORGANIZATION_UNAVAILABLE',
+        );
+      }
+      throw error;
+    }
+  }
+
+  @Put('enrollments/:enrollmentTarget/organization')
+  @Header('Cache-Control', 'no-store')
+  @UseGuards(LearningAuthenticatedCsrfGuard)
+  @ApiSetEnrollmentOrganization()
+  public async setOrganization(
+    @CurrentAuthenticatedSession() session: AuthenticatedSessionContext,
+    @Param() params: EnrollmentTargetParamDto,
+    @Body() body: SetEnrollmentOrganizationRequestDto,
+    @Req() request: Request,
+  ): Promise<EnrollmentOrganizationResponseDto> {
+    LearningTransportMapper.requireNoQuery(request);
+    const result = await this.organization.execute(
+      LearningTransportMapper.toSetOrganization(session.userId, params, body),
+    );
+    if (result.kind === 'NOT_FOUND') {
+      throw new PublicProblemException(HttpStatus.NOT_FOUND, 'LEARNING_TARGET_NOT_FOUND');
+    }
+    if (result.kind === 'CONFLICT') {
+      throw new PublicProblemException(HttpStatus.CONFLICT, 'LEARNING_ORGANIZATION_CONFLICT');
+    }
+    if (result.kind === 'UNAVAILABLE') {
+      throw new PublicProblemException(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'LEARNING_ORGANIZATION_UNAVAILABLE',
+      );
+    }
+    return LearningResponseMapper.toOrganization(result.organization);
   }
 
   @Get('enrollments/:enrollmentTarget/curriculum')
