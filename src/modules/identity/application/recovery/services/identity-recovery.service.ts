@@ -127,7 +127,14 @@ export class IdentityRecoveryService implements OnModuleDestroy {
           });
           // No user lock is acquired after the cross-user, skip-locked maintenance pass.
           await scope.passwordResetTokens.pruneExpired();
-          return { tokenId, intentId, userId: user.id, rawToken, expiresAt };
+          return {
+            tokenId,
+            intentId,
+            userId: user.id,
+            recipient: user.normalizedEmail,
+            rawToken,
+            expiresAt,
+          };
         },
       });
       if (issued === null) return;
@@ -137,6 +144,7 @@ export class IdentityRecoveryService implements OnModuleDestroy {
           this.delivery.deliver({
             intentId: issued.intentId,
             userId: issued.userId,
+            recipient: issued.recipient,
             rawToken: issued.rawToken,
             expiresAt: issued.expiresAt,
           }),

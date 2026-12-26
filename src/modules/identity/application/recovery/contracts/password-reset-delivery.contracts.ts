@@ -3,6 +3,7 @@ export const PASSWORD_RESET_DELIVERY_PORT = Symbol('PasswordResetDeliveryPort');
 export interface PasswordResetDelivery {
   readonly intentId: string;
   readonly userId: string;
+  readonly recipient: string;
   readonly rawToken: string;
   readonly expiresAt: Date;
 }

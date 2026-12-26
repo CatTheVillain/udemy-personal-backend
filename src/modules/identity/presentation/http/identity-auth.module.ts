@@ -8,6 +8,7 @@ import { ScryptPasswordHasher } from '../../application/credentials/services/pas
 import { PASSWORD_RESET_DELIVERY_PORT } from '../../application/recovery/contracts/password-reset-delivery.contracts';
 import { IdentityRecoveryService } from '../../application/recovery/services/identity-recovery.service';
 import { IdentityPersistenceModule } from '../../infrastructure/persistence/composition/identity-persistence.module';
+import { ResendPasswordResetDeliveryAdapter } from '../../infrastructure/recovery/resend-password-reset-delivery.adapter';
 import { UnavailablePasswordResetDeliveryAdapter } from '../../infrastructure/recovery/unavailable-password-reset-delivery.adapter';
 import { IdentityAuthController } from './controllers/identity-auth.controller';
 import { IdentityRecoveryController } from './controllers/identity-recovery.controller';
@@ -30,7 +31,16 @@ import { PreAuthCsrfGuard } from './guards/pre-auth-csrf.guard';
       useFactory: (): IdentityAuthConfig => IdentityAuthConfig.from(process.env),
     },
     { provide: IDENTITY_CLOCK, useClass: SystemIdentityClock },
-    { provide: PASSWORD_RESET_DELIVERY_PORT, useClass: UnavailablePasswordResetDeliveryAdapter },
+    {
+      provide: PASSWORD_RESET_DELIVERY_PORT,
+      inject: [IdentityAuthConfig],
+      useFactory: (config: IdentityAuthConfig) => {
+        const delivery = config.passwordResetDelivery;
+        return delivery === undefined
+          ? new UnavailablePasswordResetDeliveryAdapter()
+          : new ResendPasswordResetDeliveryAdapter(delivery);
+      },
+    },
   ],
   exports: [AuthenticatedCsrfGuard, AuthenticatedReadGuard, IdentityAuthenticationService],
 })
