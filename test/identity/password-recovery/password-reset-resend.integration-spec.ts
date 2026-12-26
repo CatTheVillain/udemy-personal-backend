@@ -86,8 +86,11 @@ describe('Password-reset Resend staging delivery', () => {
   });
 
   it('PB-AC-05 keeps disabled delivery fail-closed and preserves the neutral request response', async () => {
-    await restartApplication({ PASSWORD_RESET_DELIVERY_MODE: 'disabled' });
     const disabledRecipient = 'phase-b-disabled-recipient@example.test';
+    await restartApplication({
+      PASSWORD_RESET_DELIVERY_MODE: 'disabled',
+      PASSWORD_RESET_DELIVERY_ALLOWED_RECIPIENT: disabledRecipient,
+    });
     await register(disabledRecipient);
 
     const accepted = await http()
@@ -115,8 +118,11 @@ describe('Password-reset Resend staging delivery', () => {
   });
 
   it('PB-AC-05 keeps a non-staging deployment fail-closed with zero outbound requests', async () => {
-    await restartApplication({ DEPLOYMENT_STAGE: 'production' });
     const nonStagingRecipient = 'phase-b-non-staging-recipient@example.test';
+    await restartApplication({
+      DEPLOYMENT_STAGE: 'production',
+      PASSWORD_RESET_DELIVERY_ALLOWED_RECIPIENT: nonStagingRecipient,
+    });
     await register(nonStagingRecipient);
 
     const accepted = await http()
@@ -130,8 +136,11 @@ describe('Password-reset Resend staging delivery', () => {
   });
 
   it('PB-AC-05 keeps malformed Resend configuration fail-closed with zero outbound requests', async () => {
-    await restartApplication({ RESEND_API_KEY: 'malformed-resend-key' });
     const malformedConfigurationRecipient = 'phase-b-malformed-key-recipient@example.test';
+    await restartApplication({
+      RESEND_API_KEY: 'malformed-resend-key',
+      PASSWORD_RESET_DELIVERY_ALLOWED_RECIPIENT: malformedConfigurationRecipient,
+    });
     await register(malformedConfigurationRecipient);
 
     const accepted = await http()

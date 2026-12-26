@@ -94,6 +94,36 @@ describe('ResendPasswordResetDeliveryAdapter', () => {
     await expect(outcome).resolves.toBe('unknown');
   });
 
+  it('aborts a stalled accepted response body at the four-second adapter deadline', async () => {
+    jest.useFakeTimers();
+    let providerSignal: AbortSignal | undefined;
+    fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(
+        (_input: string | Request | URL, init?: RequestInit): Promise<Response> => {
+          providerSignal = init?.signal ?? undefined;
+          const body = new ReadableStream<Uint8Array>({
+            start(controller): void {
+              controller.enqueue(new TextEncoder().encode('{"id":"'));
+              providerSignal?.addEventListener('abort', () =>
+                controller.error(new Error('synthetic response body abort')),
+              );
+            },
+          });
+          return Promise.resolve(
+            new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }),
+          );
+        },
+      );
+    const outcome = new ResendPasswordResetDeliveryAdapter(configuration).deliver(delivery);
+
+    await jest.advanceTimersByTimeAsync(3_999);
+    expect(providerSignal?.aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(outcome).resolves.toBe('unknown');
+    expect(providerSignal?.aborted).toBe(true);
+  });
+
   it('performs no egress when the committed recipient is not the configured staging recipient', async () => {
     fetchSpy = jest
       .spyOn(globalThis, 'fetch')
