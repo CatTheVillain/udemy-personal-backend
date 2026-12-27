@@ -9,6 +9,7 @@ import {
 import type { Nullable } from '#shared/types/absence.types';
 import type { MyLearningAccessState } from '../../../domain/learning.types';
 import type { EnrollmentOrganizationState } from '../../../domain/learning.types';
+import type { SanitizedMarkdown } from '../../../../media/domain/media-markdown';
 
 export class MyLearningItemResponseDto {
   @ApiProperty({ format: 'uuid' }) declare public readonly enrollmentTarget: string;
@@ -100,4 +101,19 @@ export class LessonProgressDataDto {
 export class LessonProgressResponseDto extends ApiResponse<LessonProgressDataDto> {
   @ApiProperty({ type: () => LessonProgressDataDto })
   declare public readonly data: LessonProgressDataDto;
+}
+
+export class ProtectedLessonTextDataDto {
+  @ApiProperty({ enum: ['TEXT'] }) declare public readonly contentKind: 'TEXT';
+  @ApiProperty({
+    type: 'object',
+    additionalProperties: true,
+    description: 'The canonical sanitized Markdown document AST for the exact admitted revision.',
+  })
+  declare public readonly document: SanitizedMarkdown;
+}
+
+export class ProtectedLessonTextResponseDto extends ApiResponse<ProtectedLessonTextDataDto> {
+  @ApiProperty({ type: () => ProtectedLessonTextDataDto })
+  declare public readonly data: ProtectedLessonTextDataDto;
 }

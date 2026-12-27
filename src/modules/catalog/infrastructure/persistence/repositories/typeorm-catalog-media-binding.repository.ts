@@ -22,6 +22,13 @@ export class TypeOrmCatalogMediaBindingRepository {
     });
   }
 
+  public findBindings(catalogSnapshotId: string): Promise<readonly CatalogMediaBindingEntity[]> {
+    return this.rows.find({
+      where: { catalogSnapshotId },
+      order: { stableLessonId: 'ASC' },
+    });
+  }
+
   public lockBindings(catalogSnapshotId: string): Promise<readonly CatalogMediaBindingEntity[]> {
     return this.rows
       .createQueryBuilder('binding')

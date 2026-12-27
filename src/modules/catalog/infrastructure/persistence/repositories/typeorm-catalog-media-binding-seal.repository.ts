@@ -18,6 +18,10 @@ export class TypeOrmCatalogMediaBindingSealRepository {
     });
   }
 
+  public findSeal(catalogSnapshotId: string): Promise<Nullable<CatalogMediaBindingSealEntity>> {
+    return this.rows.findOne({ where: { catalogSnapshotId } });
+  }
+
   public async insertSeal(row: CatalogMediaBindingSealEntity): Promise<void> {
     await this.rows.insert(row);
   }

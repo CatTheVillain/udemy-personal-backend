@@ -25,6 +25,30 @@ export interface CatalogMediaBindingFound {
 export type CatalogMediaBindingReadResult =
   CatalogMediaBindingFound | { readonly kind: 'ABSENT' } | { readonly kind: 'VERSION_MISMATCH' };
 
+/** Server-derived key for the sealed immutable binding used by protected serving. */
+export interface ResolveCatalogAttestedMediaBindingInput {
+  readonly authorizedContentRevisionId: string;
+  readonly stableLessonId: string;
+}
+
+/** Private serving projection derived from the sealed Catalog rows. */
+export interface CatalogAttestedMediaBindingFound {
+  readonly kind: 'FOUND';
+  readonly courseId: string;
+  readonly authorizedContentRevisionId: string;
+  readonly stableLessonId: string;
+  readonly contentProvenanceId: string;
+  readonly contentRef: string;
+  readonly contentKind: MediaContentKind;
+  readonly lessonContentVersion: number;
+}
+
+export type CatalogAttestedMediaBindingReadResult =
+  | CatalogAttestedMediaBindingFound
+  | { readonly kind: 'ABSENT' }
+  | { readonly kind: 'NOT_READY' }
+  | { readonly kind: 'UNAVAILABLE' };
+
 export interface CatalogMediaBindingSealRow extends SealCatalogSnapshotForAcquisitionInput {
   readonly membershipCount: number;
   readonly bindingCount: number;

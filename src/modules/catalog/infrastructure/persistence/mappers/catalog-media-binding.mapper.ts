@@ -4,11 +4,13 @@ import type { MediaContentKind } from '../../../../media/application/contracts/m
 import {
   CatalogMediaBindingInvariantError,
   CatalogMediaBindingPreconditionError,
+  type CatalogAttestedMediaBindingReadResult,
   type CatalogMediaBindingAbsentFact,
   type CatalogMediaBindingLockResult,
   type CatalogMediaBindingObservationSet,
   type CatalogMediaBindingReadResult,
   type CatalogMediaBindingSealContext,
+  type ResolveCatalogAttestedMediaBindingInput,
   type CatalogMediaBindingSealRow,
   type InsertCatalogMediaBindingRow,
   type SealCatalogMediaBindingInput,
@@ -219,6 +221,36 @@ export class CatalogMediaBindingMapper implements CatalogMediaBindingObservation
       contentRef: row.contentRef,
       lessonContentVersion,
       contentKind: row.contentKind,
+    };
+  }
+
+  public mapAttestedRead(
+    context: CatalogMediaBindingSealContext,
+    input: ResolveCatalogAttestedMediaBindingInput,
+    row: Nullable<CatalogMediaBindingEntity>,
+  ): CatalogAttestedMediaBindingReadResult {
+    if (row === null) return { kind: 'ABSENT' };
+    const lessonContentVersion = this.assertStoredBinding(row);
+    const member = context.members.find(
+      (candidate) => candidate.stableLessonId === row.stableLessonId,
+    );
+    if (
+      context.catalogSnapshotId !== input.authorizedContentRevisionId ||
+      row.catalogSnapshotId !== input.authorizedContentRevisionId ||
+      row.stableLessonId !== input.stableLessonId ||
+      member === undefined ||
+      member.contentProvenanceId !== row.contentProvenanceId
+    )
+      throw new CatalogMediaBindingInvariantError('SEALED_ROW_CORRUPT');
+    return {
+      kind: 'FOUND',
+      courseId: context.courseId,
+      authorizedContentRevisionId: row.catalogSnapshotId,
+      stableLessonId: row.stableLessonId,
+      contentProvenanceId: row.contentProvenanceId,
+      contentRef: row.contentRef,
+      contentKind: row.contentKind,
+      lessonContentVersion,
     };
   }
 

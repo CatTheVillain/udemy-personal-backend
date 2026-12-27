@@ -3,12 +3,14 @@ import type {
   MediaCatalogBindingConstructResult,
 } from '../../../media/application/contracts/media-catalog-binding.contracts';
 import type {
+  CatalogAttestedMediaBindingReadResult,
   CatalogMediaBindingCaptureAttempt,
   CatalogMediaBindingLockResult,
   CatalogMediaBindingObservationSet,
   CatalogMediaBindingReadResult,
   CatalogMediaBindingSealContext,
   ResolveCatalogMediaBindingInput,
+  ResolveCatalogAttestedMediaBindingInput,
   SealCatalogMediaBindingInput,
   SealCatalogMediaBindingResult,
   SealCatalogSnapshotForAcquisitionInput,
@@ -27,6 +29,13 @@ export interface CatalogMediaBindingSealPort {
 /** Resolves one immutable key within the current caller transaction. */
 export interface CatalogMediaBindingReadPort {
   resolve(input: ResolveCatalogMediaBindingInput): Promise<CatalogMediaBindingReadResult>;
+}
+
+/** Private sealed projection for a previously authorized Learning selection. */
+export interface CatalogAttestedMediaReadPort {
+  resolveAttestedExact(
+    input: ResolveCatalogAttestedMediaBindingInput,
+  ): Promise<CatalogAttestedMediaBindingReadResult>;
 }
 
 /**

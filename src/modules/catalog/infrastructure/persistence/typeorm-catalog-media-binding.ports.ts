@@ -4,14 +4,17 @@ import {
   CatalogMediaBindingInvariantError,
   CatalogMediaBindingPreconditionError,
   CatalogMediaBindingUnavailableError,
+  type CatalogAttestedMediaBindingReadResult,
   type CatalogMediaBindingLockResult,
   type CatalogMediaBindingReadResult,
   type ResolveCatalogMediaBindingInput,
+  type ResolveCatalogAttestedMediaBindingInput,
   type SealCatalogMediaBindingInput,
   type SealCatalogMediaBindingResult,
   type SealCatalogSnapshotForAcquisitionInput,
 } from '../../application/contracts/catalog-media-binding.contracts';
 import type {
+  CatalogAttestedMediaReadPort,
   CatalogMediaBindingReadPort,
   CatalogMediaBindingSealPort,
   CatalogMediaBindingSnapshotPort,
@@ -130,6 +133,50 @@ export class TypeOrmCatalogMediaBindingReadPort implements CatalogMediaBindingRe
     } catch (error) {
       if (error instanceof CatalogMediaBindingInvariantError) throw error;
       throw new CatalogMediaBindingUnavailableError('REPOSITORY_FAILURE');
+    }
+  }
+}
+
+/**
+ * Resolves an exact serving tuple only after validating the complete immutable
+ * Catalog seal with the same active transaction manager.
+ */
+export class TypeOrmCatalogAttestedMediaReadPort implements CatalogAttestedMediaReadPort {
+  public constructor(
+    private readonly manager: EntityManager,
+    private readonly source: TypeOrmCatalogMediaBindingSourceRepository,
+    private readonly bindings: TypeOrmCatalogMediaBindingRepository,
+    private readonly seals: TypeOrmCatalogMediaBindingSealRepository,
+    private readonly mapper: CatalogMediaBindingMapper,
+  ) {}
+
+  public async resolveAttestedExact(
+    input: ResolveCatalogAttestedMediaBindingInput,
+  ): Promise<CatalogAttestedMediaBindingReadResult> {
+    if (
+      !hasActiveCatalogMediaBindingTransaction(this.manager) ||
+      !isUuid(input?.authorizedContentRevisionId) ||
+      !isUuid(input.stableLessonId)
+    )
+      return { kind: 'UNAVAILABLE' };
+
+    const authorizedContentRevisionId = input.authorizedContentRevisionId.toLowerCase();
+    const stableLessonId = input.stableLessonId.toLowerCase();
+    try {
+      const source = await this.source.describeForAttestedRead(authorizedContentRevisionId);
+      if (source === null) return { kind: 'ABSENT' };
+      const bindings = await this.bindings.findBindings(authorizedContentRevisionId);
+      const seal = await this.seals.findSeal(authorizedContentRevisionId);
+      const sealed = this.mapper.mapSealContext(source, bindings, seal);
+      if (!sealed.isSealed) return { kind: 'NOT_READY' };
+      const row = bindings.find((candidate) => candidate.stableLessonId === stableLessonId) ?? null;
+      return this.mapper.mapAttestedRead(
+        sealed.context,
+        { authorizedContentRevisionId, stableLessonId },
+        row,
+      );
+    } catch {
+      return { kind: 'UNAVAILABLE' };
     }
   }
 }

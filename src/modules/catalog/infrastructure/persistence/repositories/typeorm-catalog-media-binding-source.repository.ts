@@ -1,5 +1,6 @@
 import { EntityManager } from 'typeorm';
 
+import type { Nullable } from '#shared/types/absence.types';
 import type { CatalogMediaBindingPreparationIdentity } from '../../../application/contracts/catalog-media-binding-preparation.contracts';
 import {
   CatalogMediaBindingInvariantError,
@@ -36,6 +37,25 @@ export class TypeOrmCatalogMediaBindingSourceRepository {
       )
         throw error;
       throw new CatalogMediaBindingUnavailableError('LOCK_FAILURE');
+    }
+  }
+
+  /** Read-only immutable source projection for a previously authorized revision. */
+  public async describeForAttestedRead(
+    catalogSnapshotId: string,
+  ): Promise<Nullable<CatalogMediaBindingSource>> {
+    try {
+      const revision = await this.manager.getRepository(CourseRevisionEntity).findOne({
+        where: { id: catalogSnapshotId },
+      });
+      if (revision === null || revision.lifecycle !== 'ACCEPTED') return null;
+      const lessons = await this.manager.getRepository(CourseRevisionLessonEntity).find({
+        where: { courseRevisionId: revision.id },
+        order: { stableLessonId: 'ASC' },
+      });
+      return { courseId: revision.courseId, catalogSnapshotId: revision.id, lessons };
+    } catch {
+      throw new CatalogMediaBindingUnavailableError('REPOSITORY_FAILURE');
     }
   }
 

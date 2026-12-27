@@ -150,7 +150,10 @@ function headingContent(source: string): string {
 }
 
 /** Checks the closed document and its nonblank content for authoring and persisted readiness. */
-export function isSanitizedMediaMarkdown(document: unknown, sourceByteLimit: number): boolean {
+export function isSanitizedMediaMarkdown(
+  document: unknown,
+  sourceByteLimit: number,
+): document is SanitizedMarkdown {
   if (!isMarkdownRecord(document) || !hasKeys(document, 'blocks')) return false;
 
   let remainingTextBytes = sourceByteLimit;
