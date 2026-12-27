@@ -1,7 +1,15 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  request as createHttpRequest,
+  type ClientRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 
 import type { INestApplication } from '@nestjs/common';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Test as NestTest } from '@nestjs/testing';
 import type { DataSource, QueryRunner } from 'typeorm';
 import request, { type Response } from 'supertest';
@@ -113,6 +121,43 @@ describe('MDI-002 protected lesson content HTTP', () => {
     expect(admit).not.toHaveBeenCalled();
     expect(reader.inspect).not.toHaveBeenCalled();
     expectNoFileMetadata(response);
+  });
+
+  it.each([
+    ['malformed JSON', '{', 400, 'REQUEST_INVALID'],
+    [
+      'oversized JSON',
+      JSON.stringify({ padding: 'x'.repeat(128 * 1024) }),
+      413,
+      'PAYLOAD_TOO_LARGE',
+    ],
+  ] as const)(
+    'MDI2-AC-05: marks parser-level %s failure on protected content private and no-store',
+    async (_label, body, status, code) => {
+      const response = await request(app.getHttpServer())
+        .get(CONTENT_PATH(randomUUID(), randomUUID()))
+        .set('Content-Type', 'application/json')
+        .send(body)
+        .expect(status);
+
+      expect(response.headers['cache-control']).toBe('private, no-store');
+      expectPrivateProblem(response, code);
+      expect(admit).not.toHaveBeenCalled();
+      expect(reader.inspect).not.toHaveBeenCalled();
+      expect(reader.open).not.toHaveBeenCalled();
+      expectNoFileMetadata(response);
+    },
+  );
+
+  it('MDI2-AC-05: keeps parser-level cache policy isolated from unrelated routes', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/api/v1/hello')
+      .set('Content-Type', 'application/json')
+      .send('{')
+      .expect(400);
+
+    expect(response.headers['cache-control']).toBeUndefined();
+    expectProblem(response, 'REQUEST_INVALID');
   });
 
   it.each([
@@ -354,6 +399,124 @@ describe('MDI-002 protected lesson content HTTP', () => {
     expect(response.headers['content-range']).toBe(`bytes 2-5/${FILE_BYTES.length}`);
     expect(response.headers['content-length']).toBe('4');
     expect(reader.open).toHaveBeenCalledWith(expect.any(Object), { start: 2, end: 5 });
+  });
+
+  it('MDI2-AC-05: documents PDF and video binary content for a 206 file interval', () => {
+    const document = SwaggerModule.createDocument(
+      app,
+      new DocumentBuilder().setTitle('Udemy Personal Backend').build(),
+    );
+    const response =
+      document.paths[
+        '/api/v1/learning/enrollments/{enrollmentTarget}/lessons/{stableLessonId}/content'
+      ]?.get?.responses['206'];
+
+    expect(response).toMatchObject({
+      content: {
+        'application/pdf': { schema: { type: 'string', format: 'binary' } },
+        'video/mp4': { schema: { type: 'string', format: 'binary' } },
+      },
+      headers: {
+        'Accept-Ranges': expect.any(Object),
+        'Cache-Control': expect.any(Object),
+        'Content-Disposition': expect.any(Object),
+        'Content-Range': expect.any(Object),
+      },
+    });
+  });
+
+  it('MDI2-AC-05: turns a reader error before bytes into a private unavailable problem', async () => {
+    const actor = await authenticateLearningActor(app, database.source);
+    admit.mockResolvedValueOnce(admittedFile());
+    reader.inspect.mockResolvedValueOnce({
+      kind: 'READY',
+      byteLength: FILE_BYTES.length,
+      wholeSupported: true,
+      rangeSupported: true,
+    });
+    reader.open.mockResolvedValueOnce({ kind: 'OPEN', body: failingBody() });
+
+    const response = await withIdentity(
+      request(app.getHttpServer()).get(CONTENT_PATH(randomUUID(), randomUUID())),
+      actor,
+    ).expect(503);
+
+    expectPrivateProblem(response, 'LESSON_DELIVERY_UNAVAILABLE');
+    expectNoFileMetadata(response);
+  });
+
+  it.each([
+    ['whole file', undefined],
+    ['byte range', 'bytes=0-3'],
+  ] as const)(
+    'MDI2-AC-05: destroys the opened %s reader after a client disconnect',
+    async (_label, range) => {
+      const actor = await authenticateLearningActor(app, database.source);
+      const source = disconnectableBody(FILE_BYTES.subarray(0, 1));
+      const sourceClosed = closeOf(source);
+      admit.mockResolvedValueOnce(admittedFile());
+      reader.inspect.mockResolvedValueOnce({
+        kind: 'READY',
+        byteLength: FILE_BYTES.length,
+        wholeSupported: true,
+        rangeSupported: true,
+      });
+      reader.open.mockResolvedValueOnce({ kind: 'OPEN', body: source });
+
+      await abortAfterFirstBodyChunk(
+        app,
+        actor.cookie,
+        CONTENT_PATH(randomUUID(), randomUUID()),
+        range,
+      );
+
+      await expect(
+        awaitLatchWithin(sourceClosed, 'Expected disconnected protected body to close.'),
+      ).resolves.toBeUndefined();
+      expect(reader.open).toHaveBeenCalledWith(
+        expect.any(Object),
+        range === undefined ? undefined : { start: 0, end: 3 },
+      );
+      expect(source.destroyed).toBe(true);
+    },
+  );
+
+  it('MDI2-AC-05: destroys a body opened after its client disconnects before open resolves', async () => {
+    const actor = await authenticateLearningActor(app, database.source);
+    const openReached = testLatch();
+    const source = disconnectableBody(FILE_BYTES.subarray(0, 1));
+    const sourceClosed = closeOf(source);
+    admit.mockResolvedValueOnce(admittedFile());
+    reader.inspect.mockResolvedValueOnce({
+      kind: 'READY',
+      byteLength: FILE_BYTES.length,
+      wholeSupported: true,
+      rangeSupported: true,
+    });
+    reader.open.mockImplementationOnce(async () => {
+      await openReached.pause();
+      return { kind: 'OPEN', body: source };
+    });
+
+    const path = CONTENT_PATH(randomUUID(), randomUUID());
+    const responseClosed = closeOfProtectedResponse(app, path);
+    const client = await startProtectedDownload(app, actor.cookie, path);
+    try {
+      await awaitLatchWithin(openReached.reached, 'Expected the protected reader open operation.');
+      client.once('error', () => undefined);
+      client.destroy();
+      await awaitLatchWithin(responseClosed, 'Expected the disconnected server response to close.');
+      openReached.release();
+
+      await expect(
+        awaitLatchWithin(sourceClosed, 'Expected late-opened disconnected body to close.'),
+      ).resolves.toBeUndefined();
+      expect(reader.open).toHaveBeenCalledTimes(1);
+      expect(source.destroyed).toBe(true);
+    } finally {
+      client.destroy();
+      openReached.release();
+    }
   });
 
   it('MDI2-AC-05: evaluates malformed Range only after proven capability and maps it to 416', async () => {
@@ -697,8 +860,12 @@ async function diagnosticLatchOperation(
 }
 
 function expectPrivateProblem(response: Response, code: string): void {
-  expect(response.type).toBe('application/problem+json');
   expect(response.headers['cache-control']).toBe('private, no-store');
+  expectProblem(response, code);
+}
+
+function expectProblem(response: Response, code: string): void {
+  expect(response.type).toBe('application/problem+json');
   expect(response.body).toMatchObject({ code, status: response.status });
 }
 
@@ -708,4 +875,107 @@ function expectNoFileMetadata(response: Response): void {
   expect(response.headers['content-range']).toBeUndefined();
   expect(response.headers['accept-ranges']).toBeUndefined();
   expect(response.headers['content-disposition']).toBeUndefined();
+}
+
+function disconnectableBody(chunk: Buffer): Readable {
+  let emitted = false;
+  return new Readable({
+    read(): void {
+      if (emitted) return;
+      emitted = true;
+      this.push(chunk);
+    },
+  });
+}
+
+function failingBody(): Readable {
+  return new Readable({
+    read(): void {
+      this.destroy(new Error('Synthetic protected reader failure.'));
+    },
+  });
+}
+
+function closeOf(stream: Readable): Promise<void> {
+  return new Promise((resolve) => {
+    stream.once('close', resolve);
+  });
+}
+
+function closeOfProtectedResponse(application: INestApplication, path: string): Promise<void> {
+  const server = application.getHttpServer();
+  return new Promise((resolve) => {
+    const observe = (request: IncomingMessage, response: ServerResponse): void => {
+      if (request.url !== path) return;
+      server.off('request', observe);
+      response.once('close', resolve);
+    };
+    server.on('request', observe);
+  });
+}
+
+async function awaitLatchWithin(latch: Promise<void>, message: string): Promise<void> {
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      latch,
+      new Promise<void>((_resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error(message)), 5000);
+      }),
+    ]);
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
+  }
+}
+
+async function abortAfterFirstBodyChunk(
+  application: INestApplication,
+  cookie: string,
+  path: string,
+  range: string | undefined,
+): Promise<void> {
+  const client = await startProtectedDownload(application, cookie, path, range);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error('Expected protected download to emit a body chunk before timeout.'));
+      }, 5000);
+      client.once('response', (response) => {
+        response.once('data', () => {
+          clearTimeout(timer);
+          client.destroy();
+          resolve();
+        });
+        response.once('error', (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+      });
+      client.once('error', () => undefined);
+    });
+  } finally {
+    client.destroy();
+  }
+}
+
+async function startProtectedDownload(
+  application: INestApplication,
+  cookie: string,
+  path: string,
+  range?: string,
+): Promise<ClientRequest> {
+  await application.listen(0, '127.0.0.1');
+  const address = application.getHttpServer().address();
+  if (address === null || typeof address === 'string') {
+    throw new Error('Expected the isolated HTTP application to listen on a TCP address.');
+  }
+  const headers: Record<string, string> = { Cookie: cookie };
+  if (range !== undefined) headers.Range = range;
+  return createHttpRequest({
+    hostname: '127.0.0.1',
+    port: (address as AddressInfo).port,
+    path,
+    method: 'GET',
+    headers,
+  }).end();
 }

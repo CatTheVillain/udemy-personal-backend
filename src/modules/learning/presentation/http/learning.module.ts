@@ -14,7 +14,6 @@ import {
   LearningAuthenticatedReadGuard,
 } from './guards/learning-authentication.guard';
 import { setDirectFreeNoStore } from './middleware/direct-free-no-store.middleware';
-import { setProtectedLessonContentNoStore } from './middleware/protected-lesson-content-no-store.middleware';
 
 @Module({
   imports: [
@@ -36,9 +35,5 @@ import { setProtectedLessonContentNoStore } from './middleware/protected-lesson-
 export class LearningModule implements NestModule {
   public configure(consumer: MiddlewareConsumer): void {
     consumer.apply(setDirectFreeNoStore).forRoutes(DirectFreeAcquisitionController);
-    consumer.apply(setProtectedLessonContentNoStore).forRoutes({
-      path: 'learning/enrollments/:enrollmentTarget/lessons/:stableLessonId/content',
-      method: RequestMethod.GET,
-    });
   }
 }

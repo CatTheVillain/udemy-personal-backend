@@ -15,6 +15,7 @@ import {
 } from '@nestjs/common';
 import { ApiExtraModels, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
+import { Readable } from 'node:stream';
 
 import { ProblemDetailsDto } from '#shared/http/problem-details';
 import { PublicProblemException } from '#shared/http/public-problem.exception';
@@ -227,11 +228,34 @@ export class LearningController {
       requestedRange === undefined
         ? undefined
         : parseSingleByteRange(requestedRange, file.byteLength);
-    const opened = await this.openProtectedFile(file, interval);
+    if (response.destroyed) return this.emptyDisconnectedStream();
+    let opened: MediaProtectedFileOpenResult;
+    try {
+      opened = await this.openProtectedFile(file, interval);
+    } catch (error: unknown) {
+      if (response.destroyed) return this.emptyDisconnectedStream();
+      throw error;
+    }
+    if (response.destroyed) {
+      if (opened.kind === 'OPEN') this.disposeDisconnectedProtectedBody(opened.body);
+      return this.emptyDisconnectedStream();
+    }
     if (opened.kind === 'OBJECT_ABSENT') {
       throw new PublicProblemException(HttpStatus.NOT_FOUND, 'LESSON_CONTENT_NOT_AVAILABLE');
     }
     if (opened.kind === 'UNAVAILABLE') this.throwDeliveryUnavailable();
+    const openedBody = opened.body;
+
+    const onResponseClose = (): void => {
+      openedBody.destroy();
+    };
+    const releaseResponseClose = (): void => {
+      response.off('close', onResponseClose);
+    };
+    openedBody.once('end', releaseResponseClose);
+    openedBody.once('close', releaseResponseClose);
+    openedBody.once('error', releaseResponseClose);
+    response.once('close', onResponseClose);
 
     const length = interval === undefined ? file.byteLength : interval.end - interval.start + 1;
     response.status(interval === undefined ? HttpStatus.OK : HttpStatus.PARTIAL_CONTENT);
@@ -243,13 +267,14 @@ export class LearningController {
         `bytes ${interval.start}-${interval.end}/${file.byteLength}`,
       );
     }
-    const stream = new StreamableFile(opened.body, {
+    const stream = new StreamableFile(openedBody, {
       disposition: 'attachment',
       length,
       type: file.contentKind === 'PDF' ? 'application/pdf' : 'video/mp4',
     });
     stream.setErrorLogger(() => undefined);
     stream.setErrorHandler((_error, streamResponse) => {
+      releaseResponseClose();
       if (streamResponse.destroyed) return;
       if (streamResponse.headersSent) {
         (streamResponse as Response).destroy();
@@ -344,6 +369,20 @@ export class LearningController {
     } catch {
       this.throwDeliveryUnavailable();
     }
+  }
+
+  private disposeDisconnectedProtectedBody(body: Readable): void {
+    const discardError = (): void => undefined;
+    const releaseDiscardError = (): void => {
+      body.off('error', discardError);
+    };
+    body.once('error', discardError);
+    body.once('close', releaseDiscardError);
+    body.destroy();
+  }
+
+  private emptyDisconnectedStream(): StreamableFile {
+    return new StreamableFile(Readable.from([]));
   }
 }
 

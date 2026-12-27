@@ -139,6 +139,10 @@ export function ApiGetProtectedLessonContent(): MethodDecorator {
     ),
     ApiPartialContentResponse({
       description: 'A requested interval of an admitted file.',
+      content: {
+        'application/pdf': { schema: { type: 'string', format: 'binary' } },
+        'video/mp4': { schema: { type: 'string', format: 'binary' } },
+      },
       headers: protectedFileHeaders(true),
     }),
     ApiOkResponse({
