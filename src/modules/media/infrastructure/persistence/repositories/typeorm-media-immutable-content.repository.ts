@@ -9,12 +9,18 @@ import type {
   MediaReadExactContentResult,
   MediaRecordFileReady,
 } from '../../../application/contracts/media-immutable-content.contracts';
+import { MEDIA_DOCUMENT_BYTES } from '../../../application/contracts/media-source.contracts';
+import type {
+  MediaServingExactReadResult,
+  MediaServingTrustedTuple,
+} from '../../../application/contracts/media-serving-read.contracts';
 import type {
   MediaContentReadiness,
   MediaGenerationRepository,
   MediaReadinessGeneration,
 } from '../../../application/interfaces/media-immutable-content.persistence';
 import type { SanitizedMarkdown } from '../../../domain/media-markdown';
+import { isSanitizedMediaMarkdown } from '../../../domain/media-markdown';
 import {
   MediaImmutableContentPersistenceMapper as Mapper,
   type MediaContentIdentityRow,
@@ -41,6 +47,19 @@ export interface MediaNewImmutableContentRow {
   readonly expectedByteLength: Nullable<number>;
   readonly document: Nullable<SanitizedMarkdown>;
   readonly textChecksum: Nullable<string>;
+}
+
+interface MediaServingRow {
+  readonly content_kind: 'TEXT' | 'VIDEO' | 'PDF';
+  readonly state: string;
+  readonly text_document: unknown;
+  readonly generation_id: string;
+  readonly receipt_id: Nullable<string>;
+  readonly object_identity: Nullable<string>;
+  readonly sha256: Nullable<string>;
+  readonly byte_length: Nullable<string>;
+  readonly proof_present: boolean;
+  readonly durable_file_ready: Nullable<boolean>;
 }
 
 export class TypeOrmMediaImmutableContentRepository implements MediaGenerationRepository {
@@ -175,6 +194,68 @@ export class TypeOrmMediaImmutableContentRepository implements MediaGenerationRe
   public async readExact(input: MediaReadExactContent): Promise<MediaReadExactContentResult> {
     const [row] = await this.findExactRows(input, false, null, input.bindingVersion);
     return row === undefined ? { kind: 'ABSENT' } : Mapper.toExactContent(row);
+  }
+
+  /** Reads the private serving descriptor from the caller's active authorization manager. */
+  public async readExactForServing(
+    input: MediaServingTrustedTuple,
+  ): Promise<MediaServingExactReadResult> {
+    try {
+      const [row] = await this.manager.query<MediaServingRow[]>(
+        `SELECT g.content_kind, g.state, g.text_document, g.id AS generation_id,
+                r.id AS receipt_id, r.object_identity, r.sha256, r.byte_length,
+                (proof.receipt_id IS NOT NULL) AS proof_present,
+                (proof.verified AND proof.exact AND proof.current_fence AND proof.committed) AS durable_file_ready
+           FROM ${this.table} g
+           LEFT JOIN ${this.schema}.media_finalize_receipts r
+             ON r.id = g.ready_receipt_id AND r.generation_id = g.id
+           LEFT JOIN ${this.schema}.media_file_finalize_facts proof
+             ON proof.receipt_id = r.id AND proof.generation_id = g.id
+          WHERE g.course_id = $1 AND g.course_revision_id = $2 AND g.stable_lesson_id = $3
+            AND g.content_provenance_id = $4 AND g.content_ref::text = $5
+            AND g.content_kind = $6 AND g.binding_version = $7`,
+        [
+          input.courseId,
+          input.authorizedContentRevisionId,
+          input.stableLessonId,
+          input.contentProvenanceId,
+          input.contentRef,
+          input.contentKind,
+          input.lessonContentVersion,
+        ],
+      );
+      if (row === undefined) return { kind: 'ABSENT' };
+      if (row.state !== 'READY') return { kind: 'NOT_READY' };
+      if (row.content_kind === 'TEXT') {
+        return isSanitizedMediaMarkdown(row.text_document, MEDIA_DOCUMENT_BYTES)
+          ? { kind: 'READY_TEXT', document: row.text_document }
+          : { kind: 'NOT_READY' };
+      }
+      // No durable receipt/proof is a readiness absence; a present proof whose
+      // immutable terminal facts do not reconcile is an unsafe serving failure.
+      if (row.receipt_id === null || !row.proof_present) return { kind: 'NOT_READY' };
+      if (
+        row.durable_file_ready !== true ||
+        row.object_identity === null ||
+        row.sha256 === null ||
+        row.byte_length === null
+      )
+        return { kind: 'UNAVAILABLE' };
+      const byteLength = Number(row.byte_length);
+      if (!Number.isSafeInteger(byteLength) || byteLength <= 0) return { kind: 'UNAVAILABLE' };
+      return {
+        kind: 'READY_FILE',
+        file: {
+          generationId: row.generation_id,
+          receiptId: row.receipt_id,
+          objectIdentity: row.object_identity,
+          sha256: row.sha256,
+          byteLength,
+        },
+      };
+    } catch {
+      return { kind: 'UNAVAILABLE' };
+    }
   }
 
   private async findExactRows(

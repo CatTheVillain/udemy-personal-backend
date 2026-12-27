@@ -3,6 +3,8 @@ import type { Nullable } from '#shared/types/absence.types';
 import { EntityManager, Repository } from 'typeorm';
 
 import { MEDIA_DOCUMENT_BYTES } from '../../../application/contracts/media-source.contracts';
+import type { MediaServingTrustedTuple } from '../../../application/contracts/media-serving-read.contracts';
+import { isSanitizedMediaMarkdown, type SanitizedMarkdown } from '../../../domain/media-markdown';
 import { MediaFileOperationEntity } from '../entities/media-file-operation.entity';
 import { MediaSourceAssociationEntity } from '../entities/media-source-association.entity';
 
@@ -21,6 +23,10 @@ export interface MediaAssociationFacts {
 interface MediaBindingVersionRow {
   readonly version: string;
 }
+
+export type ExactLegacyServingText =
+  | { readonly kind: 'READY_TEXT'; readonly document: SanitizedMarkdown }
+  | { readonly kind: 'ABSENT' | 'UNAVAILABLE' };
 
 const MAX_BINDING_VERSION = BigInt(Number.MAX_SAFE_INTEGER);
 // Allow JSON keys and separators for the parser's small nodes and escaping of authored text.
@@ -76,5 +82,42 @@ export class TypeOrmMediaSourceAssociationRepository {
       .where('source.courseRevisionId = :courseRevisionId', { courseRevisionId })
       .setParameter('maxTextBytes', MAX_STORED_MARKDOWN_BYTES)
       .getRawMany<MediaAssociationFacts>();
+  }
+
+  /**
+   * Legacy is a separate immutable lane: all server-derived tuple components must
+   * match one association. It is intentionally TEXT-only; legacy files have no
+   * durable finalize receipt/handle and therefore stay unavailable.
+   */
+  public async findExactServingText(
+    input: MediaServingTrustedTuple,
+  ): Promise<ExactLegacyServingText> {
+    const source = await this.associations
+      .createQueryBuilder('source')
+      .select(BOUNDED_STORED_MARKDOWN_SELECTION, 'textDocument')
+      .addSelect('source.contentKind', 'contentKind')
+      .where(
+        `source.courseId = :courseId AND source.courseRevisionId = :courseRevisionId
+         AND source.stableLessonId = :stableLessonId
+         AND source.contentProvenanceId = :contentProvenanceId
+         AND source.contentRef = :contentRef AND source.contentKind = :contentKind
+         AND source.bindingVersion = :bindingVersion`,
+        {
+          courseId: input.courseId,
+          courseRevisionId: input.authorizedContentRevisionId,
+          stableLessonId: input.stableLessonId,
+          contentProvenanceId: input.contentProvenanceId,
+          contentRef: input.contentRef,
+          contentKind: input.contentKind,
+          bindingVersion: input.lessonContentVersion,
+        },
+      )
+      .setParameter('maxTextBytes', MAX_STORED_MARKDOWN_BYTES)
+      .getRawOne<{ readonly textDocument: unknown; readonly contentKind: string }>();
+    if (source === undefined) return { kind: 'ABSENT' };
+    if (source.contentKind !== 'TEXT') return { kind: 'UNAVAILABLE' };
+    return isSanitizedMediaMarkdown(source.textDocument, MEDIA_DOCUMENT_BYTES)
+      ? { kind: 'READY_TEXT', document: source.textDocument }
+      : { kind: 'UNAVAILABLE' };
   }
 }

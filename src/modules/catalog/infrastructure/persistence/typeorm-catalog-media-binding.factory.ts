@@ -2,6 +2,7 @@ import { EntityManager } from 'typeorm';
 
 import { CatalogMediaBindingUnavailableError } from '../../application/contracts/catalog-media-binding.contracts';
 import type {
+  CatalogAttestedMediaReadPort,
   CatalogMediaBindingCapturePort,
   CatalogMediaBindingReadPort,
 } from '../../application/interfaces/catalog-media-binding.ports';
@@ -15,6 +16,7 @@ import { TypeOrmCatalogMediaBindingSealRepository } from './repositories/typeorm
 import { TypeOrmCatalogMediaBindingSourceRepository } from './repositories/typeorm-catalog-media-binding-source.repository';
 import {
   hasActiveCatalogMediaBindingTransaction,
+  TypeOrmCatalogAttestedMediaReadPort,
   TypeOrmCatalogMediaBindingReadPort,
   TypeOrmCatalogMediaBindingSealPort,
   TypeOrmCatalogMediaBindingSnapshotPort,
@@ -33,6 +35,10 @@ export interface CmbMediaReadExportInput {
 
 export interface CmbMediaReadExport {
   readonly readPort: CatalogMediaBindingReadPort;
+}
+
+export interface CmbAttestedMediaReadExport {
+  readonly readPort: CatalogAttestedMediaReadPort;
 }
 
 export class CmbMediaReadExportUnavailableError extends Error {
@@ -113,6 +119,26 @@ export class TypeOrmCatalogMediaBindingFactory {
     try {
       const { readPort } = this.withManager(input.manager);
       return { readPort };
+    } catch {
+      throw new CmbMediaReadExportUnavailableError();
+    }
+  }
+
+  /** Exposes the sealed server-derived binding projection within this caller transaction. */
+  public static async createAttestedReadExport(
+    input: CmbMediaReadExportInput,
+  ): Promise<CmbAttestedMediaReadExport> {
+    try {
+      const { mapper, source, bindings, seals } = this.bind(input.manager);
+      return {
+        readPort: new TypeOrmCatalogAttestedMediaReadPort(
+          input.manager,
+          source,
+          bindings,
+          seals,
+          mapper,
+        ),
+      };
     } catch {
       throw new CmbMediaReadExportUnavailableError();
     }

@@ -4,7 +4,6 @@ import {
   ApiBody,
   ApiCookieAuth,
   ApiForbiddenResponse,
-  ApiHeader,
   ApiInternalServerErrorResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
@@ -13,6 +12,9 @@ import {
   ApiPayloadTooLargeResponse,
   ApiQuery,
   ApiConflictResponse,
+  ApiHeader,
+  ApiPartialContentResponse,
+  ApiRequestedRangeNotSatisfiableResponse,
   ApiServiceUnavailableResponse,
   ApiUnauthorizedResponse,
   getSchemaPath,
@@ -29,6 +31,7 @@ import {
   EnrollmentOrganizationResponseDto,
   LessonProgressResponseDto,
   MyLearningResponseDto,
+  ProtectedLessonTextResponseDto,
 } from '../dto/learning.response.dto';
 
 export function ApiListMyLearning(): MethodDecorator {
@@ -113,6 +116,47 @@ export function ApiSetLessonProgress(): MethodDecorator {
   );
 }
 
+export function ApiGetProtectedLessonContent(): MethodDecorator {
+  return applyDecorators(
+    ApiOperation({
+      summary: 'Read exact protected lesson content for the authenticated learner',
+      description:
+        'The server authorizes an exact immutable lesson revision before any file body is opened. Text returns JSON; files are attachment streams only when serving capability is proven.',
+    }),
+    commonProblems(),
+    ApiParam({ name: 'enrollmentTarget', schema: { type: 'string', format: 'uuid' } }),
+    stableLessonParam(),
+    ApiHeader({
+      name: 'Range',
+      required: false,
+      description: 'A single bytes range for a supported file.',
+    }),
+    ApiForbiddenResponse(problem('The lesson is restricted.')),
+    ApiNotFoundResponse(problem('The enrollment, lesson, or lesson content is not available.')),
+    ApiServiceUnavailableResponse(problem('Protected file delivery is not available.')),
+    ApiRequestedRangeNotSatisfiableResponse(
+      problem('The authenticated, admitted file does not satisfy the requested range.'),
+    ),
+    ApiPartialContentResponse({
+      description: 'A requested interval of an admitted file.',
+      content: {
+        'application/pdf': { schema: { type: 'string', format: 'binary' } },
+        'video/mp4': { schema: { type: 'string', format: 'binary' } },
+      },
+      headers: protectedFileHeaders(true),
+    }),
+    ApiOkResponse({
+      description: 'Admitted text JSON or a complete file attachment.',
+      content: {
+        'application/json': { schema: { $ref: getSchemaPath(ProtectedLessonTextResponseDto) } },
+        'application/pdf': { schema: { type: 'string', format: 'binary' } },
+        'video/mp4': { schema: { type: 'string', format: 'binary' } },
+      },
+      headers: protectedFileHeaders(false),
+    }),
+  );
+}
+
 function commonProblems(): MethodDecorator {
   return applyDecorators(
     ApiCookieAuth('preAuthSession'),
@@ -143,4 +187,19 @@ function problem(description: string): ApiResponseNoStatusOptions {
 
 function noStoreHeaders(): Record<string, { schema: { type: 'string'; example: string } }> {
   return { 'Cache-Control': { schema: { type: 'string', example: 'no-store' } } };
+}
+
+function protectedFileHeaders(
+  partial: boolean,
+): Record<string, { schema: { type: 'string'; example: string } }> {
+  return {
+    'Cache-Control': { schema: { type: 'string', example: 'private, no-store' } },
+    'Content-Disposition': { schema: { type: 'string', example: 'attachment' } },
+    'Accept-Ranges': { schema: { type: 'string', example: 'bytes' } },
+    ...(partial
+      ? {
+          'Content-Range': { schema: { type: 'string', example: 'bytes 0-0/1' } },
+        }
+      : {}),
+  };
 }
