@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, statfs } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 
@@ -13,6 +13,7 @@ import type {
   MediaReserveFileResult,
 } from '../../src/modules/media/application/contracts/media-immutable-content.contracts';
 import type { MediaFileKind } from '../../src/modules/media/application/contracts/media-source.contracts';
+import { MAX_MEDIA_FILE_BYTES } from '../../src/modules/media/application/contracts/media-ingest.contracts';
 import type { MediaFileEffectsDispatchReceipt } from '../../src/modules/media/application/contracts/media-file-effects.contracts';
 import type {
   MediaFinalizationReservationResult,
@@ -197,6 +198,19 @@ async function proveQualifiedSpoolCongestion(
       pdf.byteLength,
     );
     pdfReservation = reservedSpool(pdfSlot, 'PDF');
+    const filesystem = await statfs(requiredEnvironment('MEDIA_LOCAL_SPOOL_DIR'));
+    const oversizedLength = filesystem.bsize * filesystem.blocks + 1;
+    assert.deepEqual(
+      await reserveForFinalization.call(application.ingress, pdf.kind, oversizedLength),
+      { kind: 'UNAVAILABLE' },
+    );
+    assert.deepEqual(
+      await reserveForFinalization.call(application.ingress, pdf.kind, pdf.byteLength),
+      { kind: 'BUSY' },
+    );
+    if (oversizedLength <= MAX_MEDIA_FILE_BYTES.PDF)
+      await proveOversizedAllocateRefusal(database, application.composer, pdf, oversizedLength);
+
     const bytes = await readFixtureBytes(pdf);
     const draft = await makeDraft(database, pdf.kind);
     const reserved = await reserve(database, application.composer, draft, pdf);
@@ -254,6 +268,42 @@ async function proveQualifiedSpoolCongestion(
       pdfReservation === undefined ? Promise.resolve() : pdfReservation.release(),
     ]);
   }
+}
+
+async function proveOversizedAllocateRefusal(
+  database: MediaTestDatabase,
+  composer: TypeOrmMediaFileFinalizationComposer,
+  pdf: ProofFixture,
+  oversizedLength: number,
+): Promise<void> {
+  const draft = await makeDraft(database, pdf.kind);
+  const reserved = await reserve(database, composer, draft, {
+    ...pdf,
+    byteLength: oversizedLength,
+  });
+  const body = new ObservedReadable(Buffer.alloc(0));
+  assert.deepEqual(await composer.enqueueCommittedReservation(reserved.reservation, body), {
+    kind: 'UNAVAILABLE',
+  });
+  assert.equal(body.readCalls, 0);
+  const terminal: readonly unknown[] = await database.observer.query(
+    `SELECT outbox.attempt, outbox.status, outbox.terminal_reason,
+            receipt.status AS receipt_status, receipt.terminal_reason AS receipt_reason
+       FROM ${database.schema}.media_file_effect_outbox outbox
+       JOIN ${database.schema}.media_file_effect_work_receipts receipt ON receipt.outbox_id=outbox.id
+      WHERE outbox.generation_id=$1 AND outbox.stage='ALLOCATE'`,
+    [reserved.reference.generationId],
+  );
+  assert.deepEqual(terminal, [
+    {
+      attempt: 1,
+      status: 'TERMINAL',
+      terminal_reason: 'CAPABILITY_UNAVAILABLE',
+      receipt_status: 'TERMINAL',
+      receipt_reason: 'CAPABILITY_UNAVAILABLE',
+    },
+  ]);
+  await assertNoSourceOrReady(database, reserved.reference.generationId);
 }
 
 async function prepareDurableSource(

@@ -71,6 +71,7 @@ const RETRY_DELAYS_MS: readonly [number, number] = [5_000, 10_000];
 
 type MediaFileEffectTerminalReason =
   'CAPABILITY_UNAVAILABLE' | 'MISMATCH' | 'RETRY_EXHAUSTED' | 'SOURCE_UNAVAILABLE' | 'UNCERTAINTY';
+type PendingEffectActivation = 'RESUBMISSION' | 'RECOVERY';
 
 /** Only an explicitly classified temporary adapter/database condition may consume a retry attempt. */
 export class MediaFileEffectsTransientError extends Error {}
@@ -227,11 +228,9 @@ export class TypeOrmMediaFileEffectsRepository {
           }
           if (outcome === 'UNCERTAINTY') return { kind: 'UNAVAILABLE' as const };
           const reason = terminalReasonForProbe(outcome);
-          if (
-            reason === null ||
-            !(await terminalizeCurrent(manager, schema, result.receipt, reason))
-          )
-            return null;
+          if (reason === null) return null;
+          if (!(await terminalizeCurrent(manager, schema, result.receipt, reason)))
+            throw new Error('Recovery terminal transition was incomplete.');
           return { kind: 'TERMINAL' as const, receipt: result.receipt };
         });
       } catch (error: unknown) {
@@ -478,112 +477,18 @@ export class TypeOrmMediaFileEffectsRepository {
         return sourcePersisted ? { receipt: receiptFromRow(existing), sourcePersisted } : null;
       }
       if (existing.outbox_status === 'PENDING' && existing.receipt_status === 'PENDING') {
-        const [resubmitted] = await manager.query<
-          { readonly outbox_resumed: boolean; readonly receipt_resumed: boolean }[]
-        >(
-          `WITH current_fence AS (
-             SELECT generation_id FROM ${schema}.media_stage_fences
-             WHERE generation_id=$1 AND stage='ALLOCATE' AND token=$2 AND attempt=$3
-               AND state='ACTIVE' AND expires_at > clock_timestamp() FOR UPDATE
-           ), resumed_outbox AS (
-             UPDATE ${schema}.media_file_effect_outbox
-             SET status='LEASED',retry_at=NULL,leased_until=clock_timestamp()+interval '30 seconds'
-             WHERE id=$4 AND status='PENDING' AND fence_token=$2 AND attempt=$3
-               AND retry_at IS NOT NULL AND retry_at <= $5
-               AND EXISTS (SELECT 1 FROM current_fence)
-             RETURNING id
-           ), resumed_receipt AS (
-             UPDATE ${schema}.media_file_effect_work_receipts
-             SET status='LEASED'
-             WHERE id=$6 AND outbox_id=$4 AND fence_token=$2 AND attempt=$3 AND status='PENDING'
-               AND EXISTS (SELECT 1 FROM resumed_outbox)
-             RETURNING id
-            ) SELECT EXISTS (SELECT 1 FROM resumed_outbox) AS outbox_resumed,
-                     EXISTS (SELECT 1 FROM resumed_receipt) AS receipt_resumed`,
-          [
-            input.generationId,
-            existing.fence_token,
-            existing.attempt,
-            existing.outbox_id,
-            this.now(),
-            existing.receipt_id,
-          ],
+        const receipt = await activatePendingReceipt(
+          manager,
+          schema,
+          existing,
+          this.now(),
+          'RESUBMISSION',
         );
-        if (resubmitted?.outbox_resumed === true && resubmitted.receipt_resumed !== true)
-          throw new Error('ALLOCATE resubmission transition was incomplete.');
-        if (resubmitted?.receipt_resumed !== true) {
-          const [reissued] = await manager.query<
-            {
-              readonly reissued: boolean;
-              readonly advanced_fence: boolean;
-              readonly advanced_outbox: boolean;
-              readonly retired_receipt: boolean;
-            }[]
-          >(
-            `WITH advanced_fence AS (
-               UPDATE ${schema}.media_stage_fences fence
-               SET token=token+1,expires_at=clock_timestamp()+interval '30 seconds'
-               WHERE fence.generation_id=$1 AND fence.stage='ALLOCATE' AND fence.token=$2
-                 AND fence.attempt=$3 AND fence.state='ACTIVE' AND fence.expires_at <= clock_timestamp()
-                 AND EXISTS (
-                   SELECT 1 FROM ${schema}.media_file_effect_outbox outbox
-                   JOIN ${schema}.media_file_effect_work_receipts receipt ON receipt.outbox_id=outbox.id
-                     AND receipt.fence_token=outbox.fence_token AND receipt.attempt=outbox.attempt
-                   WHERE outbox.id=$4 AND outbox.status='PENDING' AND outbox.fence_token=$2
-                     AND outbox.attempt=$3 AND outbox.retry_at IS NOT NULL AND outbox.retry_at <= $5
-                     AND receipt.id=$6 AND receipt.status='PENDING'
-                 )
-               RETURNING token,attempt
-             ), advanced_outbox AS (
-               UPDATE ${schema}.media_file_effect_outbox outbox
-               SET status='LEASED',fence_token=fence.token,leased_until=clock_timestamp()+interval '30 seconds'
-               FROM advanced_fence fence
-               WHERE outbox.id=$4 AND outbox.status='PENDING' AND outbox.fence_token=$2
-                 AND outbox.attempt=$3 AND outbox.retry_at IS NOT NULL AND outbox.retry_at <= $5
-               RETURNING outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,
-                         outbox.operation_key,outbox.fence_token,outbox.attempt
-             ), retired_receipt AS (
-               UPDATE ${schema}.media_file_effect_work_receipts receipt
-               SET status='RETRY',completed_at=clock_timestamp()
-               WHERE receipt.id=$6 AND receipt.outbox_id=$4 AND receipt.fence_token=$2
-                 AND receipt.attempt=$3 AND receipt.status='PENDING'
-                 AND EXISTS (SELECT 1 FROM advanced_outbox)
-               RETURNING receipt.id
-             ), new_receipt AS (
-               INSERT INTO ${schema}.media_file_effect_work_receipts
-                 (id,outbox_id,generation_id,session_id,stage,operation_key,fence_token,attempt,status)
-               SELECT $7,outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,
-                      outbox.operation_key,outbox.fence_token,outbox.attempt,'LEASED'
-               FROM advanced_outbox outbox
-               WHERE EXISTS (SELECT 1 FROM retired_receipt)
-               RETURNING id
-             ) SELECT EXISTS (SELECT 1 FROM new_receipt) AS reissued,
-                      EXISTS (SELECT 1 FROM advanced_fence) AS advanced_fence,
-                      EXISTS (SELECT 1 FROM advanced_outbox) AS advanced_outbox,
-                      EXISTS (SELECT 1 FROM retired_receipt) AS retired_receipt`,
-            [
-              input.generationId,
-              existing.fence_token,
-              existing.attempt,
-              existing.outbox_id,
-              this.now(),
-              existing.receipt_id,
-              randomUUID(),
-            ],
-          );
-          if (
-            reissued?.advanced_fence === true &&
-            (reissued.advanced_outbox !== true ||
-              reissued.retired_receipt !== true ||
-              reissued.reissued !== true)
-          )
-            throw new Error('ALLOCATE delayed resubmission reissue was incomplete.');
-          if (reissued?.reissued !== true) return null;
-        }
-        const current = await findReceipt(manager, schema, input.generationId, 'ALLOCATE');
-        if (current === null || current.operation_key !== key)
-          throw new Error('ALLOCATE resume lost its receipt.');
-        return { receipt: receiptFromRow(current), sourcePersisted: false };
+        return receipt === null ? null : { receipt, sourcePersisted: false };
+      }
+      if (existing.attempt === 3) {
+        await terminalizeExpiredAllocateWithoutSource(manager, schema, existing);
+        return null;
       }
       const [expired] = await manager.query<
         {
@@ -1016,26 +921,44 @@ export class TypeOrmMediaFileEffectsRepository {
   ): Promise<Nullable<MediaFileEffectsDispatchReceipt>> {
     const schema = mediaPostgresSchema(manager);
     const stage = input.stage;
-    const rows = await manager.query<ReceiptRow[]>(
+    const [candidate] = await manager.query<
+      Pick<ReceiptRow, 'outbox_id' | 'generation_id' | 'session_id' | 'stage'>[]
+    >(
+      `SELECT id AS outbox_id,generation_id,session_id,stage
+       FROM ${schema}.media_file_effect_outbox
+       WHERE generation_id=$1 AND status IN ('PENDING','LEASED') ${stage === undefined ? '' : 'AND stage=$2'}
+       ORDER BY CASE stage WHEN 'ALLOCATE' THEN 1 WHEN 'WRITE' THEN 2 ELSE 3 END LIMIT 1`,
+      stage === undefined ? [input.generationId] : [input.generationId, stage],
+    );
+    if (candidate === undefined) return null;
+    await lockBase(manager, schema, candidate.generation_id, candidate.session_id, candidate.stage);
+    const [row] = await manager.query<ReceiptRow[]>(
       `SELECT o.id outbox_id,r.id receipt_id,o.generation_id,o.session_id,o.stage,o.operation_key,o.fence_token,o.attempt,
               o.status AS outbox_status,r.status AS receipt_status,r.finalize_receipt_id,
               o.leased_until > clock_timestamp() AS outbox_authority_active,
               f.expires_at > clock_timestamp() AS fence_authority_active
       FROM ${schema}.media_file_effect_outbox o
       JOIN ${schema}.media_file_effect_work_receipts r
-        ON r.outbox_id=o.id AND r.fence_token=o.fence_token AND r.attempt=o.attempt
+        ON r.outbox_id=o.id AND r.generation_id=o.generation_id AND r.session_id=o.session_id
+          AND r.stage=o.stage AND r.operation_key=o.operation_key
+          AND r.fence_token=o.fence_token AND r.attempt=o.attempt
       JOIN ${schema}.media_stage_fences f
-        ON f.generation_id=o.generation_id AND f.stage=o.stage AND f.token=o.fence_token AND f.state='ACTIVE'
-      WHERE o.generation_id=$1 AND o.status IN ('PENDING','LEASED') ${stage === undefined ? '' : 'AND o.stage=$2'}
-      ORDER BY CASE o.stage WHEN 'ALLOCATE' THEN 1 WHEN 'WRITE' THEN 2 ELSE 3 END LIMIT 1 FOR UPDATE`,
-      stage === undefined ? [input.generationId] : [input.generationId, stage],
+        ON f.generation_id=o.generation_id AND f.stage=o.stage AND f.token=o.fence_token
+          AND f.attempt=o.attempt AND f.state='ACTIVE'
+      WHERE o.id=$1 AND o.generation_id=$2 AND o.session_id=$3 AND o.stage=$4
+        AND o.status IN ('PENDING','LEASED') FOR UPDATE OF o,r`,
+      [candidate.outbox_id, candidate.generation_id, candidate.session_id, candidate.stage],
     );
-    const row = rows[0];
     if (row === undefined) return null;
-    // A raw ALLOCATE has no durable replay input until its exact verified source commits. Recovery
-    // must leave both a delayed retry and an interrupted ingress available for resubmission.
-    if (row.stage === 'ALLOCATE' && !(await hasExactAllocatedSource(manager, schema, row)))
+    if (
+      row.stage === 'ALLOCATE' &&
+      !(await hasPersistedSource(manager, schema, row.generation_id))
+    ) {
+      // Earlier raw attempts can still be resubmitted by the producer. The last interrupted
+      // attempt has no replay input and only becomes terminal after both current leases expire.
+      if (row.attempt === 3) await terminalizeExpiredAllocateWithoutSource(manager, schema, row);
       return null;
+    }
     if (
       row.receipt_status === 'PROOF_READY' &&
       row.stage === 'FINALIZE' &&
@@ -1048,118 +971,7 @@ export class TypeOrmMediaFileEffectsRepository {
     }
     if (row.outbox_status === 'PENDING') {
       if (row.receipt_status !== 'PENDING') return null;
-      if (row.fence_authority_active !== true) {
-        const receiptId = randomUUID();
-        const reissued = await manager.query<
-          {
-            readonly fence_token: Optional<string>;
-            readonly attempt: Optional<number>;
-            readonly receipt_id: Optional<string>;
-            readonly reissued: boolean;
-            readonly advanced_fence: boolean;
-            readonly advanced_outbox: boolean;
-            readonly retired_receipt: boolean;
-          }[]
-        >(
-          `WITH advanced_fence AS (
-             UPDATE ${schema}.media_stage_fences fence
-             SET token=token+1,expires_at=clock_timestamp()+interval '30 seconds'
-             WHERE fence.generation_id=$1 AND fence.stage=$2 AND fence.token=$3
-               AND fence.state='ACTIVE' AND fence.expires_at <= clock_timestamp()
-               AND EXISTS (
-                 SELECT 1 FROM ${schema}.media_file_effect_outbox outbox
-                  JOIN ${schema}.media_file_effect_work_receipts receipt ON receipt.outbox_id=outbox.id
-                    AND receipt.fence_token=outbox.fence_token AND receipt.attempt=outbox.attempt
-                  WHERE outbox.id=$4 AND outbox.status='PENDING' AND outbox.fence_token=$3
-                    AND outbox.attempt=$7 AND receipt.id=$6 AND receipt.status='PENDING'
-                   AND (outbox.retry_at IS NULL OR outbox.retry_at <= $5)
-               )
-             RETURNING token,attempt
-           ), advanced_outbox AS (
-             UPDATE ${schema}.media_file_effect_outbox outbox
-             SET status='LEASED',fence_token=fence.token,leased_until=clock_timestamp()+interval '30 seconds'
-             FROM advanced_fence fence
-             WHERE outbox.id=$4 AND outbox.status='PENDING' AND outbox.fence_token=$3
-                AND outbox.attempt=$7
-               AND (outbox.retry_at IS NULL OR outbox.retry_at <= $5)
-              RETURNING outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,
-                        outbox.operation_key,outbox.fence_token,outbox.attempt
-           ), retired_receipt AS (
-             UPDATE ${schema}.media_file_effect_work_receipts receipt
-             SET status='RETRY',completed_at=clock_timestamp()
-             WHERE receipt.id=$6 AND receipt.outbox_id=$4 AND receipt.fence_token=$3
-               AND receipt.attempt=$7 AND receipt.status='PENDING'
-               AND EXISTS (SELECT 1 FROM advanced_outbox)
-             RETURNING receipt.id
-           ), new_receipt AS (
-             INSERT INTO ${schema}.media_file_effect_work_receipts
-               (id,outbox_id,generation_id,session_id,stage,operation_key,fence_token,attempt,status)
-              SELECT $8,outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,
-                     outbox.operation_key,outbox.fence_token,outbox.attempt,'LEASED'
-              FROM advanced_outbox outbox
-              WHERE EXISTS (SELECT 1 FROM retired_receipt)
-             RETURNING id,fence_token,attempt
-            ) SELECT (SELECT fence_token FROM new_receipt) AS fence_token,
-                     (SELECT attempt FROM new_receipt) AS attempt,
-                     (SELECT id FROM new_receipt) AS receipt_id,
-                     EXISTS (SELECT 1 FROM new_receipt) AS reissued,
-                     EXISTS (SELECT 1 FROM advanced_fence) AS advanced_fence,
-                     EXISTS (SELECT 1 FROM advanced_outbox) AS advanced_outbox,
-                     EXISTS (SELECT 1 FROM retired_receipt) AS retired_receipt`,
-          [
-            row.generation_id,
-            row.stage,
-            row.fence_token,
-            row.outbox_id,
-            this.now(),
-            row.receipt_id,
-            row.attempt,
-            receiptId,
-          ],
-        );
-        const current = reissued[0];
-        if (
-          current?.advanced_fence === true &&
-          (current.advanced_outbox !== true ||
-            current.retired_receipt !== true ||
-            current.reissued !== true)
-        )
-          throw new Error('Pending recovery reissue transition was incomplete.');
-        return current === undefined ||
-          current.reissued !== true ||
-          current.fence_token === undefined ||
-          current.attempt === undefined ||
-          current.receipt_id === undefined
-          ? null
-          : {
-              ...receiptFromRow(row),
-              receiptId: current.receipt_id,
-              fenceToken: Number(current.fence_token),
-              attempt: current.attempt,
-            };
-      }
-      const [eligible] = await manager.query<
-        { readonly outbox_resumed: boolean; readonly receipt_resumed: boolean }[]
-      >(
-        `WITH resumed_outbox AS (
-           UPDATE ${schema}.media_file_effect_outbox
-           SET status='LEASED',leased_until=clock_timestamp()+interval '30 seconds'
-           WHERE id=$1 AND status='PENDING' AND fence_token=$2 AND attempt=$3
-             AND (retry_at IS NULL OR retry_at <= $4)
-           RETURNING id
-         ), resumed_receipt AS (
-           UPDATE ${schema}.media_file_effect_work_receipts
-           SET status='LEASED'
-           WHERE id=$5 AND outbox_id=$1 AND fence_token=$2 AND attempt=$3 AND status='PENDING'
-             AND EXISTS (SELECT 1 FROM resumed_outbox)
-           RETURNING id
-         ) SELECT EXISTS (SELECT 1 FROM resumed_outbox) AS outbox_resumed,
-                  EXISTS (SELECT 1 FROM resumed_receipt) AS receipt_resumed`,
-        [row.outbox_id, row.fence_token, row.attempt, this.now(), row.receipt_id],
-      );
-      if (eligible?.outbox_resumed === true && eligible.receipt_resumed !== true)
-        throw new Error('Pending recovery activation was incomplete.');
-      return eligible?.receipt_resumed === true ? receiptFromRow(row) : null;
+      return activatePendingReceipt(manager, schema, row, this.now(), 'RECOVERY');
     }
     const reissued = await manager.query<{ token: string; attempt: number }[]>(
       `WITH updated AS (
@@ -1259,7 +1071,12 @@ async function observeRecoveryProbe(
   const [observed] = await manager.query<{ outcome: RecoveryProbeOutcome }[]>(
     `SELECT CASE
        WHEN source.generation_id IS NULL THEN 'SOURCE_UNAVAILABLE'
-       WHEN source.sha256 <> operation.expected_sha256
+       WHEN ($2 = 'ALLOCATE' AND (
+           source.session_id <> operation.session_id
+           OR source.source_identity <> operation.source_identity
+           OR source.adapter_identity <> operation.adapter_identity
+         ))
+         OR source.sha256 <> operation.expected_sha256
          OR source.byte_length <> operation.expected_byte_length
          OR octet_length(source.bytes) <> source.byte_length
          OR encode(sha256(source.bytes),'hex') <> source.sha256 THEN 'MISMATCH'
@@ -1406,6 +1223,8 @@ async function findCompletedReceipt(
   return rows.length === 1;
 }
 
+// Post-recorder queries lock the mutable work rows. The completed fence and consumed fact
+// are immutable, and locking them here would reverse the order used by recovery.
 async function findPostRecorderProof(
   manager: EntityManager,
   schema: string,
@@ -1421,7 +1240,7 @@ async function findPostRecorderProof(
      JOIN ${schema}.media_finalize_receipts fact ON fact.id=r.finalize_receipt_id AND fact.status='VERIFIED'
      WHERE o.id=$1 AND r.id=$2 AND o.generation_id=$3 AND o.session_id=$4 AND o.operation_key=$5
        AND o.fence_token=$6 AND o.attempt=$7 AND o.status='LEASED' AND r.status='PROOF_READY'
-       AND f.state='COMPLETED' AND fact.consumed_at IS NOT NULL FOR UPDATE`,
+       AND f.state='COMPLETED' AND fact.consumed_at IS NOT NULL FOR UPDATE OF o,r`,
     [
       receipt.outboxId,
       receipt.receiptId,
@@ -1449,7 +1268,7 @@ async function findPostRecorderRecovery(
      JOIN ${schema}.media_stage_fences f ON f.generation_id=o.generation_id AND f.stage=o.stage AND f.token=o.fence_token
      JOIN ${schema}.media_finalize_receipts fact ON fact.id=r.finalize_receipt_id AND fact.status='VERIFIED'
      WHERE o.generation_id=$1 AND o.stage='FINALIZE' AND o.status='LEASED' AND r.status='PROOF_READY'
-       AND f.state='COMPLETED' AND fact.consumed_at IS NOT NULL LIMIT 1 FOR UPDATE`,
+       AND f.state='COMPLETED' AND fact.consumed_at IS NOT NULL LIMIT 1 FOR UPDATE OF o,r`,
     [input.generationId],
   );
   return row === undefined ? null : receiptFromRow(row);
@@ -1480,28 +1299,140 @@ async function findReceipt(
   return row ?? null;
 }
 
-async function hasExactAllocatedSource(
+async function hasPersistedSource(
   manager: EntityManager,
   schema: string,
-  receipt: ReceiptRow,
+  generationId: string,
 ): Promise<boolean> {
-  const [source] = await manager.query<{ readonly exact: boolean }[]>(
-    `SELECT EXISTS (
-       SELECT 1 FROM ${schema}.media_file_effect_operations operation
-       JOIN ${schema}.media_file_effect_sources source
-         ON source.generation_id=operation.generation_id
-       WHERE operation.generation_id=$1 AND operation.stage='ALLOCATE'
-         AND operation.operation_key=$2 AND source.session_id=operation.session_id
-         AND source.source_identity=operation.source_identity
-         AND source.adapter_identity=operation.adapter_identity
-         AND source.sha256=operation.expected_sha256
-         AND source.byte_length=operation.expected_byte_length
-         AND octet_length(source.bytes)=source.byte_length
-         AND encode(sha256(source.bytes),'hex')=source.sha256
-     ) AS exact`,
-    [receipt.generation_id, receipt.operation_key],
+  const rows = await manager.query<{ id: string }[]>(
+    `SELECT generation_id AS id FROM ${schema}.media_file_effect_sources WHERE generation_id=$1`,
+    [generationId],
   );
-  return source?.exact === true;
+  return rows.length === 1;
+}
+
+/** Activate due, locked pending work under a fresh token. MDI-001 binds each token to one deadline. */
+async function activatePendingReceipt(
+  manager: EntityManager,
+  schema: string,
+  pending: ReceiptRow,
+  now: Date,
+  activation: PendingEffectActivation,
+): Promise<Nullable<MediaFileEffectsDispatchReceipt>> {
+  const [result] = await manager.query<
+    {
+      readonly receipt_id: Nullable<string>;
+      readonly fence_token: Nullable<string>;
+      readonly advanced_fence: boolean;
+    }[]
+  >(
+    `WITH advanced_fence AS (
+       UPDATE ${schema}.media_stage_fences fence
+       SET token=fence.token+1,expires_at=clock_timestamp()+interval '30 seconds'
+       FROM ${schema}.media_file_effect_outbox outbox
+       JOIN ${schema}.media_file_effect_work_receipts receipt
+         ON receipt.outbox_id=outbox.id AND receipt.generation_id=outbox.generation_id
+           AND receipt.session_id=outbox.session_id AND receipt.stage=outbox.stage
+           AND receipt.operation_key=outbox.operation_key AND receipt.fence_token=outbox.fence_token
+           AND receipt.attempt=outbox.attempt
+       JOIN ${schema}.media_file_effect_operations operation
+         ON operation.id=outbox.operation_id AND operation.generation_id=outbox.generation_id
+           AND operation.session_id=outbox.session_id AND operation.stage=outbox.stage
+           AND operation.operation_key=outbox.operation_key AND operation.state='PENDING'
+       WHERE outbox.id=$1 AND receipt.id=$2 AND outbox.generation_id=$3 AND outbox.session_id=$4
+         AND outbox.stage=$5 AND outbox.operation_key=$6 AND outbox.fence_token=$7 AND outbox.attempt=$8
+         AND outbox.status='PENDING' AND receipt.status='PENDING'
+         AND (outbox.retry_at <= $9 OR ($10 AND outbox.retry_at IS NULL))
+         AND fence.generation_id=outbox.generation_id AND fence.stage=outbox.stage
+         AND fence.intent_id=operation.intent_id
+         AND fence.state='ACTIVE' AND fence.token=outbox.fence_token AND fence.attempt=outbox.attempt
+       RETURNING fence.token,fence.expires_at,outbox.id AS outbox_id,receipt.id AS receipt_id
+     ), advanced_outbox AS (
+       UPDATE ${schema}.media_file_effect_outbox outbox
+       SET status='LEASED',fence_token=fence.token,retry_at=NULL,leased_until=fence.expires_at
+       FROM advanced_fence fence
+       WHERE outbox.id=fence.outbox_id
+       RETURNING outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,outbox.operation_key,
+                 outbox.fence_token,outbox.attempt,fence.receipt_id
+     ), retired_receipt AS (
+       UPDATE ${schema}.media_file_effect_work_receipts receipt
+       SET status='RETRY',completed_at=clock_timestamp()
+       FROM advanced_outbox outbox
+       WHERE receipt.id=outbox.receipt_id
+       RETURNING receipt.id
+     ), new_receipt AS (
+       INSERT INTO ${schema}.media_file_effect_work_receipts
+         (id,outbox_id,generation_id,session_id,stage,operation_key,fence_token,attempt,status)
+       SELECT $11,id,generation_id,session_id,stage,operation_key,fence_token,attempt,'LEASED'
+       FROM advanced_outbox
+       WHERE EXISTS (SELECT 1 FROM retired_receipt)
+       RETURNING id,fence_token
+     ) SELECT (SELECT id FROM new_receipt) AS receipt_id,
+              (SELECT fence_token FROM new_receipt) AS fence_token,
+              EXISTS (SELECT 1 FROM advanced_fence) AS advanced_fence`,
+    [
+      pending.outbox_id,
+      pending.receipt_id,
+      pending.generation_id,
+      pending.session_id,
+      pending.stage,
+      pending.operation_key,
+      pending.fence_token,
+      pending.attempt,
+      now,
+      activation === 'RECOVERY',
+      randomUUID(),
+    ],
+  );
+  if (result?.advanced_fence !== true) return null;
+  if (result.receipt_id === null || result.fence_token === null)
+    throw new Error('Pending effect activation was incomplete.');
+  return {
+    ...receiptFromRow(pending),
+    receiptId: result.receipt_id,
+    fenceToken: Number(result.fence_token),
+  };
+}
+
+/** Called under the base locks and current outbox/receipt locks, with expiry rechecked in SQL. */
+async function terminalizeExpiredAllocateWithoutSource(
+  manager: EntityManager,
+  schema: string,
+  row: ReceiptRow,
+): Promise<void> {
+  const receipt = receiptFromRow(row);
+  const eligible = await manager.query<{ id: string }[]>(
+    `SELECT o.id FROM ${schema}.media_file_effect_outbox o
+     JOIN ${schema}.media_file_effect_work_receipts r
+       ON r.outbox_id=o.id AND r.generation_id=o.generation_id AND r.session_id=o.session_id
+         AND r.stage=o.stage AND r.operation_key=o.operation_key
+         AND r.fence_token=o.fence_token AND r.attempt=o.attempt
+     JOIN ${schema}.media_file_effect_operations operation
+       ON operation.id=o.operation_id AND operation.generation_id=o.generation_id
+         AND operation.session_id=o.session_id AND operation.stage=o.stage
+         AND operation.operation_key=o.operation_key AND operation.state='PENDING'
+     JOIN ${schema}.media_stage_fences f
+       ON f.generation_id=o.generation_id AND f.stage=o.stage AND f.token=o.fence_token
+         AND f.attempt=o.attempt AND f.intent_id=operation.intent_id
+     WHERE o.id=$1 AND r.id=$2 AND o.generation_id=$3 AND o.session_id=$4
+       AND o.stage='ALLOCATE' AND o.operation_key=$5 AND o.fence_token=$6 AND o.attempt=3
+       AND o.status='LEASED' AND r.status='LEASED' AND f.state='ACTIVE'
+       AND o.leased_until <= clock_timestamp() AND f.expires_at <= clock_timestamp()
+       AND NOT EXISTS (
+         SELECT 1 FROM ${schema}.media_file_effect_sources source WHERE source.generation_id=o.generation_id
+       )`,
+    [
+      receipt.outboxId,
+      receipt.receiptId,
+      receipt.generationId,
+      receipt.sessionId,
+      receipt.operationKey,
+      row.fence_token,
+    ],
+  );
+  if (eligible.length !== 1) return;
+  if (!(await terminalizeCurrent(manager, schema, receipt, 'RETRY_EXHAUSTED')))
+    throw new Error('Exhausted ALLOCATE terminal transition was incomplete.');
 }
 async function completeCurrent(
   manager: EntityManager,

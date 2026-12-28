@@ -4,6 +4,7 @@ import { Readable } from 'node:stream';
 import { TypeOrmMediaImmutableContentFactory } from '../../src/modules/media/infrastructure/persistence/typeorm-media-immutable-content.factory';
 import { TypeOrmMediaFileEffectsFactory } from '../../src/modules/media/infrastructure/persistence/typeorm-media-file-effects.factory';
 import type {
+  MediaFinalizationReservationResult,
   MediaSourceIngressPort,
   MediaSpoolReservation,
 } from '../../src/modules/media/application/interfaces/media-source-ingress.port';
@@ -39,6 +40,21 @@ interface OutboxState {
 interface PendingRetryDeadline {
   readonly fence_active: boolean;
   readonly retry_due: boolean;
+  readonly status: string;
+}
+
+interface StageActivationState {
+  readonly attempt: number;
+  readonly fence_expires_at: Date;
+  readonly fence_token: string;
+  readonly leased_until: Date | null;
+  readonly measured_at: Date;
+  readonly operation_key: string;
+  readonly outbox_id: string;
+  readonly paired_deadline: boolean | null;
+  readonly receipt_id: string;
+  readonly receipt_status: string;
+  readonly retry_at: Date | null;
   readonly status: string;
 }
 
@@ -121,9 +137,10 @@ describe('MDI-003 PostgreSQL private-finalization control plane', () => {
     await installSerializationControl(reserved.reference.generationId);
     try {
       for (const expected of [
-        { attempt: 2, delay: 5_000, fence: '2' },
-        { attempt: 3, delay: 10_000, fence: '3' },
+        { attempt: 2, delay: 5_000 },
+        { attempt: 3, delay: 10_000 },
       ]) {
+        const pending = await stageActivationState(reserved.reference.generationId, 'WRITE');
         const receipt = await effects.recover({
           generationId: reserved.reference.generationId,
           stage: 'WRITE',
@@ -133,6 +150,7 @@ describe('MDI-003 PostgreSQL private-finalization control plane', () => {
           receipt: { attempt: expected.attempt - 1 },
         });
         if (receipt.kind !== 'RECOVERED') throw new Error('Expected a due WRITE receipt.');
+        await expectRenewedAuthority(pending, receipt.receipt);
         const retryAt = new Date(now.getTime() + expected.delay);
         await expect(effects.consume(receipt.receipt)).resolves.toMatchObject({
           kind: 'RETRY_SCHEDULED',
@@ -140,22 +158,24 @@ describe('MDI-003 PostgreSQL private-finalization control plane', () => {
         });
         expect(await outbox(reserved.reference.generationId)).toMatchObject({
           attempt: expected.attempt,
-          fence_token: expected.fence,
+          fence_token: String(receipt.receipt.fenceToken + 1),
           retry_at: retryAt,
           status: 'PENDING',
         });
         now = retryAt;
       }
+      const pending = await stageActivationState(reserved.reference.generationId, 'WRITE');
       const third = await effects.recover({
         generationId: reserved.reference.generationId,
         stage: 'WRITE',
       });
       expect(third).toMatchObject({ kind: 'RECOVERED', receipt: { attempt: 3 } });
       if (third.kind !== 'RECOVERED') throw new Error('Expected third WRITE receipt.');
+      await expectRenewedAuthority(pending, third.receipt);
       await expect(effects.consume(third.receipt)).resolves.toMatchObject({ kind: 'TERMINAL' });
       expect(await outbox(reserved.reference.generationId)).toMatchObject({
         attempt: 3,
-        fence_token: '3',
+        fence_token: String(third.receipt.fenceToken),
         status: 'TERMINAL',
       });
       await expect(terminalOutcome(reserved.reference.generationId, 'WRITE')).resolves.toEqual({
@@ -233,17 +253,24 @@ describe('MDI-003 PostgreSQL private-finalization control plane', () => {
       bytes: 0,
       ready: 'PENDING',
     });
+    const pending = await stageActivationState(reserved.reference.generationId, 'WRITE');
+    expect(pending.receipt_id).toBe(scheduled.receipt.receiptId);
     await expect(
       holderB.recover({ generationId: reserved.reference.generationId, stage: 'WRITE' }),
     ).resolves.toEqual({ kind: 'STALE_OR_CONFLICT' });
+    await expect(stageActivationState(reserved.reference.generationId, 'WRITE')).resolves.toEqual({
+      ...pending,
+      measured_at: expect.any(Date),
+    });
 
     await awaitPendingRetryDue(reserved.reference.generationId);
     const recovered = await holderB.recover({
       generationId: reserved.reference.generationId,
       stage: 'WRITE',
     });
-    expect(recovered).toEqual({ kind: 'RECOVERED', receipt: scheduled.receipt });
+    expect(recovered.kind).toBe('RECOVERED');
     if (recovered.kind !== 'RECOVERED') throw new Error('Expected the due retry receipt.');
+    await expectRenewedAuthority(pending, recovered.receipt);
     await expect(holderB.consume(recovered.receipt)).resolves.toMatchObject({
       kind: 'COMPLETED',
       receipt: recovered.receipt,
@@ -324,6 +351,161 @@ describe('MDI-003 PostgreSQL private-finalization control plane', () => {
       outbox: 1,
       source: 1,
     });
+  });
+
+  it('recovers an exhausted interrupted ALLOCATE as terminal without reopening ingress', async () => {
+    const draft = await makeMediaDraft(database, ['PDF']);
+    const reserved = await reservePdf(draft);
+    const generationId = reserved.reference.generationId;
+    const ingress = new CountingIngress(MDI003_PDF_FIXTURE.bytes);
+    const effects = new TypeOrmMediaFileEffectsFactory(database.source, ingress);
+    const workerIngress = new CountingIngress(MDI003_PDF_FIXTURE.bytes);
+    const worker = new TypeOrmMediaFileEffectsFactory(database.observer, workerIngress);
+    const input = {
+      generationId,
+      sessionId: reserved.sessionId,
+      initialIntentId: reserved.initialIntentId,
+      kind: 'PDF' as const,
+    };
+    const recovery = { generationId, stage: 'ALLOCATE' as const };
+    let prior: MediaFileEffectsDispatchReceipt | undefined;
+    await installAllocateSourceControl(generationId);
+    try {
+      for (const attempt of [1, 2, 3]) {
+        const holder = attempt === 1 ? effects : worker;
+        await expect(
+          holder.enqueueReservedFile({ ...input, body: Readable.from([MDI003_PDF_FIXTURE.bytes]) }),
+        ).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        const receipt = await currentStageReceipt(generationId, 'ALLOCATE');
+        expect(receipt.attempt).toBe(attempt);
+        if (prior !== undefined) {
+          expect(receipt.operationKey).toBe(prior.operationKey);
+          expect(receipt.outboxId).toBe(prior.outboxId);
+          expect(receipt.receiptId).not.toBe(prior.receiptId);
+          expect(receipt.fenceToken).toBe(prior.fenceToken + 1);
+        }
+        prior = receipt;
+        await expect(effectCounts(generationId)).resolves.toEqual({
+          bytes: 0,
+          outbox: 1,
+          source: 0,
+        });
+        await awaitStageAuthorityDue(receipt, 'ALLOCATE');
+        if (attempt < 3)
+          await expect(worker.recover(recovery)).resolves.toEqual({ kind: 'STALE_OR_CONFLICT' });
+      }
+    } finally {
+      await removeAllocateSourceControl();
+    }
+    expect(ingress.sourceOpenCalls).toBe(1);
+    expect(workerIngress.sourceOpenCalls).toBe(2);
+    await expect(worker.recover(recovery)).resolves.toEqual({ kind: 'TERMINAL', receipt: prior });
+    await expect(terminalOutcome(generationId, 'ALLOCATE')).resolves.toEqual({
+      fence_state: 'FAILED',
+      intent_state: 'FAILED',
+      live_outbox: 0,
+      operation_state: 'TERMINAL',
+      outbox_reason: 'RETRY_EXHAUSTED',
+      outbox_status: 'TERMINAL',
+      receipt_reason: 'RETRY_EXHAUSTED',
+      receipt_status: 'TERMINAL',
+    });
+    const freshIngress = new CountingIngress(MDI003_PDF_FIXTURE.bytes);
+    const fresh = new TypeOrmMediaFileEffectsFactory(database.observer, freshIngress);
+    const body = Readable.from([MDI003_PDF_FIXTURE.bytes]);
+    const read = jest.spyOn(body, '_read');
+    await expect(fresh.enqueueReservedFile({ ...input, body })).resolves.toEqual({
+      kind: 'STALE_OR_CONFLICT',
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(freshIngress.reserveCalls).toBe(0);
+    expect(freshIngress.sourceOpenCalls).toBe(0);
+    await expect(fresh.recover(recovery)).resolves.toEqual({ kind: 'TERMINAL', receipt: prior });
+    await expect(effectTerminalCounts(generationId)).resolves.toEqual({
+      allocate_receipts: 3,
+      bytes: 0,
+      runnable: 0,
+      source: 0,
+      successors: 0,
+    });
+    await expect(noEffect(generationId)).resolves.toEqual({ bytes: 0, ready: 'PENDING' });
+  });
+
+  it('renews a near-expiry pending ALLOCATE lease on its same attempt after the retry is due', async () => {
+    const draft = await makeMediaDraft(database, ['PDF']);
+    const reserved = await reservePdf(draft);
+    const generationId = reserved.reference.generationId;
+    const ingress = new BusyOnceIngress(MDI003_PDF_FIXTURE.bytes);
+    let now = new Date();
+    const effects = new TypeOrmMediaFileEffectsFactory(database.source, ingress, () => now);
+    const enqueue = () =>
+      effects.enqueueReservedFile({
+        generationId,
+        sessionId: reserved.sessionId,
+        initialIntentId: reserved.initialIntentId,
+        kind: 'PDF',
+        body: Readable.from([MDI003_PDF_FIXTURE.bytes]),
+      });
+    await expect(enqueue()).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    expect(ingress.reserveCalls).toBe(0);
+    const pending = await stageActivationState(generationId, 'ALLOCATE');
+    expect(pending.status).toBe('PENDING');
+    expect(pending.attempt).toBe(2);
+    expect(pending.retry_at?.getTime()).toBeGreaterThan(now.getTime());
+    await expect(enqueue()).resolves.toEqual({ kind: 'STALE_OR_CONFLICT' });
+    expect(ingress.reserveCalls).toBe(0);
+    await expect(stageActivationState(generationId, 'ALLOCATE')).resolves.toEqual({
+      ...pending,
+      measured_at: expect.any(Date),
+    });
+
+    const nearExpiry = await awaitNearPendingFenceExpiry(generationId, 'ALLOCATE');
+    now = nearExpiry.measured_at;
+    const resumed = await enqueue();
+    expect(resumed.kind).toBe('ENQUEUED');
+    if (resumed.kind !== 'ENQUEUED') throw new Error('Expected a resumed ALLOCATE receipt.');
+    await expectRenewedAuthority(nearExpiry, resumed.receipt);
+    expect(ingress.sourceOpenCalls).toBe(1);
+    await expect(effects.consume(resumed.receipt)).resolves.toMatchObject({ kind: 'COMPLETED' });
+    await expect(effectCounts(generationId)).resolves.toEqual({ bytes: 0, outbox: 2, source: 1 });
+  });
+
+  it('renews near-expiry pending WRITE and FINALIZE leases on their current receipts', async () => {
+    const draft = await makeMediaDraft(database, ['PDF']);
+    const reserved = await reservePdf(draft);
+    const generationId = reserved.reference.generationId;
+    const effects = new TypeOrmMediaFileEffectsFactory(
+      database.source,
+      new ExactIngress(MDI003_PDF_FIXTURE.bytes),
+    );
+    const enqueued = await effects.enqueueReservedFile({
+      generationId,
+      sessionId: reserved.sessionId,
+      initialIntentId: reserved.initialIntentId,
+      kind: 'PDF',
+      body: Readable.from([MDI003_PDF_FIXTURE.bytes]),
+    });
+    if (enqueued.kind !== 'ENQUEUED') throw new Error('Expected an ALLOCATE receipt.');
+    await expect(effects.consume(enqueued.receipt)).resolves.toMatchObject({ kind: 'COMPLETED' });
+    const worker = new TypeOrmMediaFileEffectsFactory(
+      database.observer,
+      new ExactIngress(MDI003_PDF_FIXTURE.bytes),
+    );
+    for (const stage of ['WRITE', 'FINALIZE'] as const) {
+      const nearExpiry = await awaitNearPendingFenceExpiry(generationId, stage);
+      const recovered = await worker.recover({ generationId, stage });
+      expect(recovered.kind).toBe('RECOVERED');
+      if (recovered.kind !== 'RECOVERED') throw new Error(`Expected the pending ${stage} receipt.`);
+      await expectRenewedAuthority(nearExpiry, recovered.receipt);
+      const completed = await worker.consume(recovered.receipt);
+      expect(completed).toMatchObject(
+        stage === 'FINALIZE'
+          ? { kind: 'COMPLETED', ready: { kind: 'RECORDED', reference: reserved.reference } }
+          : { kind: 'COMPLETED' },
+      );
+    }
+    await expect(finalizeFactCount(generationId)).resolves.toBe(1);
+    await expect(noEffect(generationId)).resolves.toEqual({ bytes: 1, ready: 'READY' });
   });
 
   it('rejects an expired ordinary WRITE holder before bytes while the reissued current holder writes once', async () => {
@@ -655,72 +837,99 @@ describe('MDI-003 PostgreSQL private-finalization control plane', () => {
     await expect(finalizeFactCount(reserved.reference.generationId)).resolves.toBe(1);
   });
 
-  it('replays a committed recordReady after restart before local acknowledgement without another FINALIZE fact', async () => {
-    const draft = await makeMediaDraft(database, ['PDF']);
-    const reserved = await reservePdf(draft);
-    const firstProcess = new TypeOrmMediaFileEffectsFactory(
-      database.source,
-      new ExactIngress(MDI003_PDF_FIXTURE.bytes),
-    );
-    const enqueued = await firstProcess.enqueueReservedFile({
-      generationId: reserved.reference.generationId,
-      sessionId: reserved.sessionId,
-      initialIntentId: reserved.initialIntentId,
-      kind: 'PDF',
-      body: Readable.from([MDI003_PDF_FIXTURE.bytes]),
-    });
-    expect(enqueued.kind).toBe('ENQUEUED');
-    if (enqueued.kind !== 'ENQUEUED') throw new Error('Expected ALLOCATE receipt.');
-    await expect(firstProcess.consume(enqueued.receipt)).resolves.toMatchObject({
-      kind: 'COMPLETED',
-    });
-    const write = await firstProcess.recover({
-      generationId: reserved.reference.generationId,
-      stage: 'WRITE',
-    });
-    expect(write.kind).toBe('RECOVERED');
-    if (write.kind !== 'RECOVERED') throw new Error('Expected WRITE receipt.');
-    await expect(firstProcess.consume(write.receipt)).resolves.toMatchObject({ kind: 'COMPLETED' });
-    const finalize = await firstProcess.recover({
-      generationId: reserved.reference.generationId,
-      stage: 'FINALIZE',
-    });
-    expect(finalize.kind).toBe('RECOVERED');
-    if (finalize.kind !== 'RECOVERED') throw new Error('Expected FINALIZE receipt.');
-
-    const proof = await runtimeOf(firstProcess).consumeWithoutReady(finalize.receipt);
-    expect(proof.kind).toBe('FINALIZE_COMMITTED');
-    if (proof.kind !== 'FINALIZE_COMMITTED') throw new Error('Expected committed FINALIZE proof.');
-    const recorder = new TypeOrmMediaImmutableContentFactory(database.source);
-    await expect(
-      recorder.recordReady({
+  it.each(['sequential', 'overlapping'] as const)(
+    'replays a committed recordReady after restart before local acknowledgement without another FINALIZE fact (%s recovery)',
+    async (mode) => {
+      const draft = await makeMediaDraft(database, ['PDF']);
+      const reserved = await reservePdf(draft);
+      const firstProcess = new TypeOrmMediaFileEffectsFactory(
+        database.source,
+        new ExactIngress(MDI003_PDF_FIXTURE.bytes),
+      );
+      const enqueued = await firstProcess.enqueueReservedFile({
         generationId: reserved.reference.generationId,
-        finalizeReceiptId: proof.finalizeReceiptId,
-      }),
-    ).resolves.toEqual({ kind: 'RECORDED', reference: reserved.reference });
+        sessionId: reserved.sessionId,
+        initialIntentId: reserved.initialIntentId,
+        kind: 'PDF',
+        body: Readable.from([MDI003_PDF_FIXTURE.bytes]),
+      });
+      expect(enqueued.kind).toBe('ENQUEUED');
+      if (enqueued.kind !== 'ENQUEUED') throw new Error('Expected ALLOCATE receipt.');
+      await expect(firstProcess.consume(enqueued.receipt)).resolves.toMatchObject({
+        kind: 'COMPLETED',
+      });
+      const write = await firstProcess.recover({
+        generationId: reserved.reference.generationId,
+        stage: 'WRITE',
+      });
+      expect(write.kind).toBe('RECOVERED');
+      if (write.kind !== 'RECOVERED') throw new Error('Expected WRITE receipt.');
+      await expect(firstProcess.consume(write.receipt)).resolves.toMatchObject({
+        kind: 'COMPLETED',
+      });
+      const finalize = await firstProcess.recover({
+        generationId: reserved.reference.generationId,
+        stage: 'FINALIZE',
+      });
+      expect(finalize.kind).toBe('RECOVERED');
+      if (finalize.kind !== 'RECOVERED') throw new Error('Expected FINALIZE receipt.');
 
-    const resumedProcess = new TypeOrmMediaFileEffectsFactory(
-      database.observer,
-      new ExactIngress(MDI003_PDF_FIXTURE.bytes),
-    );
-    const recovered = await resumedProcess.recover({
-      generationId: reserved.reference.generationId,
-      stage: 'FINALIZE',
-    });
-    expect(recovered).toEqual({ kind: 'RECOVERED', receipt: finalize.receipt });
-    if (recovered.kind !== 'RECOVERED') throw new Error('Expected exact post-recorder receipt.');
-    await expect(resumedProcess.consume(recovered.receipt)).resolves.toEqual({
-      kind: 'COMPLETED',
-      ready: { kind: 'REPLAY', reference: reserved.reference },
-      receipt: finalize.receipt,
-    });
-    await expect(finalizeFactCount(reserved.reference.generationId)).resolves.toBe(1);
-    await expect(completedFinalizeReceiptCount(reserved.reference.generationId)).resolves.toBe(1);
-    await expect(noEffect(reserved.reference.generationId)).resolves.toEqual({
-      bytes: 1,
-      ready: 'READY',
-    });
-  });
+      const proof = await runtimeOf(firstProcess).consumeWithoutReady(finalize.receipt);
+      expect(proof.kind).toBe('FINALIZE_COMMITTED');
+      if (proof.kind !== 'FINALIZE_COMMITTED')
+        throw new Error('Expected committed FINALIZE proof.');
+      const recorder = new TypeOrmMediaImmutableContentFactory(database.source);
+      await expect(
+        recorder.recordReady({
+          generationId: reserved.reference.generationId,
+          finalizeReceiptId: proof.finalizeReceiptId,
+        }),
+      ).resolves.toEqual({ kind: 'RECORDED', reference: reserved.reference });
+
+      const resumedProcess = new TypeOrmMediaFileEffectsFactory(
+        database.observer,
+        new ExactIngress(MDI003_PDF_FIXTURE.bytes),
+      );
+      const recovery = {
+        generationId: reserved.reference.generationId,
+        stage: 'FINALIZE' as const,
+      };
+      if (mode === 'overlapping') {
+        await expect(unfinishedOutboxCount(recovery.generationId)).resolves.toBe(1);
+        const [recovered, acknowledged] = await Promise.all([
+          resumedProcess.recover(recovery),
+          runtimeOf(firstProcess).acknowledgeReady(finalize.receipt),
+        ]);
+        expect(acknowledged).toBe(true);
+        expect(['RECOVERED', 'TERMINAL']).toContain(recovered.kind);
+        expect(recovered).toEqual({ kind: recovered.kind, receipt: finalize.receipt });
+        await expect(runtimeOf(resumedProcess).acknowledgeReady(finalize.receipt)).resolves.toBe(
+          true,
+        );
+        await expect(resumedProcess.recover(recovery)).resolves.toEqual({
+          kind: 'TERMINAL',
+          receipt: finalize.receipt,
+        });
+      } else {
+        const recovered = await resumedProcess.recover(recovery);
+        expect(recovered).toEqual({ kind: 'RECOVERED', receipt: finalize.receipt });
+        if (recovered.kind !== 'RECOVERED')
+          throw new Error('Expected exact post-recorder receipt.');
+        await expect(resumedProcess.consume(recovered.receipt)).resolves.toEqual({
+          kind: 'COMPLETED',
+          ready: { kind: 'REPLAY', reference: reserved.reference },
+          receipt: finalize.receipt,
+        });
+      }
+      await expect(finalizeFactCount(reserved.reference.generationId)).resolves.toBe(1);
+      await expect(completedFinalizeReceiptCount(reserved.reference.generationId)).resolves.toBe(1);
+      await expect(unfinishedOutboxCount(recovery.generationId)).resolves.toBe(0);
+      await expect(noEffect(reserved.reference.generationId)).resolves.toEqual({
+        bytes: 1,
+        ready: 'READY',
+      });
+    },
+  );
 
   it('reissues an expired FINALIZE authority before recordReady and only the current receipt produces one fact', async () => {
     const draft = await makeMediaDraft(database, ['PDF']);
@@ -1324,6 +1533,90 @@ describe('MDI-003 PostgreSQL private-finalization control plane', () => {
       .then((rows: readonly unknown[]) => rows[0]);
   }
 
+  async function stageActivationState(
+    generationId: string,
+    stage: MediaFileEffectStage,
+  ): Promise<StageActivationState> {
+    const rows: readonly StageActivationState[] = await database.observer.query(
+      `SELECT outbox.id AS outbox_id, outbox.operation_key, outbox.fence_token::text, outbox.attempt,
+              outbox.status, outbox.retry_at, outbox.leased_until,
+              receipt.id AS receipt_id, receipt.status AS receipt_status,
+              fence.expires_at AS fence_expires_at,
+              outbox.leased_until=fence.expires_at AS paired_deadline,
+              clock_timestamp() AS measured_at
+         FROM ${database.schema}.media_file_effect_outbox outbox
+         JOIN ${database.schema}.media_stage_fences fence
+           ON fence.generation_id=outbox.generation_id AND fence.stage=outbox.stage
+              AND fence.token=outbox.fence_token AND fence.attempt=outbox.attempt
+         JOIN ${database.schema}.media_file_effect_work_receipts receipt
+           ON receipt.outbox_id=outbox.id AND receipt.fence_token=outbox.fence_token
+              AND receipt.attempt=outbox.attempt
+        WHERE outbox.generation_id=$1 AND outbox.stage=$2`,
+      [generationId, stage],
+    );
+    const row = rows[0];
+    if (rows.length !== 1 || row === undefined)
+      throw new Error(`Expected one paired ${stage} authority and receipt.`);
+    return row;
+  }
+
+  async function awaitNearPendingFenceExpiry(
+    generationId: string,
+    stage: MediaFileEffectStage,
+  ): Promise<StageActivationState> {
+    const timeoutAt = Date.now() + 45_000;
+    for (;;) {
+      const pending = await stageActivationState(generationId, stage);
+      expect(pending.status).toBe('PENDING');
+      expect(pending.receipt_status).toBe('PENDING');
+      expect(pending.leased_until).toBeNull();
+      const remaining = pending.fence_expires_at.getTime() - pending.measured_at.getTime();
+      if (remaining <= 0) throw new Error(`Pending ${stage} fence expired before activation.`);
+      if (remaining <= 8_000) {
+        expect(pending.retry_at?.getTime() ?? 0).toBeLessThan(pending.measured_at.getTime());
+        return pending;
+      }
+      if (Date.now() >= timeoutAt) throw new Error(`Pending ${stage} fence did not near expiry.`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
+  async function expectRenewedAuthority(
+    pending: StageActivationState,
+    receipt: MediaFileEffectsDispatchReceipt,
+  ): Promise<void> {
+    expect(receipt).toMatchObject({
+      attempt: pending.attempt,
+      fenceToken: Number(pending.fence_token) + 1,
+      operationKey: pending.operation_key,
+      outboxId: pending.outbox_id,
+    });
+    expect(receipt.receiptId).not.toBe(pending.receipt_id);
+    const activated = await stageActivationState(receipt.generationId, receipt.stage);
+    expect(activated).toMatchObject({
+      attempt: pending.attempt,
+      fence_token: String(receipt.fenceToken),
+      operation_key: pending.operation_key,
+      outbox_id: pending.outbox_id,
+      paired_deadline: true,
+      receipt_id: receipt.receiptId,
+      receipt_status: 'LEASED',
+      status: 'LEASED',
+    });
+    expect(activated.fence_expires_at.getTime()).toBeGreaterThan(
+      pending.fence_expires_at.getTime(),
+    );
+    expect(activated.fence_expires_at.getTime() - activated.measured_at.getTime()).toBeGreaterThan(
+      20_000,
+    );
+    const retired: readonly unknown[] = await database.observer.query(
+      `SELECT status, completed_at IS NOT NULL AS retired
+         FROM ${database.schema}.media_file_effect_work_receipts WHERE id=$1`,
+      [pending.receipt_id],
+    );
+    expect(retired).toEqual([{ status: 'RETRY', retired: true }]);
+  }
+
   async function awaitPendingRetryDue(generationId: string): Promise<void> {
     const read = async (): Promise<PendingRetryDeadline> => {
       const rows: readonly PendingRetryDeadline[] = await database.observer.query(
@@ -1480,6 +1773,18 @@ class CountingIngress extends ExactIngress {
       },
     );
   }
+}
+
+class BusyOnceIngress extends CountingIngress {
+  public async reserveForFinalization(): Promise<MediaFinalizationReservationResult> {
+    if (!this.busyReturned) {
+      this.busyReturned = true;
+      return { kind: 'BUSY' };
+    }
+    return { kind: 'RESERVED', reservation: await this.reserve() };
+  }
+
+  private busyReturned = false;
 }
 
 class CountingReservation extends ExactReservation {

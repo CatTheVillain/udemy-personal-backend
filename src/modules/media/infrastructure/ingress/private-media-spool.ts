@@ -88,11 +88,11 @@ class PrivateSpoolRoot {
     byteLength: number,
     validator: VerifyStagedFile,
   ): MediaFinalizationReservationResult {
-    if (this.active >= SPOOL_SLOTS) return { kind: 'BUSY' };
     // A requested source larger than the entire qualified local spool cannot become available by
     // waiting for another holder, so it remains a terminal capability refusal.
     if (byteLength > this.quota) return { kind: 'UNAVAILABLE' };
-    if (this.chargedBytes + byteLength > this.quota) return { kind: 'BUSY' };
+    if (this.active >= SPOOL_SLOTS || this.chargedBytes + byteLength > this.quota)
+      return { kind: 'BUSY' };
     this.active += 1;
     this.chargedBytes += byteLength;
     return {
