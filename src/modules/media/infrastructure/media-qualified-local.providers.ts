@@ -14,14 +14,48 @@ export interface MediaQualifiedLocalProviders {
   readonly storage: Nullable<MediaStoragePort>;
 }
 
+/** Private BYTEA finalization and the legacy local path share this qualified ingress selector. */
+export const MEDIA_QUALIFIED_LOCAL_INGRESS = Symbol('MediaQualifiedLocalIngress');
+
 const QUALIFIED_NODE_VERSIONS: readonly string[] = ['22.23.5', '24.18.0'];
 
+const UNAVAILABLE_INGRESS: MediaSourceIngressPort = { reserve: async () => null };
+
+interface QualifiedIngressSelection {
+  readonly key: string;
+  readonly ingress: MediaSourceIngressPort;
+}
+
+// Nest composes the legacy and private paths separately. Keep their qualified spool slot quota shared.
+let selectedIngress: Nullable<QualifiedIngressSelection> = null;
+
 const UNAVAILABLE: MediaQualifiedLocalProviders = {
-  ingress: { reserve: async () => null },
+  ingress: UNAVAILABLE_INGRESS,
   storage: null,
 };
 
-function loadStorage(): Nullable<MediaStoragePort> {
+function qualifiedSpoolDirectory(): Nullable<string> {
+  const { MEDIA_LOCAL_PROFILE: profile, MEDIA_LOCAL_SPOOL_DIR: spoolDirectory } = process.env;
+  return profile === 'mdi005-qualified-local' &&
+    QUALIFIED_NODE_VERSIONS.includes(process.versions.node) &&
+    process.platform === 'linux' &&
+    spoolDirectory !== undefined &&
+    isAbsolute(spoolDirectory)
+    ? spoolDirectory
+    : null;
+}
+
+function ingressSelectionKey(spoolDirectory: Nullable<string>): string {
+  return [
+    process.env.MEDIA_LOCAL_PROFILE ?? '',
+    spoolDirectory ?? '',
+    process.versions.node,
+    process.platform,
+  ].join('\u0000');
+}
+
+function loadStorage(spoolDirectory: Nullable<string>): Nullable<MediaStoragePort> {
+  if (spoolDirectory === null) return null;
   const {
     MEDIA_LOCAL_S3_PORT: portText,
     MEDIA_LOCAL_S3_CA_FILE: caFile,
@@ -55,20 +89,25 @@ function loadStorage(): Nullable<MediaStoragePort> {
   }
 }
 
+/** Selects only the existing qualified local ingress capability, never a storage provider. */
+export function loadMediaQualifiedLocalIngress(): MediaSourceIngressPort {
+  const spoolDirectory = qualifiedSpoolDirectory();
+  const key = ingressSelectionKey(spoolDirectory);
+  if (selectedIngress?.key === key) return selectedIngress.ingress;
+  const ingress =
+    spoolDirectory === null
+      ? UNAVAILABLE_INGRESS
+      : new PrivateMediaSpool(spoolDirectory, new QpdfStructureValidator());
+  selectedIngress = { key, ingress };
+  return ingress;
+}
+
 /** Capabilities remain inert unless the qualified local runtime is explicitly selected. */
 export function loadMediaQualifiedLocalProviders(): MediaQualifiedLocalProviders {
-  const { MEDIA_LOCAL_PROFILE: profile, MEDIA_LOCAL_SPOOL_DIR: spoolDirectory } = process.env;
-  if (
-    profile !== 'mdi005-qualified-local' ||
-    !QUALIFIED_NODE_VERSIONS.includes(process.versions.node) ||
-    process.platform !== 'linux' ||
-    !spoolDirectory ||
-    !isAbsolute(spoolDirectory)
-  ) {
-    return UNAVAILABLE;
-  }
+  const spoolDirectory = qualifiedSpoolDirectory();
+  if (spoolDirectory === null) return UNAVAILABLE;
   return {
-    ingress: new PrivateMediaSpool(spoolDirectory, new QpdfStructureValidator()),
-    storage: loadStorage(),
+    ingress: loadMediaQualifiedLocalIngress(),
+    storage: loadStorage(spoolDirectory),
   };
 }

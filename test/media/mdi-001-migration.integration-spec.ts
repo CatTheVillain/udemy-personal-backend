@@ -42,7 +42,10 @@ describe('MDI1-AC-05 forward migration and existing Media/CMB compatibility', ()
 
     const migrationsAfter = await migrationNames(database);
     expect(migrationsAfter.slice(0, migrationsBefore.length)).toEqual(migrationsBefore);
-    expect(migrationsAfter.slice(migrationsBefore.length)).toHaveLength(1);
+    expect(migrationsAfter.slice(migrationsBefore.length)).toEqual([
+      { name: 'AddMediaImmutableContent1762473600000' },
+      { name: 'AddMediaFileEffects1762560000000' },
+    ]);
     expect(await legacyRows(database, fixture)).toEqual(before);
     await expectLegacyBehavior(database, fixture);
 
