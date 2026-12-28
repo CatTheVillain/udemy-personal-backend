@@ -14,10 +14,16 @@ import type {
 } from '../../src/modules/media/application/contracts/media-immutable-content.contracts';
 import type { MediaFileKind } from '../../src/modules/media/application/contracts/media-source.contracts';
 import type { MediaFileEffectsDispatchReceipt } from '../../src/modules/media/application/contracts/media-file-effects.contracts';
+import type {
+  MediaFinalizationReservationResult,
+  MediaSourceIngressPort,
+  MediaSpoolReservation,
+} from '../../src/modules/media/application/interfaces/media-source-ingress.port';
 import { createIdentityDatabaseOptions } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import { MediaPrivateFinalizationModule } from '../../src/modules/media/infrastructure/composition/media-private-finalization.module';
 import { TypeOrmMediaFileFinalizationComposer } from '../../src/modules/media/infrastructure/composition/typeorm-media-file-finalization-composer';
 import { TypeOrmMediaImmutableContentFactory } from '../../src/modules/media/infrastructure/persistence/typeorm-media-immutable-content.factory';
+import { MEDIA_QUALIFIED_LOCAL_INGRESS } from '../../src/modules/media/infrastructure/media-qualified-local.providers';
 import {
   type BindingCourse,
   insertBindingCourse,
@@ -43,6 +49,15 @@ interface PersistedSource {
   readonly generationId: string;
   readonly kind: MediaFileKind;
   readonly sha256: string;
+}
+
+interface BusyAllocateState {
+  readonly attempt: number;
+  readonly fence_due: boolean;
+  readonly fence_token: string;
+  readonly operation_key: string;
+  readonly retry_due: boolean;
+  readonly status: string;
 }
 
 const FIXTURES: readonly ProofFixture[] = [
@@ -79,6 +94,7 @@ class MediaProofApplicationModule {}
 interface FinalizationApplication {
   readonly composer: TypeOrmMediaFileFinalizationComposer;
   readonly context: INestApplicationContext;
+  readonly ingress: MediaSourceIngressPort;
 }
 
 async function openFinalizationApplication(
@@ -91,6 +107,7 @@ async function openFinalizationApplication(
   return {
     context,
     composer: context.get(TypeOrmMediaFileFinalizationComposer),
+    ingress: context.get<MediaSourceIngressPort>(MEDIA_QUALIFIED_LOCAL_INGRESS),
   };
 }
 
@@ -115,9 +132,9 @@ async function main(): Promise<void> {
   const source = new DataSource(createIdentityDatabaseOptions({ ...connection, schema }));
   const observer = new DataSource(createIdentityDatabaseOptions({ ...connection, schema }));
   let application: FinalizationApplication | undefined;
-  await source.initialize();
-  await observer.initialize();
   try {
+    await source.initialize();
+    await observer.initialize();
     await source.runMigrations();
     const database: MediaTestDatabase = {
       source,
@@ -138,6 +155,7 @@ async function main(): Promise<void> {
       await resumeDurableSources(database, application.composer);
       marker('resume', FIXTURES);
     } else if (phase === 'full') {
+      await proveQualifiedSpoolCongestion(database, application, FIXTURES);
       for (const fixture of FIXTURES) {
         await proveCurrentWorkerOrder(database, application.composer, fixture);
         await proveJoinedFile(database, application.composer, fixture);
@@ -150,6 +168,91 @@ async function main(): Promise<void> {
     await application?.context.close();
     if (source.isInitialized) await source.destroy();
     if (observer.isInitialized) await observer.destroy();
+  }
+}
+
+async function proveQualifiedSpoolCongestion(
+  database: MediaTestDatabase,
+  application: FinalizationApplication,
+  fixtures: readonly ProofFixture[],
+): Promise<void> {
+  const video = fixtures.find((fixture) => fixture.kind === 'VIDEO');
+  const pdf = fixtures.find((fixture) => fixture.kind === 'PDF');
+  if (video === undefined || pdf === undefined)
+    throw new Error('Expected one valid VIDEO and PDF fixture for qualified spool admission.');
+  const reserveForFinalization = application.ingress.reserveForFinalization;
+  if (reserveForFinalization === undefined)
+    throw new Error('The registered production ingress lacks classified finalization admission.');
+  const videoSlot = await reserveForFinalization.call(
+    application.ingress,
+    video.kind,
+    video.byteLength,
+  );
+  const videoReservation = reservedSpool(videoSlot, 'VIDEO');
+  let pdfReservation: MediaSpoolReservation | undefined;
+  try {
+    const pdfSlot = await reserveForFinalization.call(
+      application.ingress,
+      pdf.kind,
+      pdf.byteLength,
+    );
+    pdfReservation = reservedSpool(pdfSlot, 'PDF');
+    const bytes = await readFixtureBytes(pdf);
+    const draft = await makeDraft(database, pdf.kind);
+    const reserved = await reserve(database, application.composer, draft, pdf);
+    const body = new ObservedReadable(bytes);
+    assert.deepEqual(
+      await application.composer.enqueueCommittedReservation(reserved.reservation, body),
+      { kind: 'UNAVAILABLE' },
+    );
+    assert.equal(body.readCalls, 0);
+    const busy = await busyAllocateState(database, reserved.reference.generationId);
+    assert.equal(busy.status, 'PENDING');
+    assert.equal(busy.attempt, 2);
+    assert.equal(busy.fence_due, false);
+    assert.equal(busy.fence_token, '2');
+    assert.equal(busy.retry_due, false);
+    assert.deepEqual(
+      await application.composer.recover({
+        generationId: reserved.reference.generationId,
+        stage: 'ALLOCATE',
+      }),
+      { kind: 'STALE_OR_CONFLICT' },
+    );
+    await assertNoSourceOrReady(database, reserved.reference.generationId);
+
+    await Promise.all([videoReservation.release(), pdfReservation.release()]);
+    pdfReservation = undefined;
+    const expired = await awaitAllocatePendingFenceExpiry(
+      database,
+      reserved.reference.generationId,
+    );
+    assert.equal(expired.operation_key, busy.operation_key);
+    assert.equal(expired.attempt, busy.attempt);
+    assert.equal(expired.fence_token, busy.fence_token);
+    const resumed = await application.composer.enqueueCommittedReservation(
+      reserved.reservation,
+      Readable.from([bytes]),
+    );
+    assert.equal(resumed.kind, 'ENQUEUED');
+    if (resumed.kind !== 'ENQUEUED') throw new Error('Expected a normal same-reservation retry.');
+    assert.equal(resumed.receipt.operationKey, busy.operation_key);
+    assert.equal(resumed.receipt.attempt, busy.attempt);
+    assert.equal(resumed.receipt.fenceToken, Number(busy.fence_token) + 1);
+    assert.equal((await application.composer.advance(resumed.receipt)).kind, 'COMPLETED');
+    await consumeRecovered(application.composer, reserved.reference.generationId, 'WRITE');
+    const finalized = await consumeRecovered(
+      application.composer,
+      reserved.reference.generationId,
+      'FINALIZE',
+    );
+    assert.equal(finalized.ready?.kind, 'RECORDED');
+    await assertDurableReady(database, reserved.reference.generationId, bytes, pdf);
+  } finally {
+    await Promise.all([
+      videoReservation.release(),
+      pdfReservation === undefined ? Promise.resolve() : pdfReservation.release(),
+    ]);
   }
 }
 
@@ -236,6 +339,73 @@ async function awaitAllocateRecoveryDue(
       );
     await delay(250);
   }
+}
+
+async function awaitAllocatePendingFenceExpiry(
+  database: MediaTestDatabase,
+  generationId: string,
+): Promise<BusyAllocateState> {
+  const timeoutAt = Date.now() + 45_000;
+  for (;;) {
+    const state = await busyAllocateState(database, generationId);
+    if (state.status === 'PENDING' && state.retry_due === true && state.fence_due === true)
+      return state;
+    if (Date.now() >= timeoutAt)
+      throw new Error(
+        'Classified ALLOCATE retry did not outlive its pending fence within 45 seconds.',
+      );
+    await delay(250);
+  }
+}
+
+async function busyAllocateState(
+  database: MediaTestDatabase,
+  generationId: string,
+): Promise<BusyAllocateState> {
+  const rows: readonly BusyAllocateState[] = await database.observer.query(
+    `SELECT outbox.status, outbox.attempt, outbox.fence_token::text, outbox.operation_key,
+            (outbox.retry_at <= clock_timestamp()) AS retry_due,
+            (fence.expires_at <= clock_timestamp()) AS fence_due
+       FROM ${database.schema}.media_file_effect_outbox outbox
+       JOIN ${database.schema}.media_stage_fences fence
+         ON fence.generation_id=outbox.generation_id AND fence.stage=outbox.stage
+            AND fence.token=outbox.fence_token
+      WHERE outbox.generation_id=$1 AND outbox.stage='ALLOCATE'`,
+    [generationId],
+  );
+  const state = rows[0];
+  if (rows.length !== 1 || state === undefined)
+    throw new Error('Expected one classified ALLOCATE retry state.');
+  return state;
+}
+
+async function assertNoSourceOrReady(
+  database: MediaTestDatabase,
+  generationId: string,
+): Promise<void> {
+  const rows: readonly {
+    readonly bytes: number;
+    readonly ready: string;
+    readonly source: number;
+  }[] = await database.observer.query(
+    `SELECT
+       (SELECT count(*)::integer FROM ${database.schema}.media_file_effect_sources
+         WHERE generation_id=$1) AS source,
+       (SELECT count(*)::integer FROM ${database.schema}.media_file_effect_bytes
+         WHERE generation_id=$1) AS bytes,
+       (SELECT state FROM ${database.schema}.media_immutable_content WHERE id=$1) AS ready`,
+    [generationId],
+  );
+  assert.deepEqual(rows, [{ source: 0, bytes: 0, ready: 'PENDING' }]);
+}
+
+function reservedSpool(
+  result: MediaFinalizationReservationResult,
+  kind: MediaFileKind,
+): MediaSpoolReservation {
+  if (result.kind !== 'RESERVED')
+    throw new Error(`Expected qualified ${kind} spool reservation, got ${result.kind}.`);
+  return result.reservation;
 }
 
 async function proveJoinedFile(
@@ -615,6 +785,20 @@ function sha256(value: Buffer): string {
 
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+class ObservedReadable extends Readable {
+  public readCalls = 0;
+
+  public constructor(private readonly bytes: Buffer) {
+    super();
+  }
+
+  public override _read(_size: number): void {
+    this.readCalls += 1;
+    this.push(this.bytes);
+    this.push(null);
+  }
 }
 
 function marker(phase: string, fixtures: readonly ProofFixture[]): void {

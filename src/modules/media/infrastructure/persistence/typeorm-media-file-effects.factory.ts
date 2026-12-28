@@ -14,8 +14,12 @@ import type {
   MediaFileEffectsEnqueueRequest,
   MediaFileEffectsEnqueueResult,
 } from '../../application/contracts/media-file-effects.contracts';
+import type { MediaFileKind } from '../../application/contracts/media-source.contracts';
 import type { MediaFileEffectsConsumeRawResult } from '../../application/interfaces/media-file-effects.persistence';
-import type { MediaSourceIngressPort } from '../../application/interfaces/media-source-ingress.port';
+import type {
+  MediaFinalizationReservationResult,
+  MediaSourceIngressPort,
+} from '../../application/interfaces/media-source-ingress.port';
 import { MediaFileEffectsService } from '../../application/services/media-file-effects.service';
 import { TypeOrmMediaImmutableContentFactory } from './typeorm-media-immutable-content.factory';
 import { mediaPostgresSchema } from './media-postgres-schema';
@@ -99,15 +103,24 @@ export class TypeOrmMediaFileEffectsRepository {
       );
       if (admitted === null) return { kind: 'STALE_OR_CONFLICT' };
       if (admitted.sourcePersisted) return { kind: 'REPLAY', receipt: admitted.receipt };
-      const reservation = await this.ingress.reserve(input.kind, expected.expected_byte_length);
-      if (reservation === null) {
+      const reservation = await this.reserveForFinalization(
+        input.kind,
+        expected.expected_byte_length,
+      );
+      if (reservation.kind === 'BUSY') {
+        // The raw stream is still untouched. Its committed reservation may lawfully be resubmitted
+        // after the durable retry delay under the new fence/attempt lineage.
+        await this.scheduleRetry(admitted.receipt);
+        return { kind: 'UNAVAILABLE' };
+      }
+      if (reservation.kind === 'UNAVAILABLE') {
         await this.terminalizeIngressAdmission(admitted.receipt, 'CAPABILITY_UNAVAILABLE');
         return { kind: 'UNAVAILABLE' };
       }
       try {
         let bytes: Buffer;
         try {
-          const validated = await reservation.validate(
+          const validated = await reservation.reservation.validate(
             input.body,
             {
               kind: input.kind,
@@ -125,7 +138,10 @@ export class TypeOrmMediaFileEffectsRepository {
               ? { kind: 'UNAVAILABLE' }
               : { kind: 'STALE_OR_CONFLICT' };
           }
-          bytes = await readBounded(reservation.openReadStream(), expected.expected_byte_length);
+          bytes = await readBounded(
+            reservation.reservation.openReadStream(),
+            expected.expected_byte_length,
+          );
           if (
             sha256(bytes) !== expected.expected_sha256 ||
             bytes.length !== expected.expected_byte_length
@@ -144,7 +160,7 @@ export class TypeOrmMediaFileEffectsRepository {
       } finally {
         // If source persistence already committed, a later spool-cleanup failure reaches the
         // outer UNAVAILABLE boundary but never terminalizes that durable verified source.
-        await reservation.release();
+        await reservation.reservation.release();
       }
     } catch {
       return { kind: 'UNAVAILABLE' };
@@ -241,7 +257,9 @@ export class TypeOrmMediaFileEffectsRepository {
           current.finalize_receipt_id === undefined ||
           current.finalize_receipt_id === null
         ) {
-          return false;
+          // Another ordinary duplicate may have completed this exact FINALIZE acknowledgement while
+          // this caller waited on its proof row. That completion is the only idempotent replay.
+          return input.stage === 'FINALIZE' && (await findCompletedReceipt(manager, schema, input));
         }
         await manager.query(
           `UPDATE ${schema}.media_file_effect_work_receipts
@@ -280,6 +298,16 @@ export class TypeOrmMediaFileEffectsRepository {
       if (current === null) return;
       await terminalizeCurrent(manager, schema, receipt, reason);
     });
+  }
+
+  private async reserveForFinalization(
+    kind: MediaFileKind,
+    byteLength: number,
+  ): Promise<MediaFinalizationReservationResult> {
+    if (this.ingress.reserveForFinalization !== undefined)
+      return this.ingress.reserveForFinalization(kind, byteLength);
+    const reservation = await this.ingress.reserve(kind, byteLength);
+    return reservation === null ? { kind: 'UNAVAILABLE' } : { kind: 'RESERVED', reservation };
   }
 
   /**
@@ -449,12 +477,135 @@ export class TypeOrmMediaFileEffectsRepository {
           sha256(source.bytes) === expected.expected_sha256;
         return sourcePersisted ? { receipt: receiptFromRow(existing), sourcePersisted } : null;
       }
-      const [expired] = await manager.query<{ reissued: boolean }[]>(
+      if (existing.outbox_status === 'PENDING' && existing.receipt_status === 'PENDING') {
+        const [resubmitted] = await manager.query<
+          { readonly outbox_resumed: boolean; readonly receipt_resumed: boolean }[]
+        >(
+          `WITH current_fence AS (
+             SELECT generation_id FROM ${schema}.media_stage_fences
+             WHERE generation_id=$1 AND stage='ALLOCATE' AND token=$2 AND attempt=$3
+               AND state='ACTIVE' AND expires_at > clock_timestamp() FOR UPDATE
+           ), resumed_outbox AS (
+             UPDATE ${schema}.media_file_effect_outbox
+             SET status='LEASED',retry_at=NULL,leased_until=clock_timestamp()+interval '30 seconds'
+             WHERE id=$4 AND status='PENDING' AND fence_token=$2 AND attempt=$3
+               AND retry_at IS NOT NULL AND retry_at <= $5
+               AND EXISTS (SELECT 1 FROM current_fence)
+             RETURNING id
+           ), resumed_receipt AS (
+             UPDATE ${schema}.media_file_effect_work_receipts
+             SET status='LEASED'
+             WHERE id=$6 AND outbox_id=$4 AND fence_token=$2 AND attempt=$3 AND status='PENDING'
+               AND EXISTS (SELECT 1 FROM resumed_outbox)
+             RETURNING id
+            ) SELECT EXISTS (SELECT 1 FROM resumed_outbox) AS outbox_resumed,
+                     EXISTS (SELECT 1 FROM resumed_receipt) AS receipt_resumed`,
+          [
+            input.generationId,
+            existing.fence_token,
+            existing.attempt,
+            existing.outbox_id,
+            this.now(),
+            existing.receipt_id,
+          ],
+        );
+        if (resubmitted?.outbox_resumed === true && resubmitted.receipt_resumed !== true)
+          throw new Error('ALLOCATE resubmission transition was incomplete.');
+        if (resubmitted?.receipt_resumed !== true) {
+          const [reissued] = await manager.query<
+            {
+              readonly reissued: boolean;
+              readonly advanced_fence: boolean;
+              readonly advanced_outbox: boolean;
+              readonly retired_receipt: boolean;
+            }[]
+          >(
+            `WITH advanced_fence AS (
+               UPDATE ${schema}.media_stage_fences fence
+               SET token=token+1,expires_at=clock_timestamp()+interval '30 seconds'
+               WHERE fence.generation_id=$1 AND fence.stage='ALLOCATE' AND fence.token=$2
+                 AND fence.attempt=$3 AND fence.state='ACTIVE' AND fence.expires_at <= clock_timestamp()
+                 AND EXISTS (
+                   SELECT 1 FROM ${schema}.media_file_effect_outbox outbox
+                   JOIN ${schema}.media_file_effect_work_receipts receipt ON receipt.outbox_id=outbox.id
+                     AND receipt.fence_token=outbox.fence_token AND receipt.attempt=outbox.attempt
+                   WHERE outbox.id=$4 AND outbox.status='PENDING' AND outbox.fence_token=$2
+                     AND outbox.attempt=$3 AND outbox.retry_at IS NOT NULL AND outbox.retry_at <= $5
+                     AND receipt.id=$6 AND receipt.status='PENDING'
+                 )
+               RETURNING token,attempt
+             ), advanced_outbox AS (
+               UPDATE ${schema}.media_file_effect_outbox outbox
+               SET status='LEASED',fence_token=fence.token,leased_until=clock_timestamp()+interval '30 seconds'
+               FROM advanced_fence fence
+               WHERE outbox.id=$4 AND outbox.status='PENDING' AND outbox.fence_token=$2
+                 AND outbox.attempt=$3 AND outbox.retry_at IS NOT NULL AND outbox.retry_at <= $5
+               RETURNING outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,
+                         outbox.operation_key,outbox.fence_token,outbox.attempt
+             ), retired_receipt AS (
+               UPDATE ${schema}.media_file_effect_work_receipts receipt
+               SET status='RETRY',completed_at=clock_timestamp()
+               WHERE receipt.id=$6 AND receipt.outbox_id=$4 AND receipt.fence_token=$2
+                 AND receipt.attempt=$3 AND receipt.status='PENDING'
+                 AND EXISTS (SELECT 1 FROM advanced_outbox)
+               RETURNING receipt.id
+             ), new_receipt AS (
+               INSERT INTO ${schema}.media_file_effect_work_receipts
+                 (id,outbox_id,generation_id,session_id,stage,operation_key,fence_token,attempt,status)
+               SELECT $7,outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,
+                      outbox.operation_key,outbox.fence_token,outbox.attempt,'LEASED'
+               FROM advanced_outbox outbox
+               WHERE EXISTS (SELECT 1 FROM retired_receipt)
+               RETURNING id
+             ) SELECT EXISTS (SELECT 1 FROM new_receipt) AS reissued,
+                      EXISTS (SELECT 1 FROM advanced_fence) AS advanced_fence,
+                      EXISTS (SELECT 1 FROM advanced_outbox) AS advanced_outbox,
+                      EXISTS (SELECT 1 FROM retired_receipt) AS retired_receipt`,
+            [
+              input.generationId,
+              existing.fence_token,
+              existing.attempt,
+              existing.outbox_id,
+              this.now(),
+              existing.receipt_id,
+              randomUUID(),
+            ],
+          );
+          if (
+            reissued?.advanced_fence === true &&
+            (reissued.advanced_outbox !== true ||
+              reissued.retired_receipt !== true ||
+              reissued.reissued !== true)
+          )
+            throw new Error('ALLOCATE delayed resubmission reissue was incomplete.');
+          if (reissued?.reissued !== true) return null;
+        }
+        const current = await findReceipt(manager, schema, input.generationId, 'ALLOCATE');
+        if (current === null || current.operation_key !== key)
+          throw new Error('ALLOCATE resume lost its receipt.');
+        return { receipt: receiptFromRow(current), sourcePersisted: false };
+      }
+      const [expired] = await manager.query<
+        {
+          readonly reissued: boolean;
+          readonly advanced_fence: boolean;
+          readonly advanced_outbox: boolean;
+          readonly retired_receipt: boolean;
+        }[]
+      >(
         `WITH advanced_fence AS (
            UPDATE ${schema}.media_stage_fences
            SET token=token+1,attempt=attempt+1,expires_at=clock_timestamp()+interval '30 seconds'
            WHERE generation_id=$1 AND stage='ALLOCATE' AND state='ACTIVE'
              AND token=$2 AND attempt=$3 AND expires_at <= clock_timestamp() AND attempt < 3
+             AND EXISTS (
+               SELECT 1 FROM ${schema}.media_file_effect_outbox outbox
+               JOIN ${schema}.media_file_effect_work_receipts receipt ON receipt.outbox_id=outbox.id
+                 AND receipt.fence_token=outbox.fence_token AND receipt.attempt=outbox.attempt
+               WHERE outbox.id=$4 AND outbox.status='LEASED' AND outbox.fence_token=$2
+                 AND outbox.attempt=$3 AND outbox.leased_until <= clock_timestamp()
+                 AND receipt.id=$5 AND receipt.status='LEASED'
+             )
            RETURNING token,attempt
          ), advanced_outbox AS (
            UPDATE ${schema}.media_file_effect_outbox
@@ -462,7 +613,7 @@ export class TypeOrmMediaFileEffectsRepository {
            WHERE id=$4 AND status='LEASED' AND fence_token=$2 AND attempt=$3
              AND leased_until <= clock_timestamp()
              AND EXISTS (SELECT 1 FROM advanced_fence)
-           RETURNING fence_token,attempt
+           RETURNING id,generation_id,session_id,stage,operation_key,fence_token,attempt
          ), retired_receipt AS (
            UPDATE ${schema}.media_file_effect_work_receipts
            SET status='RETRY',completed_at=clock_timestamp()
@@ -471,11 +622,14 @@ export class TypeOrmMediaFileEffectsRepository {
          ), new_receipt AS (
            INSERT INTO ${schema}.media_file_effect_work_receipts
              (id,outbox_id,generation_id,session_id,stage,operation_key,fence_token,attempt,status)
-           SELECT $6,o.id,o.generation_id,o.session_id,o.stage,o.operation_key,o.fence_token,o.attempt,'LEASED'
-           FROM ${schema}.media_file_effect_outbox o
-           WHERE o.id=$4 AND EXISTS (SELECT 1 FROM retired_receipt)
+            SELECT $6,o.id,o.generation_id,o.session_id,o.stage,o.operation_key,o.fence_token,o.attempt,'LEASED'
+            FROM advanced_outbox o
+            WHERE EXISTS (SELECT 1 FROM retired_receipt)
            RETURNING id
-         ) SELECT EXISTS (SELECT 1 FROM new_receipt) AS reissued`,
+          ) SELECT EXISTS (SELECT 1 FROM new_receipt) AS reissued,
+                   EXISTS (SELECT 1 FROM advanced_fence) AS advanced_fence,
+                   EXISTS (SELECT 1 FROM advanced_outbox) AS advanced_outbox,
+                   EXISTS (SELECT 1 FROM retired_receipt) AS retired_receipt`,
         [
           input.generationId,
           existing.fence_token,
@@ -485,6 +639,13 @@ export class TypeOrmMediaFileEffectsRepository {
           randomUUID(),
         ],
       );
+      if (
+        expired?.advanced_fence === true &&
+        (expired.advanced_outbox !== true ||
+          expired.retired_receipt !== true ||
+          expired.reissued !== true)
+      )
+        throw new Error('ALLOCATE reissue transition was incomplete.');
       if (expired?.reissued !== true) return null;
       const current = await findReceipt(manager, schema, input.generationId, 'ALLOCATE');
       if (current === null || current.operation_key !== key) return null;
@@ -817,7 +978,7 @@ export class TypeOrmMediaFileEffectsRepository {
         await manager.query(
           `INSERT INTO ${schema}.media_file_effect_work_receipts
              (id,outbox_id,generation_id,session_id,stage,operation_key,fence_token,attempt,status)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'LEASED')`,
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'PENDING')`,
           [
             receiptId,
             receipt.outboxId,
@@ -871,6 +1032,10 @@ export class TypeOrmMediaFileEffectsRepository {
     );
     const row = rows[0];
     if (row === undefined) return null;
+    // A raw ALLOCATE has no durable replay input until its exact verified source commits. Recovery
+    // must leave both a delayed retry and an interrupted ingress available for resubmission.
+    if (row.stage === 'ALLOCATE' && !(await hasExactAllocatedSource(manager, schema, row)))
+      return null;
     if (
       row.receipt_status === 'PROOF_READY' &&
       row.stage === 'FINALIZE' &&
@@ -882,10 +1047,19 @@ export class TypeOrmMediaFileEffectsRepository {
       return receiptFromRow(row);
     }
     if (row.outbox_status === 'PENDING') {
+      if (row.receipt_status !== 'PENDING') return null;
       if (row.fence_authority_active !== true) {
         const receiptId = randomUUID();
         const reissued = await manager.query<
-          { fence_token: string; attempt: number; receipt_id: string }[]
+          {
+            readonly fence_token: Optional<string>;
+            readonly attempt: Optional<number>;
+            readonly receipt_id: Optional<string>;
+            readonly reissued: boolean;
+            readonly advanced_fence: boolean;
+            readonly advanced_outbox: boolean;
+            readonly retired_receipt: boolean;
+          }[]
         >(
           `WITH advanced_fence AS (
              UPDATE ${schema}.media_stage_fences fence
@@ -894,7 +1068,10 @@ export class TypeOrmMediaFileEffectsRepository {
                AND fence.state='ACTIVE' AND fence.expires_at <= clock_timestamp()
                AND EXISTS (
                  SELECT 1 FROM ${schema}.media_file_effect_outbox outbox
-                 WHERE outbox.id=$4 AND outbox.status='PENDING' AND outbox.fence_token=$3
+                  JOIN ${schema}.media_file_effect_work_receipts receipt ON receipt.outbox_id=outbox.id
+                    AND receipt.fence_token=outbox.fence_token AND receipt.attempt=outbox.attempt
+                  WHERE outbox.id=$4 AND outbox.status='PENDING' AND outbox.fence_token=$3
+                    AND outbox.attempt=$7 AND receipt.id=$6 AND receipt.status='PENDING'
                    AND (outbox.retry_at IS NULL OR outbox.retry_at <= $5)
                )
              RETURNING token,attempt
@@ -903,8 +1080,10 @@ export class TypeOrmMediaFileEffectsRepository {
              SET status='LEASED',fence_token=fence.token,leased_until=clock_timestamp()+interval '30 seconds'
              FROM advanced_fence fence
              WHERE outbox.id=$4 AND outbox.status='PENDING' AND outbox.fence_token=$3
+                AND outbox.attempt=$7
                AND (outbox.retry_at IS NULL OR outbox.retry_at <= $5)
-             RETURNING outbox.fence_token,outbox.attempt
+              RETURNING outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,
+                        outbox.operation_key,outbox.fence_token,outbox.attempt
            ), retired_receipt AS (
              UPDATE ${schema}.media_file_effect_work_receipts receipt
              SET status='RETRY',completed_at=clock_timestamp()
@@ -915,12 +1094,18 @@ export class TypeOrmMediaFileEffectsRepository {
            ), new_receipt AS (
              INSERT INTO ${schema}.media_file_effect_work_receipts
                (id,outbox_id,generation_id,session_id,stage,operation_key,fence_token,attempt,status)
-             SELECT $8,outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,
-                    outbox.operation_key,outbox.fence_token,outbox.attempt,'LEASED'
-             FROM ${schema}.media_file_effect_outbox outbox
-             WHERE outbox.id=$4 AND EXISTS (SELECT 1 FROM retired_receipt)
+              SELECT $8,outbox.id,outbox.generation_id,outbox.session_id,outbox.stage,
+                     outbox.operation_key,outbox.fence_token,outbox.attempt,'LEASED'
+              FROM advanced_outbox outbox
+              WHERE EXISTS (SELECT 1 FROM retired_receipt)
              RETURNING id,fence_token,attempt
-           ) SELECT fence_token,attempt,id AS receipt_id FROM new_receipt`,
+            ) SELECT (SELECT fence_token FROM new_receipt) AS fence_token,
+                     (SELECT attempt FROM new_receipt) AS attempt,
+                     (SELECT id FROM new_receipt) AS receipt_id,
+                     EXISTS (SELECT 1 FROM new_receipt) AS reissued,
+                     EXISTS (SELECT 1 FROM advanced_fence) AS advanced_fence,
+                     EXISTS (SELECT 1 FROM advanced_outbox) AS advanced_outbox,
+                     EXISTS (SELECT 1 FROM retired_receipt) AS retired_receipt`,
           [
             row.generation_id,
             row.stage,
@@ -933,7 +1118,18 @@ export class TypeOrmMediaFileEffectsRepository {
           ],
         );
         const current = reissued[0];
-        return current === undefined
+        if (
+          current?.advanced_fence === true &&
+          (current.advanced_outbox !== true ||
+            current.retired_receipt !== true ||
+            current.reissued !== true)
+        )
+          throw new Error('Pending recovery reissue transition was incomplete.');
+        return current === undefined ||
+          current.reissued !== true ||
+          current.fence_token === undefined ||
+          current.attempt === undefined ||
+          current.receipt_id === undefined
           ? null
           : {
               ...receiptFromRow(row),
@@ -942,23 +1138,28 @@ export class TypeOrmMediaFileEffectsRepository {
               attempt: current.attempt,
             };
       }
-      const eligible = await manager.query<{ id: string }[]>(
-        `WITH updated AS (
+      const [eligible] = await manager.query<
+        { readonly outbox_resumed: boolean; readonly receipt_resumed: boolean }[]
+      >(
+        `WITH resumed_outbox AS (
            UPDATE ${schema}.media_file_effect_outbox
            SET status='LEASED',leased_until=clock_timestamp()+interval '30 seconds'
-           WHERE id=$1 AND status='PENDING' AND (retry_at IS NULL OR retry_at <= $2)
+           WHERE id=$1 AND status='PENDING' AND fence_token=$2 AND attempt=$3
+             AND (retry_at IS NULL OR retry_at <= $4)
            RETURNING id
-         ) SELECT id FROM updated`,
-        [row.outbox_id, this.now()],
+         ), resumed_receipt AS (
+           UPDATE ${schema}.media_file_effect_work_receipts
+           SET status='LEASED'
+           WHERE id=$5 AND outbox_id=$1 AND fence_token=$2 AND attempt=$3 AND status='PENDING'
+             AND EXISTS (SELECT 1 FROM resumed_outbox)
+           RETURNING id
+         ) SELECT EXISTS (SELECT 1 FROM resumed_outbox) AS outbox_resumed,
+                  EXISTS (SELECT 1 FROM resumed_receipt) AS receipt_resumed`,
+        [row.outbox_id, row.fence_token, row.attempt, this.now(), row.receipt_id],
       );
-      if (eligible.length === 1) {
-        await manager.query(
-          `UPDATE ${schema}.media_file_effect_work_receipts SET status='LEASED'
-           WHERE id=$1 AND status='PENDING'`,
-          [row.receipt_id],
-        );
-      }
-      return eligible.length === 1 ? receiptFromRow(row) : null;
+      if (eligible?.outbox_resumed === true && eligible.receipt_resumed !== true)
+        throw new Error('Pending recovery activation was incomplete.');
+      return eligible?.receipt_resumed === true ? receiptFromRow(row) : null;
     }
     const reissued = await manager.query<{ token: string; attempt: number }[]>(
       `WITH updated AS (
@@ -1268,7 +1469,8 @@ async function findReceipt(
   stage: MediaFileEffectStage,
 ): Promise<Nullable<ReceiptRow>> {
   const [row] = await manager.query<ReceiptRow[]>(
-    `SELECT o.id outbox_id,r.id receipt_id,o.generation_id,o.session_id,o.stage,o.operation_key,o.fence_token,o.attempt
+    `SELECT o.id outbox_id,r.id receipt_id,o.generation_id,o.session_id,o.stage,o.operation_key,o.fence_token,o.attempt,
+            o.status AS outbox_status,r.status AS receipt_status
      FROM ${schema}.media_file_effect_outbox o
      JOIN ${schema}.media_file_effect_work_receipts r
        ON r.outbox_id=o.id AND r.fence_token=o.fence_token AND r.attempt=o.attempt
@@ -1276,6 +1478,30 @@ async function findReceipt(
     [generationId, stage],
   );
   return row ?? null;
+}
+
+async function hasExactAllocatedSource(
+  manager: EntityManager,
+  schema: string,
+  receipt: ReceiptRow,
+): Promise<boolean> {
+  const [source] = await manager.query<{ readonly exact: boolean }[]>(
+    `SELECT EXISTS (
+       SELECT 1 FROM ${schema}.media_file_effect_operations operation
+       JOIN ${schema}.media_file_effect_sources source
+         ON source.generation_id=operation.generation_id
+       WHERE operation.generation_id=$1 AND operation.stage='ALLOCATE'
+         AND operation.operation_key=$2 AND source.session_id=operation.session_id
+         AND source.source_identity=operation.source_identity
+         AND source.adapter_identity=operation.adapter_identity
+         AND source.sha256=operation.expected_sha256
+         AND source.byte_length=operation.expected_byte_length
+         AND octet_length(source.bytes)=source.byte_length
+         AND encode(sha256(source.bytes),'hex')=source.sha256
+     ) AS exact`,
+    [receipt.generation_id, receipt.operation_key],
+  );
+  return source?.exact === true;
 }
 async function completeCurrent(
   manager: EntityManager,

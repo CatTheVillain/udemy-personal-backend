@@ -20,8 +20,22 @@ export interface MediaSpoolReservation {
   release(): Promise<void>;
 }
 
+/**
+ * Private finalization distinguishes temporary local spool saturation from a capability that is
+ * unavailable. The legacy authoring path deliberately retains its nullable reservation contract.
+ */
+export type MediaFinalizationReservationResult =
+  | { readonly kind: 'RESERVED'; readonly reservation: MediaSpoolReservation }
+  | { readonly kind: 'BUSY' }
+  | { readonly kind: 'UNAVAILABLE' };
+
 export interface MediaSourceIngressPort {
   reserve(kind: MediaFileKind, byteLength: number): Promise<Nullable<MediaSpoolReservation>>;
+  /** Optional private capability; callers of the legacy ingress contract must not depend on it. */
+  reserveForFinalization?(
+    kind: MediaFileKind,
+    byteLength: number,
+  ): Promise<MediaFinalizationReservationResult>;
 }
 
 export interface MediaRandomAccessFile {
