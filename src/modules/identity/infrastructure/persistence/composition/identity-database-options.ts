@@ -62,6 +62,7 @@ import { AddLearningLearnerReviews1762128000000 } from '../../../../../migration
 import { AddCatalogMediaBindingPreparationReceipts1762300800000 } from '../../../../../migrations/1762300800000-add-catalog-media-binding-preparation-receipts';
 import { AddLearningEnrollmentOrganization1762387200000 } from '../../../../../migrations/1762387200000-add-learning-enrollment-organization';
 import { AddMediaImmutableContent1762473600000 } from '../../../../../migrations/1762473600000-add-media-immutable-content';
+import { AddMediaFileEffects1762560000000 } from '../../../../../migrations/1762560000000-add-media-file-effects';
 import { AddLearningDirectFreeAcquisitions1762214400000 } from '../../../../../migrations/1762214400000-add-learning-direct-free-acquisitions';
 import { DirectFreeAcquisitionRequestEntity } from '../../../../learning/infrastructure/persistence/entities/direct-free-acquisition-request.entity';
 import { EnrollmentEntity } from '../../../../learning/infrastructure/persistence/entities/enrollment.entity';
@@ -157,6 +158,7 @@ export function createIdentityDatabaseOptions(options: IdentityDatabaseOptions):
       AddCatalogMediaBindingPreparationReceipts1762300800000,
       AddLearningEnrollmentOrganization1762387200000,
       AddMediaImmutableContent1762473600000,
+      AddMediaFileEffects1762560000000,
     ],
   };
 }

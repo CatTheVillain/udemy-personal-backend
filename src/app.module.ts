@@ -7,6 +7,7 @@ import { IdentityAuthModule } from './modules/identity/presentation/http/identit
 import { CatalogAuthoringModule } from './modules/catalog/presentation/http/catalog-authoring.module';
 import { LearningModule } from './modules/learning/presentation/http/learning.module';
 import { CommerceModule } from './modules/commerce/presentation/http/commerce.module';
+import { MediaPrivateFinalizationModule } from './modules/media/infrastructure/composition/media-private-finalization.module';
 
 @Module({
   imports: [
@@ -16,6 +17,7 @@ import { CommerceModule } from './modules/commerce/presentation/http/commerce.mo
     CatalogAuthoringModule,
     LearningModule,
     CommerceModule,
+    MediaPrivateFinalizationModule,
   ],
   controllers: [HelloController],
 })

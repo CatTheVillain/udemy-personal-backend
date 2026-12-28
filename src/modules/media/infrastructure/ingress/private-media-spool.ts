@@ -20,6 +20,7 @@ import type {
 } from '../../application/contracts/media-ingest.contracts';
 import type {
   MediaFileStructureValidator,
+  MediaFinalizationReservationResult,
   MediaRandomAccessFile,
   MediaSourceIngressPort,
   MediaSpoolReservation,
@@ -57,12 +58,20 @@ export class PrivateMediaSpool implements MediaSourceIngressPort {
     kind: MediaFileKind,
     byteLength: number,
   ): Promise<Nullable<MediaSpoolReservation>> {
+    const reserved = await this.reserveForFinalization(kind, byteLength);
+    return reserved.kind === 'RESERVED' ? reserved.reservation : null;
+  }
+
+  public async reserveForFinalization(
+    kind: MediaFileKind,
+    byteLength: number,
+  ): Promise<MediaFinalizationReservationResult> {
     const validator = kind === 'VIDEO' ? mp4Verification(this.mp4) : pdfVerification(this.pdf);
     if (validator === undefined || !Number.isSafeInteger(byteLength) || byteLength <= 0)
-      return null;
+      return { kind: 'UNAVAILABLE' };
     this.opening ??= qualifySpoolRoot(this.directory).catch(() => null);
     const root = await this.opening;
-    return root?.reserve(byteLength, validator) ?? null;
+    return root?.reserve(byteLength, validator) ?? { kind: 'UNAVAILABLE' };
   }
 }
 
@@ -75,19 +84,29 @@ class PrivateSpoolRoot {
     private chargedBytes: number,
   ) {}
 
-  public reserve(byteLength: number, validator: VerifyStagedFile): Nullable<MediaSpoolReservation> {
-    if (this.active >= SPOOL_SLOTS || this.chargedBytes + byteLength > this.quota) return null;
+  public reserve(
+    byteLength: number,
+    validator: VerifyStagedFile,
+  ): MediaFinalizationReservationResult {
+    // A requested source larger than the entire qualified local spool cannot become available by
+    // waiting for another holder, so it remains a terminal capability refusal.
+    if (byteLength > this.quota) return { kind: 'UNAVAILABLE' };
+    if (this.active >= SPOOL_SLOTS || this.chargedBytes + byteLength > this.quota)
+      return { kind: 'BUSY' };
     this.active += 1;
     this.chargedBytes += byteLength;
-    return new PrivateSpoolReservation(
-      join(this.directory, `mdi5-${randomUUID()}.part`),
-      byteLength,
-      validator,
-      (removed) => {
-        this.active -= 1;
-        if (removed) this.chargedBytes -= byteLength;
-      },
-    );
+    return {
+      kind: 'RESERVED',
+      reservation: new PrivateSpoolReservation(
+        join(this.directory, `mdi5-${randomUUID()}.part`),
+        byteLength,
+        validator,
+        (removed) => {
+          this.active -= 1;
+          if (removed) this.chargedBytes -= byteLength;
+        },
+      ),
+    };
   }
 }
 
