@@ -19,6 +19,7 @@ import {
   ApiUnauthorizedResponse,
   getSchemaPath,
   type ApiResponseNoStatusOptions,
+  type HeadersObject,
 } from '@nestjs/swagger';
 
 import { ProblemDetailsDto } from '#shared/http/problem-details';
@@ -121,7 +122,7 @@ export function ApiGetProtectedLessonContent(): MethodDecorator {
     ApiOperation({
       summary: 'Read exact protected lesson content for the authenticated learner',
       description:
-        'The server authorizes an exact immutable lesson revision before any file body is opened. Text returns JSON; files are attachment streams only when serving capability is proven.',
+        'Each request authorizes an exact immutable lesson revision before any file body is opened. Text returns a JSON envelope. Files stream as attachments when serving capability is proven. All responses use `Cache-Control: private, no-store`.',
     }),
     commonProblems(),
     ApiParam({ name: 'enrollmentTarget', schema: { type: 'string', format: 'uuid' } }),
@@ -129,11 +130,13 @@ export function ApiGetProtectedLessonContent(): MethodDecorator {
     ApiHeader({
       name: 'Range',
       required: false,
-      description: 'A single bytes range for a supported file.',
+      description: 'A single inclusive byte range for a file with range support.',
     }),
     ApiForbiddenResponse(problem('The lesson is restricted.')),
     ApiNotFoundResponse(problem('The enrollment, lesson, or lesson content is not available.')),
-    ApiServiceUnavailableResponse(problem('Protected file delivery is not available.')),
+    ApiServiceUnavailableResponse(
+      problem('Protected file delivery or the requested range is unavailable.'),
+    ),
     ApiRequestedRangeNotSatisfiableResponse(
       problem('The authenticated, admitted file does not satisfy the requested range.'),
     ),
@@ -189,16 +192,34 @@ function noStoreHeaders(): Record<string, { schema: { type: 'string'; example: s
   return { 'Cache-Control': { schema: { type: 'string', example: 'no-store' } } };
 }
 
-function protectedFileHeaders(
-  partial: boolean,
-): Record<string, { schema: { type: 'string'; example: string } }> {
+function protectedFileHeaders(partial: boolean): HeadersObject {
   return {
     'Cache-Control': { schema: { type: 'string', example: 'private, no-store' } },
-    'Content-Disposition': { schema: { type: 'string', example: 'attachment' } },
-    'Accept-Ranges': { schema: { type: 'string', example: 'bytes' } },
+    'Content-Disposition': {
+      description: 'Present on file responses.',
+      required: partial,
+      schema: { type: 'string', example: 'attachment' },
+    },
+    'Accept-Ranges': {
+      description: 'Present on file responses when byte range support is proven.',
+      required: partial,
+      schema: { type: 'string', example: 'bytes' },
+    },
+    'Content-Length': {
+      description: partial
+        ? 'Exact number of bytes in the selected interval.'
+        : 'Response body length in bytes, equal to the full file length for an attachment.',
+      required: partial,
+      schema: { type: 'integer', minimum: 0, example: 1 },
+    },
     ...(partial
       ? {
-          'Content-Range': { schema: { type: 'string', example: 'bytes 0-0/1' } },
+          'Content-Range': {
+            description:
+              'Selected start and inclusive end positions, followed by the full file length.',
+            required: true,
+            schema: { type: 'string', example: 'bytes 0-0/1' },
+          },
         }
       : {}),
   };
