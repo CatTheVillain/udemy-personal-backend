@@ -13,6 +13,7 @@ import { PasswordResetTokenEntity } from '../entities/password-reset-token.entit
 import { RegistrationThrottleEntity } from '../entities/registration-throttle.entity';
 import { SessionEntity } from '../entities/session.entity';
 import { UserEntity } from '../entities/user.entity';
+import { IdentityMediaStartGrantReaderFactory } from '../typeorm-identity-media-start-grant-reader.factory';
 import { TypeOrmIdentityTransactionAdapter } from '../typeorm-identity-transaction.adapter';
 
 @Module({
@@ -31,6 +32,7 @@ import { TypeOrmIdentityTransactionAdapter } from '../typeorm-identity-transacti
     ]),
   ],
   providers: [
+    IdentityMediaStartGrantReaderFactory,
     {
       provide: IDENTITY_TRANSACTION_PORT,
       useFactory: (dataSource: DataSource): TypeOrmIdentityTransactionAdapter =>
@@ -38,6 +40,6 @@ import { TypeOrmIdentityTransactionAdapter } from '../typeorm-identity-transacti
       inject: [DataSource],
     },
   ],
-  exports: [IDENTITY_TRANSACTION_PORT],
+  exports: [IDENTITY_TRANSACTION_PORT, IdentityMediaStartGrantReaderFactory],
 })
 export class IdentityPersistenceModule {}
