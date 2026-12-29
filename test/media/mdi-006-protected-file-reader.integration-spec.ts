@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { Readable } from 'node:stream';
+import { createConnection, createServer, type Socket } from 'node:net';
+import { Readable, Transform } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { DataSource } from 'typeorm';
 
@@ -34,6 +36,30 @@ interface ReadyAndWriteEvidence {
   readonly receiptLength: number;
   readonly writeOperationKey: string;
   readonly bytes: Buffer;
+}
+
+interface ReaderSession {
+  readonly pid: number;
+  readonly query: string;
+  readonly inTransaction: boolean;
+}
+
+interface RelayConnection {
+  readonly client: Socket;
+  readonly upstream: Socket;
+  withholding: boolean;
+  withheldBytes: number;
+  peerClosed: boolean;
+}
+
+interface ReaderFaultLab {
+  readonly observer: DataSource;
+  readonly applicationName: string;
+  readonly connections: readonly RelayConnection[];
+  open(
+    descriptor: MediaProtectedFileDescriptor,
+    range?: typeof INTERVAL,
+  ): Promise<MediaProtectedFileOpenResult>;
 }
 
 const READER_SESSION = 'mdi006-protected-file-reader';
@@ -178,7 +204,251 @@ describe('MDI-006 PostgreSQL protected reader', () => {
     expect(await readerTransactions(database)).toBe(0);
     await expectBytes(await reader.open(descriptor), MDI003_PDF_FIXTURE.bytes);
   });
+
+  test('retires both connections when PostgreSQL responses stall during transaction setup', async () => {
+    await withReaderFaultLab(database, async (lab) => {
+      const [video, pdf] = await openPair(lab, files);
+      const original = await readerSessions(lab);
+      expect(original.map((session) => session.inTransaction)).toEqual([true, true]);
+      await readPair(video, pdf);
+      const faulted = withholdResponses(lab);
+
+      const outstanding = Promise.all([
+        lab.open(files.VIDEO.descriptor),
+        lab.open(files.PDF.descriptor, INTERVAL),
+      ]);
+      await Promise.all([
+        expectWithheldQueries(lab, faulted, 'START TRANSACTION'),
+        expect(within(outstanding, 10_000, 'Setup outcomes')).resolves.toEqual([
+          UNAVAILABLE,
+          UNAVAILABLE,
+        ]),
+      ]);
+      await expectRetirementAndReuse(lab, files, faulted, original);
+    });
+  });
+
+  test('retires both connections and fails the bodies when PostgreSQL slice responses stall', async () => {
+    await withReaderFaultLab(database, async (lab) => {
+      const [video, pdf] = await openPair(lab, files);
+      const original = await readerSessions(lab);
+      expect(original.map((session) => session.inTransaction)).toEqual([true, true]);
+      const faulted = withholdResponses(lab);
+
+      const stopped = Promise.all([observeFailedRead(video), observeFailedRead(pdf)]);
+      await Promise.all([
+        expectWithheldQueries(lab, faulted, 'SELECT pg_catalog.substr'),
+        expect(within(stopped, 7_000, 'Stalled slice bodies')).resolves.toEqual([
+          { received: 0, failure: expect.any(Error), closed: true },
+          { received: 0, failure: expect.any(Error), closed: true },
+        ]),
+      ]);
+      await expectRetirementAndReuse(lab, files, faulted, original);
+    });
+  });
 });
+
+async function withReaderFaultLab(
+  database: MediaTestDatabase,
+  run: (lab: ReaderFaultLab) => Promise<void>,
+): Promise<void> {
+  const options = database.source.options;
+  if (options.type !== 'postgres' || options.host !== '127.0.0.1' || options.port === undefined) {
+    throw new Error('Expected the owned loopback PostgreSQL fixture.');
+  }
+  const { port } = options;
+  const connections: RelayConnection[] = [];
+  const server = createServer((client) => {
+    const upstream = createConnection({ host: '127.0.0.1', port });
+    const connection: RelayConnection = {
+      client,
+      upstream,
+      withholding: false,
+      withheldBytes: 0,
+      peerClosed: false,
+    };
+    connections.push(connection);
+    const responses = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        if (connection.withholding) {
+          connection.withheldBytes += chunk.length;
+          callback();
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+    client.pipe(upstream);
+    upstream.pipe(responses).pipe(client, { end: false });
+    client.on('error', () => client.destroy());
+    upstream.on('error', () => upstream.destroy());
+    client.once('close', () => {
+      connection.peerClosed = true;
+      responses.destroy();
+      upstream.destroy();
+    });
+    upstream.once('close', () => {
+      if (!connection.withholding) client.destroy();
+    });
+  });
+  const listening = once(server, 'listening');
+  server.listen(0, '127.0.0.1');
+  await listening;
+  const address = server.address();
+  if (address === null || typeof address === 'string')
+    throw new Error('Expected a local relay port.');
+
+  const applicationName = `mdi006-fault-${randomUUID()}`;
+  const source = new DataSource({
+    ...options,
+    port: address.port,
+    applicationName,
+    connectTimeoutMS: 2_000,
+    poolSize: 2,
+  });
+  const bodies = new Set<Readable>();
+  try {
+    await source.initialize();
+    const reader = new TypeOrmMediaProtectedFileReader(source);
+    await run({
+      observer: database.observer,
+      applicationName,
+      connections,
+      open: async (descriptor, range) => {
+        const result = await reader.open(descriptor, range);
+        if (result.kind === 'OPEN') {
+          bodies.add(result.body);
+          result.body.once('close', () => bodies.delete(result.body));
+        }
+        return result;
+      },
+    });
+  } finally {
+    const serverClosed = once(server, 'close');
+    server.close();
+    for (const { client, upstream } of connections) {
+      client.destroy();
+      upstream.destroy();
+    }
+    for (const body of bodies) body.destroy();
+    await serverClosed;
+    if (source.isInitialized) await source.destroy();
+  }
+}
+
+async function readerSessions(lab: ReaderFaultLab): Promise<ReaderSession[]> {
+  return lab.observer.query<ReaderSession[]>(
+    `SELECT pid, query, xact_start IS NOT NULL AS "inTransaction"
+     FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 ORDER BY pid`,
+    [lab.applicationName],
+  );
+}
+
+function withholdResponses(lab: ReaderFaultLab): readonly RelayConnection[] {
+  const faulted = lab.connections.filter(({ peerClosed }) => !peerClosed);
+  expect(faulted).toHaveLength(2);
+  for (const connection of faulted) connection.withholding = true;
+  return faulted;
+}
+
+async function expectWithheldQueries(
+  lab: ReaderFaultLab,
+  faulted: readonly RelayConnection[],
+  queryPrefix: string,
+): Promise<void> {
+  await eventually(async () => {
+    const sessions = await readerSessions(lab);
+    return (
+      faulted.every((connection) => connection.withheldBytes > 0 && !connection.peerClosed) &&
+      sessions.length === 2 &&
+      sessions.every((session) => session.query.startsWith(queryPrefix))
+    );
+  }, 'Both PostgreSQL queries reached the server and both responses were withheld');
+}
+
+async function expectRetirementAndReuse(
+  lab: ReaderFaultLab,
+  files: Readonly<Record<MediaFileKind, CommittedFile>>,
+  faulted: readonly RelayConnection[],
+  original: readonly ReaderSession[],
+): Promise<void> {
+  await eventually(async () => {
+    const sessions = await readerSessions(lab);
+    return (
+      faulted.every((connection) => connection.peerClosed) &&
+      original.every(({ pid }) => !sessions.some((session) => session.pid === pid))
+    );
+  }, 'The reader retired both stalled sockets while both responses remained withheld');
+
+  const [video, pdf] = await openPair(lab, files);
+  const fresh = await readerSessions(lab);
+  expect(fresh.map((session) => session.inTransaction)).toEqual([true, true]);
+  expect(fresh.every(({ pid }) => original.every((session) => session.pid !== pid))).toBe(true);
+  await readPair(video, pdf);
+  expect((await readerSessions(lab)).every((session) => !session.inTransaction)).toBe(true);
+}
+
+async function openPair(
+  lab: ReaderFaultLab,
+  files: Readonly<Record<MediaFileKind, CommittedFile>>,
+): Promise<readonly [Readable, Readable]> {
+  const [video, pdf] = await Promise.all([
+    lab.open(files.VIDEO.descriptor),
+    lab.open(files.PDF.descriptor, INTERVAL),
+  ]);
+  if (video.kind !== 'OPEN' || pdf.kind !== 'OPEN') {
+    throw new Error(
+      `Expected two concurrent genuine reads, received ${video.kind} and ${pdf.kind}.`,
+    );
+  }
+  return [video.body, pdf.body];
+}
+
+async function readPair(video: Readable, pdf: Readable): Promise<void> {
+  await Promise.all([
+    expectBytes({ kind: 'OPEN', body: video }, VIDEO_FIXTURE.bytes),
+    expectBytes(
+      { kind: 'OPEN', body: pdf },
+      MDI003_PDF_FIXTURE.bytes.subarray(INTERVAL.start, INTERVAL.end + 1),
+    ),
+  ]);
+}
+
+async function observeFailedRead(body: Readable) {
+  const closed = new Promise<void>((resolve) => body.once('close', resolve));
+  let received = 0;
+  let failure: unknown;
+  try {
+    for await (const chunk of body) {
+      if (Buffer.isBuffer(chunk)) received += chunk.length;
+    }
+  } catch (error) {
+    failure = error;
+  }
+  await closed;
+  return { received, failure, closed: body.closed };
+}
+
+async function eventually(condition: () => Promise<boolean>, message: string): Promise<void> {
+  const deadline = performance.now() + 2_500;
+  do {
+    if (await condition()) return;
+    await delay(25);
+  } while (performance.now() < deadline);
+  throw new Error(message);
+}
+
+async function within<T>(promise: Promise<T>, milliseconds: number, label: string): Promise<T> {
+  const timer = new AbortController();
+  const expired = delay(milliseconds, undefined, { signal: timer.signal }).then(() => {
+    throw new Error(`${label} did not settle within ${milliseconds}ms.`);
+  });
+  try {
+    return await Promise.race([promise, expired]);
+  } finally {
+    timer.abort();
+  }
+}
 
 async function finalizeFile(
   database: MediaTestDatabase,

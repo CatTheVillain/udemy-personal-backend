@@ -55,16 +55,10 @@ export class PostgresMediaProtectedFileBody extends Readable {
     callback: (error: Nullable<Error>) => void,
   ): void {
     clearTimeout(this.expiry);
-    void this.closeView().then(
+    const closed = this.pending === undefined ? this.view.close() : this.view.discard();
+    void closed.then(
       () => callback(error),
       () => callback(error ?? new Error('Media read cleanup failed.')),
     );
-  }
-
-  private async closeView(): Promise<void> {
-    // A query already sent to PostgreSQL is bounded by statement_timeout. Wait
-    // for it before returning the connection, even if the consumer disconnects.
-    await this.pending?.catch(() => undefined);
-    await this.view.close();
   }
 }

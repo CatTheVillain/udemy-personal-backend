@@ -1,3 +1,6 @@
+import { Socket } from 'node:net';
+
+import { Client } from 'pg';
 import type { DataSource, QueryRunner } from 'typeorm';
 
 import type { Optional } from '#shared/types/absence.types';
@@ -6,6 +9,8 @@ import { mediaPostgresSchema } from './media-postgres-schema';
 
 const ADAPTER_IDENTITY = 'postgres-bytea/v1';
 const MAX_POOL_CHECKOUT_MS = 2_000;
+// Allow time for a server statement timeout to reach a healthy client.
+const CLIENT_OPERATION_TIMEOUT_MS = 3_000;
 const READ_LIFETIME_MS = 75_000;
 const SERVER_TRANSACTION_TIMEOUT_MS = 80_000;
 
@@ -19,6 +24,7 @@ interface ByteSliceRow {
 
 interface ReadViewOptions {
   readonly runner: QueryRunner;
+  readonly client: Client;
   readonly schema: string;
   readonly generationId: string;
   readonly deadline: number;
@@ -32,6 +38,7 @@ export type PostgresMediaProtectedFileReadViewResult =
 /** Holds the read-only PostgreSQL snapshot shared by integrity checks and byte slices. */
 export class PostgresMediaProtectedFileReadView {
   private closing: Optional<Promise<void>>;
+  private retiring: Optional<Promise<void>>;
 
   private constructor(private readonly options: ReadViewOptions) {}
 
@@ -47,6 +54,7 @@ export class PostgresMediaProtectedFileReadView {
     }
     const timeout = options.connectTimeoutMS;
     const overrides: unknown = options.extra;
+    // The pool runs its checkout hooks after clearing its connection timer.
     return (
       timeout !== undefined &&
       Number.isInteger(timeout) &&
@@ -55,7 +63,9 @@ export class PostgresMediaProtectedFileReadView {
       !(
         typeof overrides === 'object' &&
         overrides !== null &&
-        'connectionTimeoutMillis' in overrides
+        ('connectionTimeoutMillis' in overrides ||
+          'onConnect' in overrides ||
+          'verify' in overrides)
       )
     );
   }
@@ -69,11 +79,27 @@ export class PostgresMediaProtectedFileReadView {
   ): Promise<PostgresMediaProtectedFileReadViewResult> {
     const deadline = performance.now() + READ_LIFETIME_MS;
     let runner: Optional<QueryRunner>;
+    let view: Optional<PostgresMediaProtectedFileReadView>;
     let handedOff = false;
+    const abortSetup = (): void => {
+      void view?.discard().catch(() => undefined);
+    };
     try {
       runner = dataSource.createQueryRunner('master');
       const schema = mediaPostgresSchema(runner.manager);
-      await runner.connect();
+      const client: unknown = await runner.connect();
+      if (!(client instanceof Client) || !(client.connection.stream instanceof Socket)) {
+        return { kind: 'UNAVAILABLE' };
+      }
+      view = new PostgresMediaProtectedFileReadView({
+        runner,
+        client,
+        schema,
+        generationId: descriptor.generationId,
+        deadline,
+        releaseSlot,
+      });
+      setupSignal.addEventListener('abort', abortSetup, { once: true });
       if (setupSignal.aborted) return { kind: 'UNAVAILABLE' };
 
       await runner.startTransaction('REPEATABLE READ');
@@ -101,17 +127,18 @@ export class PostgresMediaProtectedFileReadView {
       await runner.query("SET LOCAL statement_timeout = '2s'");
       if (setupSignal.aborted) return { kind: 'UNAVAILABLE' };
 
-      const view = new PostgresMediaProtectedFileReadView({
-        runner,
-        schema,
-        generationId: descriptor.generationId,
-        deadline,
-        releaseSlot,
-      });
       handedOff = true;
       return { kind: 'READY', view };
     } finally {
-      if (!handedOff) await releaseRunner(runner, releaseSlot);
+      try {
+        if (!handedOff) {
+          if (view === undefined) await releaseRunner(runner, releaseSlot);
+          else if (setupSignal.aborted) await view.discard();
+          else await view.close();
+        }
+      } finally {
+        setupSignal.removeEventListener('abort', abortSetup);
+      }
     }
   }
 
@@ -121,23 +148,83 @@ export class PostgresMediaProtectedFileReadView {
 
   /** Returns one bounded slice of the same row read by the verification query. */
   public async read(start: number, length: number): Promise<Buffer> {
-    if (this.remainingMs === 0) throw new Error('Media read expired.');
+    const remainingMs = this.remainingMs;
+    if (remainingMs === 0) throw new Error('Media read expired.');
     const { runner, schema, generationId } = this.options;
-    const [row] = await runner.manager.query<ByteSliceRow[]>(
-      `SELECT pg_catalog.substr(bytes, $2::integer, $3::integer) AS chunk
+    try {
+      const [row] = await withinDeadline(
+        runner.manager.query<ByteSliceRow[]>(
+          `SELECT pg_catalog.substr(bytes, $2::integer, $3::integer) AS chunk
          FROM ${schema}.media_file_effect_bytes WHERE generation_id = $1`,
-      [generationId, start + 1, length],
-    );
-    if (!Buffer.isBuffer(row?.chunk) || row.chunk.length !== length || this.remainingMs === 0) {
-      throw new Error('Media byte slice unavailable.');
+          [generationId, start + 1, length],
+        ),
+        Math.min(remainingMs, CLIENT_OPERATION_TIMEOUT_MS),
+      );
+      if (!Buffer.isBuffer(row?.chunk) || row.chunk.length !== length || this.remainingMs === 0) {
+        throw new Error('Media byte slice unavailable.');
+      }
+      return row.chunk;
+    } catch (error) {
+      await this.discard();
+      throw error;
     }
-    return row.chunk;
   }
 
   /** Ends the read-only transaction and returns its connection and adapter slot exactly once. */
   public close(): Promise<void> {
-    this.closing ??= releaseRunner(this.options.runner, this.options.releaseSlot);
+    this.closing ??= this.release();
     return this.closing;
+  }
+
+  /** Retires a connection with unconfirmed work before releasing the view. */
+  public discard(): Promise<void> {
+    this.retireConnection();
+    return this.close();
+  }
+
+  private retireConnection(): void {
+    // A released runner no longer owns the client, which may already be reused.
+    if (!this.options.runner.isReleased) {
+      this.retiring ??= terminateClient(this.options.client);
+    }
+  }
+
+  private async release(): Promise<void> {
+    const { runner, releaseSlot } = this.options;
+    try {
+      if (this.retiring === undefined && !runner.isReleased && runner.isTransactionActive) {
+        await withinDeadline(runner.rollbackTransaction(), CLIENT_OPERATION_TIMEOUT_MS);
+      }
+    } catch (error) {
+      this.retireConnection();
+      throw error;
+    } finally {
+      try {
+        if (this.retiring !== undefined) await this.retiring;
+      } finally {
+        await releaseRunner(runner, releaseSlot);
+      }
+    }
+  }
+}
+
+async function terminateClient(client: Client): Promise<void> {
+  // end() marks the pg client as non-reusable. Destroy the local socket so
+  // even a peer that sends no reply or FIN cannot delay the end notification.
+  const ended = client.end();
+  client.connection.stream.destroy();
+  await ended;
+}
+
+async function withinDeadline<T>(operation: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: Optional<NodeJS.Timeout>;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Media PostgreSQL operation expired.')), timeoutMs);
+  });
+  try {
+    return await Promise.race([operation, expired]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -146,13 +233,9 @@ async function releaseRunner(
   releaseSlot: () => void,
 ): Promise<void> {
   try {
-    if (runner?.isTransactionActive && !runner.isReleased) await runner.rollbackTransaction();
+    await runner?.release();
   } finally {
-    try {
-      await runner?.release();
-    } finally {
-      releaseSlot();
-    }
+    releaseSlot();
   }
 }
 
