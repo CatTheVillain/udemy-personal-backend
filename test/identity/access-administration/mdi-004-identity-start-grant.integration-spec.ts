@@ -152,6 +152,7 @@ describe('MDI-004 Identity START grant', () => {
       if (order === 'writer-first') {
         await write();
         pending = read();
+        void pending.catch(() => undefined);
         await waitForBlocked(first, readerPid, writerPid);
         await writerRunner.commitTransaction();
         expect(await pending).toEqual({ kind: expected });
@@ -159,6 +160,7 @@ describe('MDI-004 Identity START grant', () => {
       } else {
         expect(await read()).toEqual({ kind: expected });
         pending = write();
+        void pending.catch(() => undefined);
         await waitForBlocked(first, writerPid, readerPid);
         await readerRunner.commitTransaction();
         await pending;
@@ -166,11 +168,12 @@ describe('MDI-004 Identity START grant', () => {
       }
       expect(await activeGrantCount(first, plan, user)).toBe(action === 'grant' ? 1 : 0);
     } finally {
-      if (readerRunner.isTransactionActive) await readerRunner.rollbackTransaction();
-      if (writerRunner.isTransactionActive) await writerRunner.rollbackTransaction();
+      const holder = order === 'writer-first' ? writerRunner : readerRunner;
+      const waiter = order === 'writer-first' ? readerRunner : writerRunner;
+      if (holder.isTransactionActive) await holder.rollbackTransaction();
       await pending?.catch(() => undefined);
-      await close(readerRunner);
-      await close(writerRunner);
+      await close(waiter);
+      await close(holder);
     }
   });
 });
