@@ -7,13 +7,15 @@ import type { Nullable } from '#shared/types/absence.types';
 export class TypeOrmCatalogCourseRepository {
   public constructor(private readonly entityManager: EntityManager) {}
 
-  public async lockById(courseId: string): Promise<Nullable<CourseEntity>> {
+  public async lockById(courseId: string, nowait = false): Promise<Nullable<CourseEntity>> {
     const queryRunner = this.entityManager.queryRunner;
     if (queryRunner === undefined || queryRunner.isReleased || !queryRunner.isTransactionActive)
       throw new Error('Catalog Course lock requires an active transaction manager.');
     return this.entityManager.getRepository(CourseEntity).findOne({
       where: { id: courseId },
-      lock: { mode: 'pessimistic_write' },
+      lock: nowait
+        ? { mode: 'pessimistic_write', onLocked: 'nowait' }
+        : { mode: 'pessimistic_write' },
     });
   }
 }

@@ -57,6 +57,9 @@ export interface MediaGenerationRepository {
   lockActivation(input: MediaActivateContent): Promise<Nullable<MediaContentReadiness>>;
 }
 export interface MediaFinalizeRepository {
+  /** Locks the generation's upload session, if present, before locking the generation row. */
+  lockUploadSession(generationId: string): Promise<void>;
+  /** Locks FINALIZE evidence after the upload session and generation lock steps. */
   lockEvidence(input: MediaRecordFileReady): Promise<Nullable<MediaFinalizeFacts>>;
   consumeCurrentEvidence(input: MediaRecordFileReady): Promise<boolean>;
   completeEffect(generationId: string, evidence: MediaFinalizeFacts): Promise<void>;

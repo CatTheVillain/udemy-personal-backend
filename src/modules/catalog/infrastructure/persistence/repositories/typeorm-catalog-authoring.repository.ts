@@ -70,6 +70,14 @@ import { TypeOrmCatalogCourseRepository } from './typeorm-catalog-course.reposit
 
 export type MediaDraftLockResult = 'LOCKED' | 'NOT_FOUND' | 'DRAFT_CONFLICT';
 
+type ExactAuthorableMediaDraft =
+  | {
+      readonly kind: 'LOCKED';
+      readonly course: CourseEntity;
+      readonly revision: CourseRevisionEntity;
+    }
+  | { readonly kind: 'NOT_FOUND' | 'DRAFT_CONFLICT' };
+
 interface CatalogAuthoredMembership extends CatalogAuthoringLessonInput {
   readonly stableLessonId?: Optional<string>;
 }
@@ -571,10 +579,13 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
   private async lockLaterRevision(
     course: CourseEntity,
     revisionId: string,
+    nowait = false,
   ): Promise<Nullable<CourseRevisionEntity>> {
     return this.entityManager.getRepository(CourseRevisionEntity).findOne({
       where: { id: revisionId.toLowerCase(), courseId: course.id },
-      lock: { mode: 'pessimistic_write' },
+      lock: nowait
+        ? { mode: 'pessimistic_write', onLocked: 'nowait' }
+        : { mode: 'pessimistic_write' },
     });
   }
 
@@ -666,12 +677,22 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
   public async lockExactAuthorableMediaDraft(
     scope: MediaAuthorScope,
   ): Promise<MediaDraftLockResult> {
-    const course = await this.lockCourse(scope.courseId);
-    if (course === null || course.ownerId !== scope.actorId) return 'NOT_FOUND';
-    const revision = await this.lockLaterRevision(course, scope.revisionId);
-    if (revision === null) return 'NOT_FOUND';
+    return (await this.readLockedExactAuthorableMediaDraft(scope, false)).kind;
+  }
+
+  /** Uses the same exact-draft checks for legacy ingest and START, which must fail on contention. */
+  public async readLockedExactAuthorableMediaDraft(
+    scope: MediaAuthorScope,
+    nowait: boolean,
+  ): Promise<ExactAuthorableMediaDraft> {
+    const course = await this.courses.lockById(scope.courseId, nowait);
+    if (course === null || course.ownerId !== scope.actorId) return { kind: 'NOT_FOUND' };
+    const revision = await this.lockLaterRevision(course, scope.revisionId, nowait);
+    if (revision === null) return { kind: 'NOT_FOUND' };
     if (revision.kind === 'INITIAL') {
-      return this.isCurrentInitialDraft(course, revision) ? 'LOCKED' : 'DRAFT_CONFLICT';
+      return this.isCurrentInitialDraft(course, revision)
+        ? { kind: 'LOCKED', course, revision }
+        : { kind: 'DRAFT_CONFLICT' };
     }
     if (
       revision.lifecycle !== 'DRAFT' ||
@@ -679,14 +700,14 @@ export class TypeOrmCatalogAuthoringRepository implements CatalogAuthoringReposi
       !this.hasCurrentLaterBaseVersion(course, revision) ||
       course.currentPublishedRevisionId === null
     ) {
-      return 'DRAFT_CONFLICT';
+      return { kind: 'DRAFT_CONFLICT' };
     }
     const source = await this.entityManager.getRepository(CourseRevisionEntity).findOneBy({
       id: course.currentPublishedRevisionId,
       courseId: course.id,
       lifecycle: 'ACCEPTED',
     });
-    return source === null ? 'DRAFT_CONFLICT' : 'LOCKED';
+    return source === null ? { kind: 'DRAFT_CONFLICT' } : { kind: 'LOCKED', course, revision };
   }
 
   private isCurrentInitialDraft(course: CourseEntity, revision: CourseRevisionEntity): boolean {

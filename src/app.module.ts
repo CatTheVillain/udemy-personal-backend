@@ -8,6 +8,7 @@ import { CatalogAuthoringModule } from './modules/catalog/presentation/http/cata
 import { LearningModule } from './modules/learning/presentation/http/learning.module';
 import { CommerceModule } from './modules/commerce/presentation/http/commerce.module';
 import { MediaPrivateFinalizationModule } from './modules/media/infrastructure/composition/media-private-finalization.module';
+import { MediaPrivateStartAdmissionModule } from './modules/media/infrastructure/composition/media-private-start-admission.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { MediaPrivateFinalizationModule } from './modules/media/infrastructure/c
     LearningModule,
     CommerceModule,
     MediaPrivateFinalizationModule,
+    MediaPrivateStartAdmissionModule,
   ],
   controllers: [HelloController],
 })

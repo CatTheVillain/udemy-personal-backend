@@ -25,13 +25,16 @@ export class TypeOrmMediaFinalizeRepository implements MediaFinalizeRepository {
     this.schema = mediaPostgresSchema(manager);
   }
 
-  public async lockEvidence(input: MediaRecordFileReady): Promise<Nullable<MediaFinalizeFacts>> {
-    const { generationId, finalizeReceiptId } = input;
-    // These are generation-owned rows only. Refusing an unrelated receipt must not lock its owner.
+  public async lockUploadSession(generationId: string): Promise<void> {
     await this.manager.query(
       `SELECT id FROM ${this.schema}.media_upload_sessions WHERE generation_id = $1 FOR UPDATE`,
       [generationId],
     );
+  }
+
+  public async lockEvidence(input: MediaRecordFileReady): Promise<Nullable<MediaFinalizeFacts>> {
+    const { generationId, finalizeReceiptId } = input;
+    // These are generation-owned rows only. Refusing an unrelated receipt must not lock its owner.
     await this.manager.query(
       `SELECT id FROM ${this.schema}.media_effect_intents
        WHERE generation_id = $1 AND stage = 'FINALIZE' FOR UPDATE`,

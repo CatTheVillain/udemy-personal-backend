@@ -7,6 +7,7 @@ import type {
   MediaPresentationPointer,
 } from '../../../application/contracts/media-immutable-content.contracts';
 import type { MediaPresentationRepository } from '../../../application/interfaces/media-immutable-content.persistence';
+import { lockMediaPresentationLesson } from '../lock-media-presentation-lesson';
 import {
   MediaImmutableContentPersistenceMapper,
   type MediaPresentationRow,
@@ -22,12 +23,7 @@ export class TypeOrmMediaPresentationRepository implements MediaPresentationRepo
 
   /** The transaction lock serializes even a lesson whose first pointer does not exist. */
   public async lock(input: MediaLessonKey): Promise<MediaPresentationPointer> {
-    await this.manager.query(
-      `SELECT pg_advisory_xact_lock(hashtextextended(
-        'media-c3-presentation:' || $1::uuid::text || ':' || $2::uuid::text, 0
-      ))`,
-      [input.courseId, input.stableLessonId],
-    );
+    await lockMediaPresentationLesson(this.manager, input);
     return this.read(input, true);
   }
 

@@ -25,6 +25,8 @@ export class FileReadyRecorder {
           const hint = await generations.findReadiness(request.generationId);
           if (hint === null) return { kind: 'NOT_VERIFIED' };
           const pointer = await presentation.lock(hint.lesson);
+          // Recovery holds this session when its probe foreign key locks the generation.
+          await finalization.lockUploadSession(request.generationId);
           const generation = await generations.lockReadiness(request.generationId);
           if (generation === null || generation.reference.kind === 'TEXT')
             return { kind: 'STALE_OR_CONFLICT' };
