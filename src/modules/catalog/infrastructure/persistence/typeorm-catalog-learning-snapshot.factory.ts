@@ -8,8 +8,10 @@ import { TypeOrmCatalogLearningCourseLockRepository } from './repositories/typeo
 
 export class TypeOrmCatalogLearningSnapshotFactory {
   public static withManager(manager: EntityManager): CatalogLearningScopedPorts {
+    const snapshot = new TypeOrmCatalogLearningSnapshotRepository(manager);
     return {
-      snapshot: new TypeOrmCatalogLearningSnapshotRepository(manager),
+      snapshot,
+      snapshotForPage: (keys) => snapshot.forPage(keys),
       restriction: new TypeOrmCatalogRestrictionRepository(manager),
       directFreeOffer: new TypeOrmCatalogDirectFreeOfferRepository(manager),
       courseLock: new TypeOrmCatalogLearningCourseLockRepository(manager),

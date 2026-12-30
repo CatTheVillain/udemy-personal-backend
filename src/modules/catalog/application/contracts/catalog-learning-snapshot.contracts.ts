@@ -1,10 +1,13 @@
 import { CatalogRestrictionScope, CatalogRevisionKind } from '../../domain/catalog.types';
 import { Nullable } from '#shared/types/absence.types';
 
-export interface ResolveCatalogLearningSnapshotInput {
-  readonly actorId: string;
+export interface CatalogLearningAcquiredRevisionKey {
   readonly courseId: string;
   readonly acquiredCourseRevisionId: string;
+}
+
+export interface ResolveCatalogLearningSnapshotInput extends CatalogLearningAcquiredRevisionKey {
+  readonly actorId: string;
 }
 
 export interface CatalogLearningLessonDescriptor {

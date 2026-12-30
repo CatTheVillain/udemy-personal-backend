@@ -1,3 +1,4 @@
+import type { CatalogLearningSnapshotPort } from '../../../catalog/application/interfaces/catalog-learning-snapshot.port';
 import type {
   ActorEnrollmentHistoryItem,
   ActorEnrollmentListItem,
@@ -55,12 +56,23 @@ export class MyLearningService {
     input: ListMyLearningInput,
   ): Promise<MyLearningPage> {
     const page = await scope.enrollmentRepository.listOwned(input);
+    const activeRows =
+      page.enrollments.length < 2 ? [] : page.enrollments.filter((row) => row.status === 'ACTIVE');
+    const snapshotResolver =
+      activeRows.length < 2
+        ? scope.catalogScopedPorts.snapshot
+        : scope.catalogScopedPorts.snapshotForPage(
+            activeRows.map((row) => ({
+              courseId: row.courseId,
+              acquiredCourseRevisionId: row.acquiredCourseRevisionId,
+            })),
+          );
     const rows = page.enrollments.map((enrollment, index) => ({ enrollment, index }));
     // Use a consistent Course lock order across learners, preserving the SQL page order on return.
     rows.sort((left, right) => left.enrollment.courseId.localeCompare(right.enrollment.courseId));
     const items = new Array<MyLearningItem>(rows.length);
     for (const { enrollment, index } of rows) {
-      items[index] = await this.project(scope, input, enrollment);
+      items[index] = await this.project(scope, input, enrollment, snapshotResolver);
     }
     return { items, totalItems: page.totalItems };
   }
@@ -69,11 +81,12 @@ export class MyLearningService {
     scope: LearningTransactionScope,
     input: ListMyLearningInput,
     row: ActorEnrollmentListItem,
+    snapshotResolver: CatalogLearningSnapshotPort,
   ): Promise<MyLearningItem> {
     if (row.status === 'REVOKED') return revokedHistory(input, row);
     const { actorId } = input;
     const { catalogScopedPorts, enrollmentRepository } = scope;
-    const snapshot = await catalogScopedPorts.snapshot.resolve({
+    const snapshot = await snapshotResolver.resolve({
       actorId,
       courseId: row.courseId,
       acquiredCourseRevisionId: row.acquiredCourseRevisionId,
