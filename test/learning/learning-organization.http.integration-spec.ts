@@ -504,6 +504,8 @@ describe('Learning organization HTTP contract', () => {
       document.body.paths['/api/v1/learning/enrollments/{enrollmentTarget}/organization'];
 
     const organizationPath = '/api/v1/learning/enrollments/{enrollmentTarget}/organization';
+    const lessonContentPath =
+      '/api/v1/learning/enrollments/{enrollmentTarget}/lessons/{stableLessonId}/content';
     expect(
       Object.keys(document.body.paths)
         .filter((path: string) => path.startsWith('/api/v1/learning'))
@@ -516,8 +518,15 @@ describe('Learning organization HTTP contract', () => {
         '/api/v1/learning/enrollments/{enrollmentTarget}/curriculum',
         organizationPath,
         '/api/v1/learning/enrollments/{enrollmentTarget}/lessons/{stableLessonId}/progress',
+        lessonContentPath,
       ].sort(),
     );
+    expect(document.body.paths[lessonContentPath]).toEqual({ get: expect.any(Object) });
+    expect(document.body.components.securitySchemes.preAuthSession).toMatchObject({
+      type: 'apiKey',
+      in: 'cookie',
+      name: '__Host-session',
+    });
     expect(operation).toEqual(expect.objectContaining({ put: expect.any(Object) }));
     expect(operation.put.security).toEqual([{ preAuthSession: [] }]);
     expect(operation.put.parameters).toEqual(

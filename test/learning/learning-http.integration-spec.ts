@@ -885,6 +885,8 @@ describe('Learning HTTP contract', () => {
     const curriculum = '/api/v1/learning/enrollments/{enrollmentTarget}/curriculum';
     const lessonProgress =
       '/api/v1/learning/enrollments/{enrollmentTarget}/lessons/{stableLessonId}/progress';
+    const lessonContent =
+      '/api/v1/learning/enrollments/{enrollmentTarget}/lessons/{stableLessonId}/content';
     const courseReview = '/api/v1/learning/courses/{courseId}/review';
     const directFree = '/api/v1/learning/direct-free-acquisitions';
     const organization = '/api/v1/learning/enrollments/{enrollmentTarget}/organization';
@@ -893,6 +895,7 @@ describe('Learning HTTP contract', () => {
         '/api/v1/learning',
         curriculum,
         lessonProgress,
+        lessonContent,
         courseReview,
         directFree,
         organization,
@@ -910,6 +913,7 @@ describe('Learning HTTP contract', () => {
         `get ${curriculum}`,
         `get ${lessonProgress}`,
         `put ${lessonProgress}`,
+        `get ${lessonContent}`,
         `get ${courseReview}`,
         `put ${courseReview}`,
         `post ${directFree}`,
@@ -946,6 +950,61 @@ describe('Learning HTTP contract', () => {
         },
       },
     });
+
+    const protectedContent = paths[lessonContent]?.get;
+    const binaryFormats = {
+      'application/pdf': { schema: { type: 'string', format: 'binary' } },
+      'video/mp4': { schema: { type: 'string', format: 'binary' } },
+    };
+    const privateNoStore = { schema: { type: 'string', example: 'private, no-store' } };
+    expect(protectedContent).toMatchObject({
+      security: [{ preAuthSession: [] }],
+      parameters: expect.arrayContaining([
+        expect.objectContaining({
+          name: 'enrollmentTarget',
+          in: 'path',
+          required: true,
+          schema: { type: 'string', format: 'uuid' },
+        }),
+        expect.objectContaining({
+          name: 'stableLessonId',
+          in: 'path',
+          required: true,
+          schema: { type: 'string', format: 'uuid' },
+        }),
+        expect.objectContaining({ name: 'Range', in: 'header', required: false }),
+      ]),
+      responses: {
+        '200': {
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/ProtectedLessonTextResponseDto' },
+            },
+            ...binaryFormats,
+          },
+          headers: { 'Cache-Control': privateNoStore },
+        },
+        '206': {
+          content: binaryFormats,
+          headers: {
+            'Cache-Control': privateNoStore,
+            'Content-Range': { required: true, schema: { type: 'string' } },
+          },
+        },
+      },
+    });
+    expect(protectedContent?.requestBody).toBeUndefined();
+    expect(protectedContent?.responses['200']).not.toHaveProperty(['headers', 'Content-Range']);
+    expect(protectedContent?.responses['206']).not.toHaveProperty(['content', 'application/json']);
+    for (const status of ['400', '401', '403', '404', '416', '500', '503']) {
+      expect(protectedContent?.responses[status]).toMatchObject({
+        content: {
+          'application/problem+json': {
+            schema: { $ref: '#/components/schemas/ProblemDetailsDto' },
+          },
+        },
+      });
+    }
   });
 
   it('R1 P2: My Learning SQL projects only the six owner-history fields', async () => {

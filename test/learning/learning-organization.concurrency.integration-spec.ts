@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { INestApplication } from '@nestjs/common';
 import request, { type Agent, type Response, type Test } from 'supertest';
-import { DataSource, type QueryRunner } from 'typeorm';
+import { DataSource, QueryFailedError, type EntityManager, type QueryRunner } from 'typeorm';
 
 import { AppModule } from '../../src/app.module';
 import { configureApplication } from '../../src/main';
@@ -11,6 +11,7 @@ import {
   type RevokeAcquisitionAccessPort,
 } from '../../src/modules/learning/application/contracts/revoke-acquisition.contracts';
 import { LearningCapturedAcquisitionScopeFactory } from '../../src/modules/learning/infrastructure/persistence/learning-captured-acquisition-scope.factory';
+import { startWriterTransaction } from '../fixtures/catalog-publication-lock.fixture';
 import {
   afterRunnerQuery,
   authenticateLearningActor,
@@ -388,35 +389,19 @@ describe('Learning organization PostgreSQL linearization', () => {
     const remainingTarget = firstPageTarget === firstTarget ? secondTarget : firstTarget;
     const pageSelected = testLatch();
     const source = app.get(DataSource);
-    const isolationStatements: string[] = [];
-    let pagePaused = false;
-    const original = source.createQueryRunner.bind(source);
-    const spy = jest.spyOn(source, 'createQueryRunner').mockImplementation((mode) => {
-      const runner = original(mode);
-      afterRunnerQuery(runner, async (sql, parameters) => {
-        if (sql.startsWith('set transaction isolation level repeatable read')) {
-          isolationStatements.push(sql);
-        }
-        if (!pagePaused && ownedPageSelect(sql, parameters, actor.id)) {
-          pagePaused = true;
-          await pageSelected.pause();
-        }
-      });
-      return runner;
-    });
+    const trace = traceFilteredRead(source, actor.id, [pageSelected]);
     const listed = requestResult(filteredLearningRequest(client, actor));
     void listed.catch(() => undefined);
     try {
       await awaitTestLatch(pageSelected, listed);
-      await archiveOutsideReadSnapshot(firstPageTarget);
-      pageSelected.release();
+      await archiveDuringFilteredLock(firstPageTarget, pageSelected, trace, 0);
 
       const response = await listed;
       expect(response.status).toBe(200);
       expect(response.body.data).toHaveLength(1);
       expect(response.body.data[0].enrollmentTarget).toBe(remainingTarget);
       expect(response.body.meta.totalItems).toBe(1);
-      expect(isolationStatements).toHaveLength(2);
+      expectFilteredRetry(trace, ['40001'], 'commit');
       await expect(organizationRow(firstPageTarget)).resolves.toEqual([
         { archived_at: expect.any(Date), organization_version: '1', status: 'ACTIVE' },
       ]);
@@ -424,7 +409,7 @@ describe('Learning organization PostgreSQL linearization', () => {
     } finally {
       pageSelected.release();
       await Promise.allSettled([listed]);
-      spy.mockRestore();
+      trace.restore();
     }
   });
 
@@ -446,39 +431,21 @@ describe('Learning organization PostgreSQL linearization', () => {
     }
     const pageLatches: readonly [TestLatch, TestLatch] = [testLatch(), testLatch()];
     const source = app.get(DataSource);
-    const isolationStatements: string[] = [];
-    let selectedAttempt = 0;
-    const original = source.createQueryRunner.bind(source);
-    const spy = jest.spyOn(source, 'createQueryRunner').mockImplementation((mode) => {
-      const runner = original(mode);
-      afterRunnerQuery(runner, async (sql, parameters) => {
-        if (sql.startsWith('set transaction isolation level repeatable read')) {
-          isolationStatements.push(sql);
-        }
-        if (selectedAttempt < pageLatches.length && ownedPageSelect(sql, parameters, actor.id)) {
-          const latch = pageLatches[selectedAttempt];
-          if (latch === undefined) throw new Error('Expected a filtered-read retry latch.');
-          selectedAttempt += 1;
-          await latch.pause();
-        }
-      });
-      return runner;
-    });
+    const trace = traceFilteredRead(source, actor.id, pageLatches);
     const listed = requestResult(filteredLearningRequest(client, actor));
     void listed.catch(() => undefined);
     try {
       await awaitTestLatch(pageLatches[0], listed);
-      await archiveOutsideReadSnapshot(firstOrderedTarget);
-      pageLatches[0].release();
+      await archiveDuringFilteredLock(firstOrderedTarget, pageLatches[0], trace, 0);
       await awaitTestLatch(pageLatches[1], listed);
-      await archiveOutsideReadSnapshot(secondOrderedTarget);
-      pageLatches[1].release();
+      await archiveDuringFilteredLock(secondOrderedTarget, pageLatches[1], trace, 1);
 
       const response = await listed;
       expect(response.status).toBe(503);
+      expect(response.type).toBe('application/problem+json');
       expect(response.body.code).toBe('LEARNING_ORGANIZATION_UNAVAILABLE');
       expect(response.body).not.toHaveProperty('data');
-      expect(isolationStatements).toHaveLength(2);
+      expectFilteredRetry(trace, ['40001', '40001'], 'rollback');
       await expect(organizationRow(firstOrderedTarget)).resolves.toEqual([
         { archived_at: expect.any(Date), organization_version: '1', status: 'ACTIVE' },
       ]);
@@ -489,7 +456,7 @@ describe('Learning organization PostgreSQL linearization', () => {
       pageLatches[0].release();
       pageLatches[1].release();
       await Promise.allSettled([listed]);
-      spy.mockRestore();
+      trace.restore();
     }
   });
 
@@ -501,8 +468,43 @@ describe('Learning organization PostgreSQL linearization', () => {
     );
   }
 
-  async function archiveOutsideReadSnapshot(enrollmentTarget: string): Promise<void> {
-    await database.source.query(
+  async function archiveDuringFilteredLock(
+    enrollmentTarget: string,
+    pageSelected: TestLatch,
+    trace: FilteredReadTrace,
+    attemptIndex: number,
+  ): Promise<void> {
+    const attempt = trace.attempts[attemptIndex];
+    if (attempt === undefined) throw new Error('Expected the filtered list transaction.');
+    const writerHeld = testLatch();
+    const writer = await startWriterTransaction(database.source, async (manager) => {
+      await archiveOutsideReadSnapshot(enrollmentTarget, manager);
+      await writerHeld.pause();
+    });
+    void writer.promise.catch(() => undefined);
+    try {
+      await awaitTestLatch(writerHeld, writer.promise);
+      const readerPid = runnerBackendPid(attempt);
+      pageSelected.release();
+      // The full Enrollment projection can exceed pg_stat_activity's query length.
+      await expectDatabaseBlock(database.source, readerPid, writer.pid, /^select\b/u);
+      expect(trace.locks).toContainEqual(
+        expect.objectContaining({
+          runner: attempt,
+          parameters: expect.arrayContaining([trace.actorId, enrollmentTarget]),
+        }),
+      );
+    } finally {
+      writerHeld.release();
+      await writer.promise;
+    }
+  }
+
+  async function archiveOutsideReadSnapshot(
+    enrollmentTarget: string,
+    manager: EntityManager = database.source.manager,
+  ): Promise<void> {
+    await manager.query(
       `UPDATE ${databaseSchema(database.source)}.learning_enrollments
        SET archived_at = clock_timestamp(), organization_version = organization_version + 1
        WHERE enrollment_id = $1`,
@@ -517,6 +519,109 @@ describe('Learning organization PostgreSQL linearization', () => {
     return filteredReadActor;
   }
 });
+
+interface FilteredReadCommand {
+  readonly runner: QueryRunner;
+  readonly sql: string;
+}
+
+interface FilteredReadFailure {
+  readonly runner: QueryRunner;
+  readonly code: string;
+}
+
+interface FilteredReadLock {
+  readonly runner: QueryRunner;
+  readonly parameters: readonly unknown[];
+}
+
+interface FilteredReadTrace {
+  readonly actorId: string;
+  readonly attempts: readonly QueryRunner[];
+  readonly commands: readonly FilteredReadCommand[];
+  readonly failures: readonly FilteredReadFailure[];
+  readonly locks: readonly FilteredReadLock[];
+  restore(): void;
+}
+
+function traceFilteredRead(
+  source: DataSource,
+  actorId: string,
+  pageLatches: readonly TestLatch[],
+): FilteredReadTrace {
+  const attempts: QueryRunner[] = [];
+  const commands: FilteredReadCommand[] = [];
+  const failures: FilteredReadFailure[] = [];
+  const locks: FilteredReadLock[] = [];
+  const original = source.createQueryRunner.bind(source);
+  const spy = jest.spyOn(source, 'createQueryRunner').mockImplementation((mode) => {
+    const runner = original(mode);
+    const query = runner.query.bind(runner);
+    jest.spyOn(runner, 'query').mockImplementation(async (...args) => {
+      const sql = args[0].replaceAll('"', '').toLowerCase();
+      const parameters: readonly unknown[] = args[1] ?? [];
+      const enrollmentLock = /learning_enrollments\b[\s\S]*\bfor update\b/u.test(sql);
+      if (enrollmentLock) locks.push({ runner, parameters });
+      try {
+        const result: unknown = await query(...args);
+        if (
+          /^(?:start transaction|set transaction isolation level repeatable read|commit|rollback)$/u.test(
+            sql,
+          )
+        ) {
+          commands.push({ runner, sql });
+        }
+        if (!attempts.includes(runner) && ownedPageSelect(sql, parameters, actorId)) {
+          const latch = pageLatches[attempts.length];
+          attempts.push(runner);
+          if (latch !== undefined) await latch.pause();
+        }
+        return result;
+      } catch (error: unknown) {
+        if (
+          error instanceof QueryFailedError &&
+          enrollmentLock &&
+          typeof error.driverError === 'object' &&
+          error.driverError !== null &&
+          'code' in error.driverError &&
+          typeof error.driverError.code === 'string'
+        ) {
+          failures.push({ runner, code: error.driverError.code });
+        }
+        throw error;
+      }
+    });
+    return runner;
+  });
+  return { actorId, attempts, commands, failures, locks, restore: () => spy.mockRestore() };
+}
+
+type FilteredRetryCompletion = 'commit' | 'rollback';
+
+function expectFilteredRetry(
+  trace: FilteredReadTrace,
+  codes: readonly string[],
+  completion: FilteredRetryCompletion,
+): void {
+  expect(trace.attempts).toHaveLength(2);
+  const [first, second] = trace.attempts;
+  if (first === undefined || second === undefined)
+    throw new Error('Expected two filtered attempts.');
+  expect(first).not.toBe(second);
+  expect(first.isReleased).toBe(true);
+  expect(second.isReleased).toBe(true);
+  expect(trace.failures).toEqual(
+    codes.map((code, index) => ({ runner: trace.attempts[index], code })),
+  );
+  expect(trace.commands.filter(({ runner }) => runner === first || runner === second)).toEqual([
+    { runner: first, sql: 'start transaction' },
+    { runner: first, sql: 'set transaction isolation level repeatable read' },
+    { runner: first, sql: 'rollback' },
+    { runner: second, sql: 'start transaction' },
+    { runner: second, sql: 'set transaction isolation level repeatable read' },
+    { runner: second, sql: completion },
+  ]);
+}
 
 function filteredLearningRequest(client: Agent, actor: LearningActor): Test {
   return withIdentity(
