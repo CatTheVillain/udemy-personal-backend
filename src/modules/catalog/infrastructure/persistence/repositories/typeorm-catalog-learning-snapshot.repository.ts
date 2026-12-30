@@ -6,7 +6,6 @@ import {
 } from '../../../application/contracts/catalog-learning-snapshot.contracts';
 import { CatalogLearningSnapshotPort } from '../../../application/interfaces/catalog-learning-snapshot.port';
 import { CourseEntity } from '../entities/course.entity';
-import { CoursePublicationHistoryEntity } from '../entities/course-publication-history.entity';
 import { CourseRevisionEntity } from '../entities/course-revision.entity';
 import { CourseRevisionLessonEntity } from '../entities/course-revision-lesson.entity';
 import { CatalogLearningVisibilityReader } from './catalog-learning-visibility.reader';
@@ -33,11 +32,7 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
       where: { id: input.acquiredCourseRevisionId, courseId: course.id, lifecycle: 'ACCEPTED' },
       lock: { mode: 'pessimistic_read' },
     });
-    if (
-      acquired === null ||
-      !(await this.isSealed(acquired.id)) ||
-      !(await this.wasPublished(course.id, acquired.id))
-    )
+    if (acquired === null || !(await this.isSealedAndPublished(course.id, acquired.id)))
       return null;
     const authorized = await this.resolveAuthorizedRevision(course, acquired);
     if (authorized === null) return null;
@@ -70,35 +65,26 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
       where: { id: effective.effectiveRevisionId, courseId: course.id, lifecycle: 'ACCEPTED' },
       lock: { mode: 'pessimistic_read' },
     });
-    if (
-      revision === null ||
-      !(await this.isSealed(revision.id)) ||
-      !(await this.wasPublished(course.id, revision.id))
-    )
+    if (revision === null || !(await this.isSealedAndPublished(course.id, revision.id)))
       return null;
     return revision;
   }
 
-  private async isSealed(revisionId: string): Promise<boolean> {
+  private async isSealedAndPublished(courseId: string, revisionId: string): Promise<boolean> {
     const options = this.entityManager.connection.options;
     const schema = options.type === 'postgres' ? options.schema : undefined;
     if (typeof schema !== 'string')
       throw new Error('Catalog snapshots require a PostgreSQL schema.');
-    return (
-      (
-        await this.entityManager.query(
-          `SELECT 1 FROM "${schema}".catalog_course_revision_membership_seals WHERE course_revision_id = $1`,
-          [revisionId],
-        )
-      ).length === 1
+    // Read both immutable proofs after the accepted revision lock has completed.
+    const rows: unknown = await this.entityManager.query(
+      `SELECT 1 FROM "${schema}".catalog_course_revision_membership_seals seal
+       WHERE seal.course_revision_id = $2
+         AND EXISTS (
+           SELECT 1 FROM "${schema}".catalog_course_publication_history history
+           WHERE history.course_id = $1 AND history.published_revision_id = $2
+         )`,
+      [courseId, revisionId],
     );
-  }
-
-  private async wasPublished(courseId: string, revisionId: string): Promise<boolean> {
-    return (
-      (await this.entityManager
-        .getRepository(CoursePublicationHistoryEntity)
-        .count({ where: { courseId, publishedRevisionId: revisionId } })) > 0
-    );
+    return Array.isArray(rows) && rows.length === 1;
   }
 }

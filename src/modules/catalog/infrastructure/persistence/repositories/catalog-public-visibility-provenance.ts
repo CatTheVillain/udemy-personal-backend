@@ -6,7 +6,7 @@ import { CoursePublicListingEntity } from '../entities/course-public-listing.ent
 import { CoursePublicVisibilityEventAffectedLessonEntity } from '../entities/course-public-visibility-event-affected-lesson.entity';
 import { CoursePublicVisibilityEventEntity } from '../entities/course-public-visibility-event.entity';
 import { CoursePublicVisibilityStateEntity } from '../entities/course-public-visibility-state.entity';
-import type { Nullable } from '#shared/types/absence.types';
+import type { Nullable, Optional } from '#shared/types/absence.types';
 
 /** Replays persisted visibility provenance before a Catalog consumer trusts restriction state. */
 export async function hasTrustedVisibilityEvidence(
@@ -23,6 +23,11 @@ export async function hasTrustedVisibilityEvidence(
 
 export interface TrustedVisibilityEvidence {
   readonly affectedLessons: readonly CoursePublicVisibilityEventAffectedLessonEntity[];
+}
+
+interface InitialListingEvidence {
+  readonly publicationHistoryId: string;
+  readonly noVisibilityEvents: boolean;
 }
 
 /**
@@ -46,21 +51,14 @@ export async function readTrustedVisibilityEvidence(
       state.restrictionReason !== 'NONE'
     )
       return null;
-    const [marker, listing, eventCount] = await Promise.all([
-      histories.findOne({
-        where: { id: state.markerHistoryId, courseId: course.id },
-        lock: { mode: 'pessimistic_read' },
-      }),
-      entityManager
-        .getRepository(CoursePublicListingEntity)
-        .findOne({ where: { courseId: course.id }, lock: { mode: 'pessimistic_read' } }),
-      entityManager
-        .getRepository(CoursePublicVisibilityEventEntity)
-        .count({ where: { courseId: course.id } }),
-    ]);
+    const marker = await histories.findOne({
+      where: { id: state.markerHistoryId, courseId: course.id },
+      lock: { mode: 'pessimistic_read' },
+    });
+    const listing = await readInitialListingEvidence(entityManager, course.id);
     return marker !== null &&
       listing?.publicationHistoryId === marker.id &&
-      eventCount === 0 &&
+      listing.noVisibilityEvents === true &&
       marker.transitionKind === 'FIRST_PUBLICATION' &&
       marker.previousPublishedRevisionId === null &&
       marker.courseVersion <= state.courseVersion
@@ -111,6 +109,29 @@ export async function readTrustedVisibilityEvidence(
     [course.id, affected.map((row) => row.stableLessonId)],
   );
   return known.length === affected.length ? { affectedLessons: affected } : null;
+}
+
+async function readInitialListingEvidence(
+  entityManager: EntityManager,
+  courseId: string,
+): Promise<Optional<InitialListingEvidence>> {
+  const listing = entityManager
+    .getRepository(CoursePublicListingEntity)
+    .createQueryBuilder('listing');
+  const events = listing
+    .subQuery()
+    .select('1')
+    .from(CoursePublicVisibilityEventEntity, 'event')
+    .where('event.courseId = :courseId')
+    .getQuery();
+  // Callers already hold the Course and visibility locks. Keep the event check in
+  // the projection so the immutable listing is still locked on inconsistent evidence.
+  return listing
+    .select('listing.publicationHistoryId', 'publicationHistoryId')
+    .addSelect(`NOT EXISTS ${events}`, 'noVisibilityEvents')
+    .where('listing.courseId = :courseId', { courseId })
+    .setLock('pessimistic_read', undefined, ['listing'])
+    .getRawOne<InitialListingEvidence>();
 }
 
 export async function findAffectedLessons(
