@@ -54,32 +54,33 @@ export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRe
     return (await this.lookup(query)).revision;
   }
 
+  /** Verifies an exact current selection for a caller that already holds the Course lock. */
+  public async hasCurrentSelection(courseId: string, revisionId: string): Promise<boolean> {
+    const rows: unknown = await this.entityManager.query(
+      `SELECT course.id AS "selectedCourseId", revision.id AS "selectedRevisionId"
+         ${currentSelectionSource(this.schema())}
+           AND course.id = $1`,
+      [courseId, revisionId],
+    );
+    if (!Array.isArray(rows) || rows.length !== 1) return false;
+    const row: unknown = rows[0];
+    return (
+      typeof row === 'object' &&
+      row !== null &&
+      'selectedCourseId' in row &&
+      row.selectedCourseId === courseId &&
+      'selectedRevisionId' in row &&
+      row.selectedRevisionId === revisionId
+    );
+  }
+
   private async lookup(query: EffectiveMinorRevisionQuery): Promise<EffectiveMinorRevisionLookup> {
-    const options = this.entityManager.connection.options;
-    const schema = options.type === 'postgres' ? options.schema : undefined;
-    if (typeof schema !== 'string')
-      throw new Error('Catalog revisions require a PostgreSQL schema.');
-    const courses = `"${schema}".catalog_courses`;
+    const schema = this.schema();
     const revisions = `"${schema}".catalog_course_revisions`;
-    const histories = `"${schema}".catalog_course_publication_history`;
     const rows = await this.entityManager.query(
       `WITH RECURSIVE current_selection AS (
          SELECT course.id AS course_id
-         FROM ${courses} course
-         JOIN ${revisions} revision ON revision.id = $2 AND revision.course_id = course.id
-         WHERE course.current_published_revision_id = $2
-           AND revision.lifecycle = 'ACCEPTED'
-           AND revision.kind IN ('INITIAL','MINOR','ADDITIVE','SUBSTANTIAL')
-           AND EXISTS (
-             SELECT 1 FROM ${histories} selection
-             WHERE selection.course_id = course.id
-               AND selection.published_revision_id = revision.id
-               AND selection.course_version = (
-                 SELECT max(latest.course_version) FROM ${histories} latest
-                 WHERE latest.course_id = course.id
-               )
-               AND selection.course_version <= course.course_version
-           )
+         ${currentSelectionSource(schema)}
        ), active_lineage AS (
          SELECT revision.id, revision.course_id, revision.source_revision_id,
                 revision.kind, revision.lifecycle, 0 AS depth, ARRAY[revision.id]::uuid[] AS ancestry
@@ -143,4 +144,33 @@ export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRe
     }
     return { outcome: 'ACQUIRED_REVISION_UNAVAILABLE', revision: null };
   }
+
+  private schema(): string {
+    const options = this.entityManager.connection.options;
+    const schema = options.type === 'postgres' ? options.schema : undefined;
+    if (typeof schema !== 'string')
+      throw new Error('Catalog revisions require a PostgreSQL schema.');
+    return schema;
+  }
+}
+
+function currentSelectionSource(schema: string): string {
+  const courses = `"${schema}".catalog_courses`;
+  const revisions = `"${schema}".catalog_course_revisions`;
+  const histories = `"${schema}".catalog_course_publication_history`;
+  return `FROM ${courses} course
+         JOIN ${revisions} revision ON revision.id = $2 AND revision.course_id = course.id
+         WHERE course.current_published_revision_id = $2
+           AND revision.lifecycle = 'ACCEPTED'
+           AND revision.kind IN ('INITIAL','MINOR','ADDITIVE','SUBSTANTIAL')
+           AND EXISTS (
+             SELECT 1 FROM ${histories} selection
+             WHERE selection.course_id = course.id
+               AND selection.published_revision_id = revision.id
+               AND selection.course_version = (
+                 SELECT max(latest.course_version) FROM ${histories} latest
+                 WHERE latest.course_id = course.id
+               )
+               AND selection.course_version <= course.course_version
+           )`;
 }

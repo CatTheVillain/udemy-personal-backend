@@ -1,6 +1,7 @@
 import { EntityManager } from 'typeorm';
 
 import {
+  CatalogLearningAcquiredRevisionKey,
   CatalogLearningSnapshot,
   ResolveCatalogLearningSnapshotInput,
 } from '../../../application/contracts/catalog-learning-snapshot.contracts';
@@ -8,6 +9,10 @@ import { CatalogLearningSnapshotPort } from '../../../application/interfaces/cat
 import { CourseEntity } from '../entities/course.entity';
 import { CourseRevisionEntity } from '../entities/course-revision.entity';
 import { CourseRevisionLessonEntity } from '../entities/course-revision-lesson.entity';
+import {
+  CatalogLearningPublicationProofReader,
+  type HasCatalogLearningPagePublicationProof,
+} from './catalog-learning-publication-proof.reader';
 import { CatalogLearningVisibilityReader } from './catalog-learning-visibility.reader';
 import { TypeOrmEffectiveMinorRevisionRepository } from './typeorm-effective-minor-revision.repository';
 import { CatalogLearningSnapshotPersistenceMapper } from '../mappers/catalog-learning-snapshot.persistence-mapper';
@@ -15,13 +20,28 @@ import type { Nullable } from '#shared/types/absence.types';
 
 export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearningSnapshotPort {
   private readonly effectiveMinorRevisions: TypeOrmEffectiveMinorRevisionRepository;
+  private readonly publicationProof: CatalogLearningPublicationProofReader;
 
   public constructor(private readonly entityManager: EntityManager) {
     this.effectiveMinorRevisions = new TypeOrmEffectiveMinorRevisionRepository(entityManager);
+    this.publicationProof = new CatalogLearningPublicationProofReader(entityManager);
   }
 
-  public async resolve(
+  public resolve(
     input: ResolveCatalogLearningSnapshotInput,
+  ): Promise<Nullable<CatalogLearningSnapshot>> {
+    return this.resolveSnapshot(input);
+  }
+
+  /** Reuses positive publication evidence within one page and the current manager. */
+  public forPage(keys: readonly CatalogLearningAcquiredRevisionKey[]): CatalogLearningSnapshotPort {
+    const pageProof = this.publicationProof.forPage(keys);
+    return { resolve: (input) => this.resolveSnapshot(input, pageProof) };
+  }
+
+  private async resolveSnapshot(
+    input: ResolveCatalogLearningSnapshotInput,
+    pageProof?: HasCatalogLearningPagePublicationProof,
   ): Promise<Nullable<CatalogLearningSnapshot>> {
     const visibility = await new CatalogLearningVisibilityReader(this.entityManager).resolve(
       input.courseId,
@@ -32,9 +52,21 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
       where: { id: input.acquiredCourseRevisionId, courseId: course.id, lifecycle: 'ACCEPTED' },
       lock: { mode: 'pessimistic_read' },
     });
-    if (acquired === null || !(await this.isSealedAndPublished(course.id, acquired.id)))
+    if (acquired === null) return null;
+    // The batch can supply a positive only after this row's original locks establish its pair.
+    const hasPageProof =
+      pageProof !== undefined &&
+      course.id === input.courseId &&
+      acquired.id === input.acquiredCourseRevisionId &&
+      acquired.courseId === course.id &&
+      acquired.lifecycle === 'ACCEPTED' &&
+      (await pageProof({ courseId: course.id, acquiredCourseRevisionId: acquired.id }));
+    if (
+      !hasPageProof &&
+      !(await this.publicationProof.isSealedAndPublished(course.id, acquired.id))
+    )
       return null;
-    const authorized = await this.resolveAuthorizedRevision(course, acquired);
+    const authorized = await this.resolveAuthorizedRevision(course, acquired, hasPageProof);
     if (authorized === null) return null;
     const lessons = await this.entityManager.getRepository(CourseRevisionLessonEntity).find({
       where: { courseRevisionId: authorized.id },
@@ -53,8 +85,17 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
   private async resolveAuthorizedRevision(
     course: CourseEntity,
     acquired: CourseRevisionEntity,
+    hasPageProof: boolean,
   ): Promise<Nullable<CourseRevisionEntity>> {
     if (course.currentPublishedRevisionId === null) return acquired;
+    if (hasPageProof && course.currentPublishedRevisionId === acquired.id) {
+      // The acquired revision is already the depth-zero selection for this lookup.
+      const isCurrent = await this.effectiveMinorRevisions.hasCurrentSelection(
+        course.id,
+        acquired.id,
+      );
+      return isCurrent ? acquired : null;
+    }
     const effective = await this.effectiveMinorRevisions.resolveIfAvailable({
       acquiredRevisionId: acquired.id,
       currentPublishedRevisionId: course.currentPublishedRevisionId,
@@ -65,26 +106,11 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
       where: { id: effective.effectiveRevisionId, courseId: course.id, lifecycle: 'ACCEPTED' },
       lock: { mode: 'pessimistic_read' },
     });
-    if (revision === null || !(await this.isSealedAndPublished(course.id, revision.id)))
+    if (
+      revision === null ||
+      !(await this.publicationProof.isSealedAndPublished(course.id, revision.id))
+    )
       return null;
     return revision;
-  }
-
-  private async isSealedAndPublished(courseId: string, revisionId: string): Promise<boolean> {
-    const options = this.entityManager.connection.options;
-    const schema = options.type === 'postgres' ? options.schema : undefined;
-    if (typeof schema !== 'string')
-      throw new Error('Catalog snapshots require a PostgreSQL schema.');
-    // Read both immutable proofs after the accepted revision lock has completed.
-    const rows: unknown = await this.entityManager.query(
-      `SELECT 1 FROM "${schema}".catalog_course_revision_membership_seals seal
-       WHERE seal.course_revision_id = $2
-         AND EXISTS (
-           SELECT 1 FROM "${schema}".catalog_course_publication_history history
-           WHERE history.course_id = $1 AND history.published_revision_id = $2
-         )`,
-      [courseId, revisionId],
-    );
-    return Array.isArray(rows) && rows.length === 1;
   }
 }

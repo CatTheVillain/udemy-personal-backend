@@ -8,6 +8,8 @@ import { DataSource, type QueryRunner } from 'typeorm';
 
 import { AppModule } from '../../src/app.module';
 import { configureApplication } from '../../src/main';
+import type { CatalogLearningScopedPorts } from '../../src/modules/catalog/application/interfaces/catalog-learning-scoped-ports';
+import type { CatalogLearningSnapshotPort } from '../../src/modules/catalog/application/interfaces/catalog-learning-snapshot.port';
 import { TypeOrmCatalogLearningSnapshotFactory } from '../../src/modules/catalog/infrastructure/persistence/typeorm-catalog-learning-snapshot.factory';
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import {
@@ -404,13 +406,12 @@ describe('Learning HTTP contract', () => {
           if (/learning_enrollments[\s\S]*for update/u.test(sql)) completedLocks.push(params);
         });
         return {
-          ...ports,
-          snapshot: {
+          ...observeCatalogSnapshots(ports, (resolver) => ({
             resolve: async (input) => {
               snapshots.push(input.acquiredCourseRevisionId);
-              return ports.snapshot.resolve(input);
+              return resolver.resolve(input);
             },
-          },
+          })),
           restriction: {
             resolve: async (input) => {
               const expectedTarget = activeTargets[requests.length];
@@ -699,17 +700,16 @@ describe('Learning HTTP contract', () => {
       .mockImplementation((manager) => {
         const ports = actualFactory(manager);
         return {
-          ...ports,
-          snapshot: {
+          ...observeCatalogSnapshots(ports, (resolver) => ({
             resolve: async (input) => {
-              const snapshot = await ports.snapshot.resolve(input);
+              const snapshot = await resolver.resolve(input);
               observations.push({
                 acquiredId: input.acquiredCourseRevisionId,
                 selectedId: snapshot?.authorizedContentRevisionId ?? null,
               });
               return snapshot;
             },
-          },
+          })),
           restriction: { resolve: reason },
         };
       });
@@ -1134,6 +1134,17 @@ interface PageSqlEvent {
 
 interface LearningListItem {
   readonly enrollmentTarget: string;
+}
+
+function observeCatalogSnapshots(
+  ports: CatalogLearningScopedPorts,
+  wrapResolver: (resolver: CatalogLearningSnapshotPort) => CatalogLearningSnapshotPort,
+): CatalogLearningScopedPorts {
+  return {
+    ...ports,
+    snapshot: wrapResolver(ports.snapshot),
+    snapshotForPage: (keys) => wrapResolver(ports.snapshotForPage(keys)),
+  };
 }
 
 interface SnapshotObservation {
