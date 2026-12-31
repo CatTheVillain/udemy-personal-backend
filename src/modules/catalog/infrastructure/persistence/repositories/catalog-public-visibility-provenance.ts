@@ -7,6 +7,10 @@ import { CoursePublicVisibilityEventAffectedLessonEntity } from '../entities/cou
 import { CoursePublicVisibilityEventEntity } from '../entities/course-public-visibility-event.entity';
 import { CoursePublicVisibilityStateEntity } from '../entities/course-public-visibility-state.entity';
 import type { Nullable, Optional } from '#shared/types/absence.types';
+import type {
+  CatalogLearningInitialPublicationMarker,
+  CatalogLearningProjection,
+} from '../read-models/catalog-learning-projection.read-model';
 
 /** Replays persisted visibility provenance before a Catalog consumer trusts restriction state. */
 export async function hasTrustedVisibilityEvidence(
@@ -39,8 +43,8 @@ export async function readTrustedVisibilityEvidence(
   course: CourseEntity,
   state: CoursePublicVisibilityStateEntity,
   lockAffectedLessons: boolean,
+  projection: CatalogLearningProjection = 'FULL',
 ): Promise<Nullable<TrustedVisibilityEvidence>> {
-  const histories = entityManager.getRepository(CoursePublicationHistoryEntity);
   if (state.sourceKind === 'INITIAL_MARKER') {
     if (
       state.currentEventId !== null ||
@@ -51,10 +55,12 @@ export async function readTrustedVisibilityEvidence(
       state.restrictionReason !== 'NONE'
     )
       return null;
-    const marker = await histories.findOne({
-      where: { id: state.markerHistoryId, courseId: course.id },
-      lock: { mode: 'pessimistic_read' },
-    });
+    const marker = await lockInitialPublicationMarker(
+      entityManager,
+      state.markerHistoryId,
+      course.id,
+      projection,
+    );
     const listing = await readInitialListingEvidence(entityManager, course.id);
     return marker !== null &&
       listing?.publicationHistoryId === marker.id &&
@@ -109,6 +115,34 @@ export async function readTrustedVisibilityEvidence(
     [course.id, affected.map((row) => row.stableLessonId)],
   );
   return known.length === affected.length ? { affectedLessons: affected } : null;
+}
+
+async function lockInitialPublicationMarker(
+  entityManager: EntityManager,
+  id: string,
+  courseId: string,
+  projection: CatalogLearningProjection,
+): Promise<Nullable<CatalogLearningInitialPublicationMarker>> {
+  const marker = entityManager
+    .getRepository(CoursePublicationHistoryEntity)
+    .createQueryBuilder('CoursePublicationHistoryEntity')
+    .setFindOptions({
+      where: { id, courseId },
+      lock: { mode: 'pessimistic_read' },
+      take: 1,
+    });
+  if (projection === 'FULL') return marker.getOne();
+  // My Learning already holds the Course and visibility locks on this manager.
+  const row = await marker
+    .select('CoursePublicationHistoryEntity.id', 'id')
+    .addSelect('CoursePublicationHistoryEntity.transitionKind', 'transitionKind')
+    .addSelect(
+      'CoursePublicationHistoryEntity.previousPublishedRevisionId',
+      'previousPublishedRevisionId',
+    )
+    .addSelect('CoursePublicationHistoryEntity.courseVersion', 'courseVersion')
+    .getRawOne<CatalogLearningInitialPublicationMarker>();
+  return row ?? null;
 }
 
 async function readInitialListingEvidence(

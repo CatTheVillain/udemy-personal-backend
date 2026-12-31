@@ -1,4 +1,4 @@
-import { DataSource, EntityManager } from 'typeorm';
+import { DataSource, EntityManager, type SelectQueryBuilder } from 'typeorm';
 
 import {
   EffectiveMinorRevision,
@@ -9,6 +9,10 @@ import { EffectiveMinorRevisionPort } from '../../../application/interfaces/cata
 import type { CatalogRevisionKind } from '../../../domain/catalog.types';
 import { CourseRevisionEntity } from '../entities/course-revision.entity';
 import type { CourseEntity } from '../entities/course.entity';
+import type {
+  CatalogLearningAcquiredRevision,
+  CatalogLearningProjection,
+} from '../read-models/catalog-learning-projection.read-model';
 import type { Nullable, Optional } from '#shared/types/absence.types';
 
 const CURRENT_SELECTION_KINDS: readonly CatalogRevisionKind[] = [
@@ -24,7 +28,7 @@ export interface LatestCatalogPublication {
 }
 
 interface LockedAcquiredWithLatestPublication {
-  readonly revision: CourseRevisionEntity;
+  readonly revision: CatalogLearningAcquiredRevision;
   readonly latestPublication: Nullable<LatestCatalogPublication>;
 }
 
@@ -99,14 +103,40 @@ export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRe
    * Requires the Course UPDATE lock and trusted initial-marker history SHARE lock.
    * The Course lock fences history inserts, and the row mark locks only the acquired revision.
    */
-  public async lockAcquiredWithLatestPublication({
-    courseId,
-    acquiredCourseRevisionId,
-  }: CatalogLearningAcquiredRevisionKey): Promise<Nullable<LockedAcquiredWithLatestPublication>> {
+  public async lockAcquiredWithLatestPublication(
+    key: CatalogLearningAcquiredRevisionKey,
+    projection: CatalogLearningProjection,
+  ): Promise<Nullable<LockedAcquiredWithLatestPublication>> {
+    const lookup = this.lockedAcquiredWithLatestPublicationQuery(key, projection);
+    if (projection === 'LIST') {
+      const rows = await lookup.getRawMany<CatalogLearningAcquiredRevision>();
+      const [revision] = rows;
+      if (rows.length !== 1 || revision === undefined) return null;
+      return { revision, latestPublication: readLatestPublication(rows) };
+    }
+    const { entities, raw } = await lookup.getRawAndEntities<unknown>();
+    const [revision] = entities;
+    if (entities.length !== 1 || revision === undefined) return null;
+    return { revision, latestPublication: readLatestPublication(raw) };
+  }
+
+  private lockedAcquiredWithLatestPublicationQuery(
+    key: CatalogLearningAcquiredRevisionKey,
+    projection: CatalogLearningProjection,
+  ): SelectQueryBuilder<CourseRevisionEntity> {
+    const { courseId, acquiredCourseRevisionId } = key;
     const histories = historyTable(this.schema());
-    const { entities, raw } = await this.entityManager
+    const lookup = this.entityManager
       .getRepository(CourseRevisionEntity)
-      .createQueryBuilder('acquired')
+      .createQueryBuilder('acquired');
+    if (projection === 'LIST') {
+      lookup
+        .select('acquired.id', 'id')
+        .addSelect('acquired.courseId', 'courseId')
+        .addSelect('acquired.lifecycle', 'lifecycle')
+        .addSelect('acquired.kind', 'kind');
+    }
+    return lookup
       .addSelect(
         `(SELECT json_build_object(
                   'revisionId', selection.published_revision_id,
@@ -121,17 +151,13 @@ export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRe
       .andWhere('acquired.courseId = :courseId', { courseId })
       .andWhere('acquired.lifecycle = :lifecycle', { lifecycle: 'ACCEPTED' })
       .take(1)
-      .setLock('pessimistic_read', undefined, ['acquired'])
-      .getRawAndEntities<unknown>();
-    const [revision] = entities;
-    if (entities.length !== 1 || revision === undefined) return null;
-    return { revision, latestPublication: readLatestPublication(raw) };
+      .setLock('pessimistic_read', undefined, ['acquired']);
   }
 
   /** Evaluates current selection using the Course and acquired revision returned under lock. */
   public matchesLockedCurrentSelection(
     course: CourseEntity,
-    acquired: CourseRevisionEntity,
+    acquired: CatalogLearningAcquiredRevision,
     latestPublication: Nullable<LatestCatalogPublication>,
   ): boolean {
     return (

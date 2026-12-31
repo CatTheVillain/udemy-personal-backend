@@ -9,7 +9,7 @@ import { DataSource, type QueryRunner } from 'typeorm';
 import { AppModule } from '../../src/app.module';
 import { configureApplication } from '../../src/main';
 import type { CatalogLearningScopedPorts } from '../../src/modules/catalog/application/interfaces/catalog-learning-scoped-ports';
-import type { CatalogLearningSnapshotPort } from '../../src/modules/catalog/application/interfaces/catalog-learning-snapshot.port';
+import type { CatalogLearningListSnapshotPort } from '../../src/modules/catalog/application/interfaces/catalog-learning-snapshot.port';
 import { TypeOrmCatalogLearningSnapshotFactory } from '../../src/modules/catalog/infrastructure/persistence/typeorm-catalog-learning-snapshot.factory';
 import { createIdentityDataSource } from '../../src/modules/identity/infrastructure/persistence/composition/identity-database-options';
 import {
@@ -45,6 +45,13 @@ import {
   unrecordedAcquiredFixture,
   withIdentity,
 } from './learning.fixture';
+import {
+  COURSE_LOCK,
+  ownedAttemptRunners,
+  queryRecords,
+  statementsForAttempt,
+  traceLearningStatements,
+} from './my-learning-batch.fixture';
 
 const OWNED_PAGE_SQL =
   /^select\b[\s\S]*\bfrom\s+[a-z0-9_.]*learning_enrollments\b[\s\S]*\border by\b/u;
@@ -406,7 +413,7 @@ describe('Learning HTTP contract', () => {
           if (/learning_enrollments[\s\S]*for update/u.test(sql)) completedLocks.push(params);
         });
         return {
-          ...observeCatalogSnapshots(ports, (resolver) => ({
+          ...observeCatalogListSnapshots(ports, (resolver) => ({
             resolve: async (input) => {
               snapshots.push(input.acquiredCourseRevisionId);
               return resolver.resolve(input);
@@ -700,7 +707,7 @@ describe('Learning HTTP contract', () => {
       .mockImplementation((manager) => {
         const ports = actualFactory(manager);
         return {
-          ...observeCatalogSnapshots(ports, (resolver) => ({
+          ...observeCatalogListSnapshots(ports, (resolver) => ({
             resolve: async (input) => {
               const snapshot = await resolver.resolve(input);
               observations.push({
@@ -761,30 +768,29 @@ describe('Learning HTTP contract', () => {
       SET current_published_revision_id = NULL WHERE id = $1`,
       [course.id],
     );
-    const observed: (string | null)[] = [];
-    const actualFactory = TypeOrmCatalogLearningSnapshotFactory.withManager.bind(
-      TypeOrmCatalogLearningSnapshotFactory,
-    );
-    const catalog = jest
-      .spyOn(TypeOrmCatalogLearningSnapshotFactory, 'withManager')
-      .mockImplementation((manager) => {
-        const ports = actualFactory(manager);
-        return {
-          ...ports,
-          snapshot: {
-            resolve: async (input) => {
-              const snapshot = await ports.snapshot.resolve(input);
-              if (snapshot !== null) observed.push(snapshot.currentPublishedRevisionId);
-              return snapshot;
-            },
-          },
-        };
-      });
+    const trace = traceLearningStatements(source);
     try {
       const response = await withIdentity(
         request(app.getHttpServer()).get('/api/v1/learning'),
         actor,
       ).expect(200);
+      const attempts = ownedAttemptRunners(trace, actor.id);
+      expect(attempts).toHaveLength(1);
+      const courseLocks = statementsForAttempt(trace, attempts[0]).filter(
+        ({ sql, parameters }) => COURSE_LOCK.test(sql) && parameters.includes(course.id),
+      );
+      const observed = courseLocks.flatMap(({ result }) =>
+        queryRecords(result).map((row) => {
+          if (
+            typeof row !== 'object' ||
+            row === null ||
+            !('CourseEntity_current_published_revision_id' in row)
+          ) {
+            throw new Error('Expected the locked Course publication pointer.');
+          }
+          return row.CourseEntity_current_published_revision_id;
+        }),
+      );
       expect(observed).toEqual([null]);
       expect(response.body).toEqual({
         data: [
@@ -802,7 +808,7 @@ describe('Learning HTTP contract', () => {
         links: expect.objectContaining({ current: expect.stringContaining('/api/v1/learning') }),
       });
     } finally {
-      catalog.mockRestore();
+      trace.restore();
     }
   });
 
@@ -1136,14 +1142,14 @@ interface LearningListItem {
   readonly enrollmentTarget: string;
 }
 
-function observeCatalogSnapshots(
+function observeCatalogListSnapshots(
   ports: CatalogLearningScopedPorts,
-  wrapResolver: (resolver: CatalogLearningSnapshotPort) => CatalogLearningSnapshotPort,
+  wrapResolver: (resolver: CatalogLearningListSnapshotPort) => CatalogLearningListSnapshotPort,
 ): CatalogLearningScopedPorts {
   return {
     ...ports,
-    snapshot: wrapResolver(ports.snapshot),
-    snapshotForPage: (keys) => wrapResolver(ports.snapshotForPage(keys)),
+    listSnapshot: wrapResolver(ports.listSnapshot),
+    listSnapshotForPage: (keys) => wrapResolver(ports.listSnapshotForPage(keys)),
   };
 }
 

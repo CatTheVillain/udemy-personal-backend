@@ -1,4 +1,4 @@
-import type { CatalogLearningSnapshotPort } from '../../../catalog/application/interfaces/catalog-learning-snapshot.port';
+import type { CatalogLearningListSnapshotPort } from '../../../catalog/application/interfaces/catalog-learning-snapshot.port';
 import type {
   ActorEnrollmentHistoryItem,
   ActorEnrollmentListItem,
@@ -60,8 +60,8 @@ export class MyLearningService {
       page.enrollments.length < 2 ? [] : page.enrollments.filter((row) => row.status === 'ACTIVE');
     const snapshotResolver =
       activeRows.length < 2
-        ? scope.catalogScopedPorts.snapshot
-        : scope.catalogScopedPorts.snapshotForPage(
+        ? scope.catalogScopedPorts.listSnapshot
+        : scope.catalogScopedPorts.listSnapshotForPage(
             activeRows.map((row) => ({
               courseId: row.courseId,
               acquiredCourseRevisionId: row.acquiredCourseRevisionId,
@@ -81,7 +81,7 @@ export class MyLearningService {
     scope: LearningTransactionScope,
     input: ListMyLearningInput,
     row: ActorEnrollmentListItem,
-    snapshotResolver: CatalogLearningSnapshotPort,
+    snapshotResolver: CatalogLearningListSnapshotPort,
   ): Promise<MyLearningItem> {
     if (row.status === 'REVOKED') return revokedHistory(input, row);
     const { actorId } = input;
@@ -99,7 +99,7 @@ export class MyLearningService {
       throw new Error('My Learning snapshot is unavailable.');
     }
     const target = { actorId, enrollmentTarget: row.enrollmentTarget };
-    const { enrollment } = await enrollmentRepository.lockActorEnrollmentForMedia(target);
+    const enrollment = await enrollmentRepository.lockActorEnrollmentForList(target);
     if (
       enrollment === null ||
       !LearningAccessPolicy.matchesOwnedEnrollment(target, row, enrollment)
@@ -112,7 +112,7 @@ export class MyLearningService {
 
     const restricted =
       snapshot.restriction.scope === 'WHOLE_COURSE' ||
-      snapshot.lessons.some(({ stableLessonId }) =>
+      snapshot.stableLessonIds.some((stableLessonId) =>
         LearningAccessPolicy.isLessonRestricted(snapshot, stableLessonId),
       );
     let restrictionNotice = null;

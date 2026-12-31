@@ -13,10 +13,18 @@ import type {
   ActorEnrollmentOrganizationHistoryItem,
 } from '../../../application/contracts/my-learning.contracts';
 import type { Enrollment } from '../../../domain/enrollment';
-import type { EnrollmentOrganizationState } from '../../../domain/learning.types';
+import type { EnrollmentOrganizationState, EnrollmentStatus } from '../../../domain/learning.types';
 import type { Nullable } from '#shared/types/absence.types';
 import { EnrollmentEntity } from '../entities/enrollment.entity';
 import { ORGANIZATION_VERSION_PATTERN } from '../../../application/contracts/learning-organization.contracts';
+
+export interface LockedActorEnrollmentRow {
+  readonly learnerId: string;
+  readonly enrollmentId: string;
+  readonly courseId: string;
+  readonly acquiredCourseRevisionId: string;
+  readonly status: EnrollmentStatus;
+}
 
 export class EnrollmentPersistenceMapper {
   public toDirectFreeRow(input: CreateDirectFreeEnrollmentInput): EnrollmentEntity {
@@ -101,7 +109,7 @@ export class EnrollmentPersistenceMapper {
     return row;
   }
 
-  public toLockedActorEnrollment(row: EnrollmentEntity): LockedActorEnrollment {
+  public toLockedActorEnrollment(row: LockedActorEnrollmentRow): LockedActorEnrollment {
     return {
       actorId: row.learnerId,
       enrollmentTarget: row.enrollmentId,

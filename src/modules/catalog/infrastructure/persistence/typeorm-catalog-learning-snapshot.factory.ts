@@ -12,6 +12,8 @@ export class TypeOrmCatalogLearningSnapshotFactory {
     return {
       snapshot,
       snapshotForPage: (keys) => snapshot.forPage(keys),
+      listSnapshot: { resolve: (input) => snapshot.resolveList(input) },
+      listSnapshotForPage: (keys) => snapshot.forListPage(keys),
       restriction: new TypeOrmCatalogRestrictionRepository(manager),
       directFreeOffer: new TypeOrmCatalogDirectFreeOfferRepository(manager),
       courseLock: new TypeOrmCatalogLearningCourseLockRepository(manager),

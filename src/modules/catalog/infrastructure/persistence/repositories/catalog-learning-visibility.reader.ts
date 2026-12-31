@@ -4,6 +4,7 @@ import { CatalogLearningRestrictionFact } from '../../../application/contracts/c
 import { CatalogListingState } from '../../../domain/catalog.types';
 import { CourseEntity } from '../entities/course.entity';
 import { CoursePublicVisibilityStateEntity } from '../entities/course-public-visibility-state.entity';
+import type { CatalogLearningProjection } from '../read-models/catalog-learning-projection.read-model';
 import { readTrustedVisibilityEvidence } from './catalog-public-visibility-provenance';
 import { TypeOrmCatalogCourseRepository } from './typeorm-catalog-course.repository';
 import type { Nullable } from '#shared/types/absence.types';
@@ -22,7 +23,10 @@ export class CatalogLearningVisibilityReader {
     this.courses = new TypeOrmCatalogCourseRepository(entityManager);
   }
 
-  public async resolve(courseId: string): Promise<Nullable<CatalogLearningVisibilityContext>> {
+  public async resolve(
+    courseId: string,
+    projection: CatalogLearningProjection = 'FULL',
+  ): Promise<Nullable<CatalogLearningVisibilityContext>> {
     const course = await this.courses.lockById(courseId);
     if (course === null) return null;
     const state = await this.entityManager
@@ -35,7 +39,13 @@ export class CatalogLearningVisibilityReader {
       listingState: null,
     };
     if (state === null || state.courseVersion !== course.courseVersion) return unavailable;
-    const evidence = await readTrustedVisibilityEvidence(this.entityManager, course, state, true);
+    const evidence = await readTrustedVisibilityEvidence(
+      this.entityManager,
+      course,
+      state,
+      true,
+      projection,
+    );
     if (evidence === null) return unavailable;
     if (state.restrictionScope === 'NONE' || state.restrictionScope === 'WHOLE_COURSE')
       return evidence.affectedLessons.length === 0
