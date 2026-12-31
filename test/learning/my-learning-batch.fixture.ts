@@ -40,6 +40,54 @@ interface ObservedQueryRunner {
 export const COURSE_LOCK = /\bfrom\s+\S+\.catalog_courses\b[\s\S]*\bfor update\b/u;
 export const ACQUIRED_LOCK = /\bfrom\s+\S+\.catalog_course_revisions\b[\s\S]*\bfor share\b/u;
 export const ENROLLMENT_LOCK = /\bfrom\s+\S+\.learning_enrollments\b[\s\S]*\bfor update\b/u;
+export const LESSON_LOCK = /\bfrom\s+\S+\.catalog_course_revision_lessons\b[\s\S]*\bfor share\s*$/u;
+
+export function isProjectedCurrentSelection({ sql }: LearningListStatement): boolean {
+  return ACQUIRED_LOCK.test(sql) && sql.includes('catalog_course_publication_history');
+}
+
+export function acquiredLockFor(
+  statements: readonly LearningListStatement[],
+  courseId: string,
+  revisionId: string,
+): LearningListStatement {
+  const acquired = statements.find(
+    ({ sql, parameters }) =>
+      ACQUIRED_LOCK.test(sql) &&
+      parameters.includes(courseId) &&
+      parameters.includes(revisionId) &&
+      parameters.includes('ACCEPTED'),
+  );
+  if (acquired === undefined) throw new Error('Expected exact acquired revision lock.');
+  return acquired;
+}
+
+export function expectProjectedHistory(
+  acquired: LearningListStatement,
+  revisionId: string,
+  courseVersion: number,
+): void {
+  expect(acquired.sql).toMatch(/\bfrom\s+\S+\.catalog_course_revisions\s+acquired\b/u);
+  expect(acquired.sql).toMatch(/\bfor share of acquired\s*$/u);
+  expect(acquired.sql.match(/\bfor (?:update|share|no key update|key share)\b/gu)).toEqual([
+    'for share',
+  ]);
+  expect(acquired.sql).not.toContain('catalog_course_revision_lessons');
+  expect(acquired.sql).not.toContain('learning_enrollments');
+  expect(acquired.completedAt).toBeDefined();
+  expect(queryRecords(acquired.result)).toEqual([
+    expect.objectContaining({ latestPublication: { revisionId, courseVersion } }),
+  ]);
+}
+
+export function queryRecords(result: unknown): unknown[] {
+  if (Array.isArray(result)) return result;
+  if (typeof result === 'object' && result !== null && 'records' in result) {
+    const { records } = result;
+    if (Array.isArray(records)) return records;
+  }
+  throw new Error('Expected PostgreSQL query records.');
+}
 
 export function traceLearningStatements(
   source: DataSource,
@@ -376,6 +424,7 @@ interface LearningStatementReceipt {
   readonly currentSelection?: 'witness' | 'recursive';
   readonly returnedRows?: number | undefined;
   readonly sql?: string;
+  readonly historyProjection?: boolean;
 }
 
 export function reportLearningStatementTrace(
@@ -385,18 +434,23 @@ export function reportLearningStatementTrace(
   const selected = attempts.map((statements) =>
     statements.flatMap<LearningStatementReceipt>((statement) => {
       const { sql, parameters, completedAt, errorCode } = statement;
-      const mode = /\bfor (?:update|share(?: of listing)?)\s*$/u.exec(sql)?.[0];
+      const lock = /\bfor (update|share)(?: of (listing|acquired))?\s*$/u.exec(sql);
+      const mode = lock?.[0]?.trim();
+      const targetAlias = lock?.[2];
       if (mode !== undefined) {
         return [
           {
             relation:
-              mode === 'for share of listing'
+              targetAlias === 'listing'
                 ? 'catalog_course_public_listings'
-                : /\bfrom\s+\S+\.(\w+)\b/u.exec(sql)?.[1],
+                : targetAlias === 'acquired'
+                  ? 'catalog_course_revisions'
+                  : /\bfrom\s+\S+\.(\w+)\b/u.exec(sql)?.[1],
             mode,
             parameters,
             completedAt,
             errorCode,
+            ...(isProjectedCurrentSelection(statement) ? { historyProjection: true, sql } : {}),
           },
         ];
       }

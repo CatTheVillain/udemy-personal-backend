@@ -14,7 +14,10 @@ import {
   type HasCatalogLearningPagePublicationProof,
 } from './catalog-learning-publication-proof.reader';
 import { CatalogLearningVisibilityReader } from './catalog-learning-visibility.reader';
-import { TypeOrmEffectiveMinorRevisionRepository } from './typeorm-effective-minor-revision.repository';
+import {
+  type LatestCatalogPublication,
+  TypeOrmEffectiveMinorRevisionRepository,
+} from './typeorm-effective-minor-revision.repository';
 import { CatalogLearningSnapshotPersistenceMapper } from '../mappers/catalog-learning-snapshot.persistence-mapper';
 import type { Nullable } from '#shared/types/absence.types';
 
@@ -48,10 +51,27 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
     );
     if (visibility === null || visibility.restriction === null) return null;
     const { course } = visibility;
-    const acquired = await this.entityManager.getRepository(CourseRevisionEntity).findOne({
-      where: { id: input.acquiredCourseRevisionId, courseId: course.id, lifecycle: 'ACCEPTED' },
-      lock: { mode: 'pessimistic_read' },
-    });
+    const staged =
+      pageProof !== undefined &&
+      visibility.hasTrustedInitialMarker &&
+      course.id === input.courseId &&
+      course.currentPublishedRevisionId === input.acquiredCourseRevisionId
+        ? await this.effectiveMinorRevisions.lockAcquiredWithLatestPublication({
+            courseId: course.id,
+            acquiredCourseRevisionId: input.acquiredCourseRevisionId,
+          })
+        : undefined;
+    const acquired =
+      staged === undefined
+        ? await this.entityManager.getRepository(CourseRevisionEntity).findOne({
+            where: {
+              id: input.acquiredCourseRevisionId,
+              courseId: course.id,
+              lifecycle: 'ACCEPTED',
+            },
+            lock: { mode: 'pessimistic_read' },
+          })
+        : (staged?.revision ?? null);
     if (acquired === null) return null;
     // The batch can supply a positive only after this row's original locks establish its pair.
     const hasPageProof =
@@ -66,7 +86,12 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
       !(await this.publicationProof.isSealedAndPublished(course.id, acquired.id))
     )
       return null;
-    const authorized = await this.resolveAuthorizedRevision(course, acquired, hasPageProof);
+    const authorized = await this.resolveAuthorizedRevision(
+      course,
+      acquired,
+      hasPageProof,
+      staged?.latestPublication,
+    );
     if (authorized === null) return null;
     const lessons = await this.entityManager.getRepository(CourseRevisionLessonEntity).find({
       where: { courseRevisionId: authorized.id },
@@ -86,14 +111,19 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
     course: CourseEntity,
     acquired: CourseRevisionEntity,
     hasPageProof: boolean,
+    latestPublication?: Nullable<LatestCatalogPublication>,
   ): Promise<Nullable<CourseRevisionEntity>> {
     if (course.currentPublishedRevisionId === null) return acquired;
     if (hasPageProof && course.currentPublishedRevisionId === acquired.id) {
       // The acquired revision is already the depth-zero selection for this lookup.
-      const isCurrent = await this.effectiveMinorRevisions.hasCurrentSelection(
-        course.id,
-        acquired.id,
-      );
+      const isCurrent =
+        latestPublication === undefined
+          ? await this.effectiveMinorRevisions.hasCurrentSelection(course.id, acquired.id)
+          : this.effectiveMinorRevisions.matchesLockedCurrentSelection(
+              course,
+              acquired,
+              latestPublication,
+            );
       return isCurrent ? acquired : null;
     }
     const effective = await this.effectiveMinorRevisions.resolveIfAvailable({

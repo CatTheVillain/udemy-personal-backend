@@ -42,15 +42,19 @@ import {
 } from './learning.fixture';
 import {
   ACQUIRED_LOCK,
+  acquiredLockFor,
   COURSE_LOCK,
   ENROLLMENT_LOCK,
+  LESSON_LOCK,
   expectBatchMissWithPositive,
   expectExactScalarRecheck,
   expectPositiveBatchPair,
+  expectProjectedHistory,
   expectRecursiveCurrentSelection,
   grantLearningFixture,
   holdEnrollmentWrites,
   isBatchProof,
+  isProjectedCurrentSelection,
   isRecursiveCurrentSelection,
   isScalarCurrentSelection,
   isScalarProof,
@@ -58,6 +62,7 @@ import {
   ownedAttemptRunners,
   pointAtPriorRevision,
   publishIneligibleCurrentRevision,
+  queryRecords,
   reportLearningStatementTrace,
   setLearningPageOrder,
   statementsForAttempt,
@@ -136,13 +141,7 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
       for (const [index, target] of [samePairTarget, firstTarget, secondTarget].entries()) {
         const course = index === 2 ? second : first;
         const group = locks.slice(index * 7, (index + 1) * 7);
-        expect(
-          group.map(({ sql }) =>
-            /\bfor share of listing\b/u.test(sql)
-              ? /\bfrom\s+\S+\.(catalog_course_public_listings)\s+listing\b/u.exec(sql)?.[1]
-              : /\bfrom\s+\S+\.(\w+)\b/u.exec(sql)?.[1],
-          ),
-        ).toEqual([
+        expect(group.map(lockedListRelation)).toEqual([
           'catalog_courses',
           'catalog_course_public_visibility_states',
           'catalog_course_publication_history',
@@ -152,14 +151,27 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
           'learning_enrollments',
         ]);
         expect(
-          group.map(({ sql }) => /\bfor (update|share(?: of listing)?)\b/u.exec(sql)?.[1]),
-        ).toEqual(['update', 'update', 'share', 'share of listing', 'share', 'share', 'update']);
+          group.map(({ sql }) =>
+            /\bfor (update|share)(?: of (listing|acquired))?\s*$/u.exec(sql)?.slice(1),
+          ),
+        ).toEqual([
+          ['update', undefined],
+          ['update', undefined],
+          ['share', undefined],
+          ['share', 'listing'],
+          ['share', 'acquired'],
+          ['share', undefined],
+          ['update', undefined],
+        ]);
         for (const offset of [0, 1, 2, 3, 4]) {
           expect(group[offset]?.parameters).toContain(course.id);
         }
         expect(group[4]?.parameters).toEqual(
           expect.arrayContaining([course.revisionId, 'ACCEPTED']),
         );
+        const acquired = group[4];
+        if (acquired === undefined) throw new Error('Expected an acquired row lock.');
+        expectProjectedHistory(acquired, course.revisionId, course.version);
         expect(group[5]?.parameters).toContain(course.revisionId);
         expect(group[6]?.parameters).toEqual(expect.arrayContaining([actorId, target]));
       }
@@ -180,6 +192,11 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
       if (acceptedLock === undefined) throw new Error('Expected first accepted acquired lock.');
       expect(statements.indexOf(batch)).toBe(statements.indexOf(acceptedLock) + 1);
       expect(statements.filter(isScalarProof)).toHaveLength(0);
+      expect(
+        statements.filter(isScalarCurrentSelection).map(({ parameters }) => parameters),
+      ).toEqual([]);
+      expect(statements.filter(isProjectedCurrentSelection)).toHaveLength(3);
+      expect(statements.filter(isRecursiveCurrentSelection)).toHaveLength(0);
     } finally {
       trace.restore();
     }
@@ -249,46 +266,28 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
         expect(runners).toHaveLength(1);
         const statements = statementsForAttempt(trace, runners[0]);
         expect(statements.at(-1)?.sql).toBe('commit');
-        const current = statements.filter(
-          (statement) =>
-            isRecursiveCurrentSelection(statement) || isScalarCurrentSelection(statement),
-        );
-        expect(current).toHaveLength(rows.length);
+        expect(statements.filter(isRecursiveCurrentSelection)).toHaveLength(0);
+        expect(
+          statements.filter(
+            (statement) =>
+              isScalarCurrentSelection(statement) || isProjectedCurrentSelection(statement),
+          ),
+        ).toHaveLength(rows.length);
         const batch = statements.find(isBatchProof);
         if (requireWitness) {
           expect(statements.filter(isBatchProof)).toHaveLength(1);
           expect(batch?.completedAt).toBeDefined();
           expect(statements.filter(isScalarProof)).toHaveLength(0);
         }
-        for (const [index, { course, target }] of rows.entries()) {
-          const selection = current[index];
-          if (selection === undefined || selection.completedAt === undefined)
-            throw new Error('Expected the completed current selection.');
-          expect(selection.parameters).toEqual(
-            isScalarCurrentSelection(selection)
-              ? [course.id, course.revisionId]
-              : [course.revisionId, course.revisionId],
-          );
-          if (isScalarCurrentSelection(selection)) {
-            expect(selection.sql).not.toMatch(/\bfor (?:update|share)\b/u);
-            expect(selection.result).toEqual([
-              { selectedCourseId: course.id, selectedRevisionId: course.revisionId },
-            ]);
-          }
+        for (const { course, target } of rows) {
           const courseLock = statements.find(
             ({ sql, parameters }) => COURSE_LOCK.test(sql) && parameters.includes(course.id),
           );
-          const acquiredLock = statements.find(
-            ({ sql, parameters }) =>
-              ACQUIRED_LOCK.test(sql) &&
-              parameters.includes(course.id) &&
-              parameters.includes(course.revisionId) &&
-              parameters.includes('ACCEPTED'),
-          );
+          const acquiredLock = acquiredLockFor(statements, course.id, course.revisionId);
+          const selection = expectExactCurrentDecision(statements, course, course, true);
           const lessonLock = statements.find(
             ({ sql, parameters }) =>
-              /\bfrom\s+\S+\.catalog_course_revision_lessons\b[\s\S]*\bfor share\s*$/u.test(sql) &&
-              parameters.includes(course.revisionId),
+              LESSON_LOCK.test(sql) && parameters.includes(course.revisionId),
           );
           const enrollmentLock = statements.find(
             ({ sql, parameters }) =>
@@ -306,19 +305,14 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
               'Expected completed keyed Course, acquired revision, lesson and Enrollment locks.',
             );
           expect(courseLock.completedAt).toBeLessThan(acquiredLock.completedAt);
-          expect(acquiredLock.completedAt).toBeLessThan(selection.completedAt);
           expect(selection.completedAt).toBeLessThan(lessonLock.completedAt);
           expect(lessonLock.completedAt).toBeLessThan(enrollmentLock.completedAt);
           if (requireWitness) {
-            expect(batch?.completedAt).toBeLessThan(selection.completedAt);
+            expect(batch?.completedAt).toBeLessThan(lessonLock.completedAt);
             expectPositiveBatchPair(batch, course.id, course.revisionId);
           }
         }
         reportLearningStatementTrace('four equal-ID publication kinds', statements);
-        if (requireWitness) {
-          expect(statements.filter(isScalarCurrentSelection)).toHaveLength(rows.length);
-          expect(statements.filter(isRecursiveCurrentSelection)).toHaveLength(0);
-        }
       } finally {
         trace.restore();
       }
@@ -378,23 +372,21 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
         const runners = ownedAttemptRunners(trace, actor.id);
         expect(runners).toHaveLength(1);
         const statements = statementsForAttempt(trace, runners[0]);
-        const currentSelection = statements.find(
-          (statement) =>
-            (isScalarCurrentSelection(statement) || isRecursiveCurrentSelection(statement)) &&
-            statement.parameters.includes(acquired.revisionId),
-        );
-        const acceptedLock = statements.find(
-          ({ sql, parameters }) =>
-            ACQUIRED_LOCK.test(sql) &&
-            parameters.includes(acquired.id) &&
-            parameters.includes(acquired.revisionId) &&
-            parameters.includes('ACCEPTED'),
-        );
-        expect(acceptedLock?.completedAt).toBeDefined();
-        expect(currentSelection?.completedAt).toBeGreaterThan(
-          acceptedLock?.completedAt ?? Infinity,
-        );
-        expect(currentSelection?.result).toEqual([]);
+        const latest = futureLatest ? { ...acquired, version: current.version + 1 } : current;
+        expectExactCurrentDecision(statements, acquired, latest, false);
+        const acceptedLock = acquiredLockFor(statements, acquired.id, acquired.revisionId);
+        expect(
+          statements.some(
+            ({ sql, parameters }) =>
+              LESSON_LOCK.test(sql) && parameters.includes(acquired.revisionId),
+          ),
+        ).toBe(false);
+        expect(
+          statements.some(
+            ({ sql, parameters }) =>
+              LESSON_LOCK.test(sql) && parameters.includes(healthy.revisionId),
+          ),
+        ).toBe(true);
         expect(statements.at(-1)?.sql).toBe('rollback');
         expect(
           statements.some(
@@ -409,11 +401,6 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
         ).toBe(true);
         reportLearningStatementTrace(scenario, statements);
         if (requireWitness) {
-          expect(currentSelection).toBeDefined();
-          expect(currentSelection !== undefined && isScalarCurrentSelection(currentSelection)).toBe(
-            true,
-          );
-          expect(currentSelection?.parameters).toEqual([acquired.id, acquired.revisionId]);
           const batch = statements.find(isBatchProof);
           expectPositiveBatchPair(batch, acquired.id, acquired.revisionId);
           expect(batch?.completedAt).toBeLessThan(acceptedLock?.completedAt ?? 0);
@@ -457,8 +444,13 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
         (statement) =>
           isRecursiveCurrentSelection(statement) || isScalarCurrentSelection(statement),
       );
-      expect(allSelections).toHaveLength(1);
-      expect(allSelections[0]?.parameters).toContain(healthy.revisionId);
+      expect(allSelections.every(({ parameters }) => parameters.includes(healthy.revisionId))).toBe(
+        true,
+      );
+      expect(
+        isProjectedCurrentSelection(acquiredLockFor(statements, acquired.id, acquired.revisionId)),
+      ).toBe(false);
+      expectExactCurrentDecision(statements, healthy, healthy, true);
       if ('hasCurrentSelection' in TypeOrmEffectiveMinorRevisionRepository.prototype)
         expectPositiveBatchPair(statements.find(isBatchProof), acquired.id, acquired.revisionId);
       expect(statements.at(-1)?.sql).toBe('commit');
@@ -496,9 +488,9 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
           parameters.includes('ACCEPTED'),
       );
       expect(acquiredLock?.completedAt).toBeDefined();
-      expect(
-        statements.filter(isScalarCurrentSelection).map(({ parameters }) => parameters),
-      ).toEqual([[valid.id, valid.revisionId]]);
+      expect(queryRecords(acquiredLock?.result)).toEqual([]);
+      expectExactCurrentDecision(statements, valid, valid, true);
+      expectNoLessonOrEnrollment(statements, draft.revisionId, deniedTarget);
       expect(statements.at(-1)?.sql).toBe('rollback');
       reportLearningStatementTrace('non-ACCEPTED acquired lock boundary', statements);
     } finally {
@@ -561,24 +553,10 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
       expectSafeListFailure(await readLearningPage(app, actor));
       const [runner] = ownedAttemptRunners(trace, actor.id);
       const statements = statementsForAttempt(trace, runner);
-      const acceptedLock = statements.find(
-        ({ sql, parameters }) =>
-          ACQUIRED_LOCK.test(sql) &&
-          parameters.includes(pending.id) &&
-          parameters.includes(pending.revisionId) &&
-          parameters.includes('ACCEPTED'),
-      );
       const batch = statements.find(isBatchProof);
       expectPositiveBatchPair(batch, pending.id, pending.revisionId);
-      const current = statements.find(
-        (statement) =>
-          isScalarCurrentSelection(statement) &&
-          statement.parameters[0] === pending.id &&
-          statement.parameters[1] === pending.revisionId,
-      );
-      expect(acceptedLock?.completedAt).toBeDefined();
-      expect(current?.completedAt).toBeGreaterThan(acceptedLock?.completedAt ?? Infinity);
-      expect(current?.result).toEqual([]);
+      expectExactCurrentDecision(statements, pending, pending, false);
+      expectNoLessonOrEnrollment(statements, pending.revisionId, deniedTarget);
       expect(statements.at(-1)?.sql).toBe('rollback');
       reportLearningStatementTrace('pending kind exact-pair denial', statements);
     } finally {
@@ -651,6 +629,12 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
         expect(completed.at(-1)?.sql).toBe('commit');
         expectExactScalarRecheck(completed, later.courseId, later.revisionId, 1);
         expectRecursiveCurrentSelection(completed, later.revisionId, later.revisionId);
+        const early = acquiredLockFor(completed, first.courseId, first.publishedRevisionId);
+        const afterWait = acquiredLockFor(completed, later.courseId, later.revisionId);
+        expect(isProjectedCurrentSelection(afterWait)).toBe(isProjectedCurrentSelection(early));
+        if (isProjectedCurrentSelection(afterWait)) {
+          expectProjectedHistory(afterWait, later.revisionId, 2);
+        }
         reportLearningStatementTrace('publication commit between batch and scalar', completed);
         await expect(
           source.query(
@@ -774,6 +758,11 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
         later.publishedRevisionId,
         later.revisionId,
       );
+      expect(
+        isProjectedCurrentSelection(
+          acquiredLockFor(beforeStatements, later.courseId, later.publishedRevisionId),
+        ),
+      ).toBe(false);
       if ('hasCurrentSelection' in TypeOrmEffectiveMinorRevisionRepository.prototype)
         expectPositiveBatchPair(
           beforeStatements.find(isBatchProof),
@@ -854,24 +843,11 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
         const courseLock = completed.find(
           ({ sql, parameters }) => COURSE_LOCK.test(sql) && parameters.includes(later.courseId),
         );
-        const acquiredLock = completed.find(
-          ({ sql, parameters }) =>
-            ACQUIRED_LOCK.test(sql) &&
-            parameters.includes(later.courseId) &&
-            parameters.includes(later.publishedRevisionId) &&
-            parameters.includes('ACCEPTED'),
-        );
-        const witness = completed.find(
-          (statement) =>
-            isScalarCurrentSelection(statement) && statement.parameters[0] === later.courseId,
-        );
+        const selected = acquisitionOf(later, later.publishedRevisionId);
+        const acquiredLock = acquiredLockFor(completed, selected.id, selected.revisionId);
         expect(courseLock?.completedAt).toBeDefined();
         expect(acquiredLock?.completedAt).toBeGreaterThan(courseLock?.completedAt ?? Infinity);
-        expect(witness?.completedAt).toBeGreaterThan(acquiredLock?.completedAt ?? Infinity);
-        expect(witness?.parameters).toEqual([later.courseId, later.publishedRevisionId]);
-        expect(witness?.result).toEqual([
-          { selectedCourseId: later.courseId, selectedRevisionId: later.publishedRevisionId },
-        ]);
+        expectExactCurrentDecision(completed, selected, { ...selected, version: 3 }, true);
       }
       reportLearningStatementTrace('rollback writer first', completed);
       reportWait('rollback', readerPid, writer.pid, 'catalog_courses', later.courseId);
@@ -1349,11 +1325,388 @@ describe('My Learning publication proof batches on PostgreSQL', () => {
         expect(statements.filter(isScalarProof)).toHaveLength(index === 1 ? 1 : 0);
         expect(statements.filter(isScalarCurrentSelection)).toHaveLength(0);
         expect(statements.filter(isRecursiveCurrentSelection)).toHaveLength(index === 1 ? 1 : 0);
+        expect(statements.filter(isProjectedCurrentSelection)).toHaveLength(0);
         expect(statements.filter(({ sql }) => COURSE_LOCK.test(sql))).toHaveLength(
           index === 1 ? 1 : 0,
         );
         expect(statements.at(-1)?.sql).toBe('commit');
       }
+    } finally {
+      trace.restore();
+    }
+  });
+
+  it('continues with the held history lock while an ACCESS EXCLUSIVE request queues', async () => {
+    const { source, schema } = database;
+    const actor = await authenticateLearningActor(app, source);
+    const [first, second] = await orderedInitialCourses(source);
+    const firstCapture = captureFor(actor.id, first);
+    const secondCapture = captureFor(actor.id, second);
+    const firstTarget = await grantLearningFixture(source, firstCapture);
+    const secondTarget = await grantLearningFixture(source, secondCapture);
+    await setLearningPageOrder(source, schema, [secondTarget, firstTarget]);
+    const history = schema + '.catalog_course_publication_history';
+    const beforeAcquired = testLatch();
+    const afterAcquired = testLatch();
+    const waiterGranted = testLatch();
+    const trace = traceLearningStatements(app.get(DataSource), {
+      before: (statement) =>
+        ACQUIRED_LOCK.test(statement.sql) && statement.parameters.includes(first.revisionId)
+          ? beforeAcquired.pause()
+          : undefined,
+      after: (statement) =>
+        ACQUIRED_LOCK.test(statement.sql) && statement.parameters.includes(first.revisionId)
+          ? afterAcquired.pause()
+          : undefined,
+    });
+    const listed = readLearningPage(app, actor);
+    void listed.catch(() => undefined);
+    let waiter: Promise<unknown> | undefined;
+    try {
+      await awaitTestLatch(beforeAcquired, listed);
+      const [runner] = ownedAttemptRunners(trace, actor.id);
+      if (runner === undefined) throw new Error('Expected the locked reader connection.');
+      const readerPid = await backendPid(runner);
+      expect(await relationLocks(source, readerPid, history)).toEqual([
+        { mode: 'RowShareLock', granted: true },
+      ]);
+      const queued = await startWriterTransaction(source, async (manager) => {
+        await manager.query("SET LOCAL lock_timeout = '8s'");
+        await manager.query('LOCK TABLE ' + history + ' IN ACCESS EXCLUSIVE MODE');
+        await waiterGranted.pause();
+      });
+      waiter = queued.promise;
+      void waiter.catch(() => undefined);
+      await expectDatabaseBlock(source, queued.pid, readerPid, /^lock table\b/u);
+      const queuedMode = { mode: 'AccessExclusiveLock', granted: false };
+      expect(await relationLocks(source, queued.pid, history)).toEqual([queuedMode]);
+      beforeAcquired.release();
+      await awaitTestLatch(afterAcquired, listed);
+      const acquired = acquiredLockFor(
+        statementsForAttempt(trace, runner),
+        first.id,
+        first.revisionId,
+      );
+      expect(acquired.completedAt).toBeDefined();
+      const projected = isProjectedCurrentSelection(acquired);
+      const readerModes = await relationLocks(source, readerPid, history);
+      expect(readerModes).toEqual([
+        ...(projected ? [{ mode: 'AccessShareLock', granted: true }] : []),
+        { mode: 'RowShareLock', granted: true },
+      ]);
+      expect(await relationLocks(source, queued.pid, history)).toEqual([queuedMode]);
+      await expectDatabaseBlock(source, queued.pid, readerPid, /^lock table\b/u);
+      afterAcquired.release();
+
+      const response = await listed;
+      expect(response.status).toBe(200);
+      expect(response.body.data).toEqual(
+        [secondTarget, firstTarget].map((enrollmentTarget) =>
+          expect.objectContaining({ enrollmentTarget, accessState: 'AVAILABLE' }),
+        ),
+      );
+      const statements = statementsForAttempt(trace, runner);
+      expect(statements.at(-1)?.sql).toBe('commit');
+      expect(runner.isReleased).toBe(true);
+      await awaitTestLatch(waiterGranted, waiter);
+      expect(await relationLocks(source, queued.pid, history)).toEqual([
+        { mode: 'AccessExclusiveLock', granted: true },
+      ]);
+      expect(await relationLocks(source, readerPid, history)).toEqual([]);
+      waiterGranted.release();
+      await waiter;
+      await expectEnrollmentBinding(database, firstCapture, firstTarget, 'ACTIVE');
+      await expectEnrollmentBinding(database, secondCapture, secondTarget, 'ACTIVE');
+      reportLearningStatementTrace('queued exclusive history waiter', statements);
+      reportSchedule({
+        schedule: 'queued exclusive history waiter',
+        readerPid,
+        blockerPid: queued.pid,
+        relation: history,
+        key: first.id,
+        readerModes,
+        queuedMode,
+        releaseOrder: ['reader commit', 'waiter acquires', 'waiter commit'],
+        status: response.status,
+      });
+    } finally {
+      beforeAcquired.release();
+      afterAcquired.release();
+      waiterGranted.release();
+      await Promise.allSettled([listed, waiter]);
+      trace.restore();
+    }
+  });
+
+  it.each([false, true])(
+    'preserves lesson lock dispatch behind an EXCLUSIVE waiter (selection valid %s)',
+    async (valid) => {
+      const { source, schema } = database;
+      const actor = await authenticateLearningActor(app, source);
+      const [first, second] = await orderedInitialCourses(source);
+      const firstCapture = captureFor(actor.id, first);
+      const secondCapture = captureFor(actor.id, second);
+      const firstTarget = await grantLearningFixture(source, firstCapture);
+      const secondTarget = await grantLearningFixture(source, secondCapture);
+      await setLearningPageOrder(source, schema, [secondTarget, firstTarget]);
+      let latest = first;
+      if (!valid) {
+        latest = await publishLaterFixture(source, first, 'MINOR', first.lessons);
+        await pointAtPriorRevision(source, schema, first, latest, false);
+      }
+
+      const lessonTable = schema + '.catalog_course_revision_lessons';
+      const held = testLatch();
+      const blocker = await startWriterTransaction(source, async (manager) => {
+        await manager.query('LOCK TABLE ' + lessonTable + ' IN EXCLUSIVE MODE');
+        await held.pause();
+      });
+      void blocker.promise.catch(() => undefined);
+      const trace = traceLearningStatements(app.get(DataSource), {
+        before: async (statement) => {
+          if (statement.sql.includes('catalog_course_revision_lessons'))
+            await statement.runner.query("SET LOCAL lock_timeout = '3s'");
+        },
+      });
+      let listed: Promise<Response> | undefined;
+      try {
+        await awaitTestLatch(held, blocker.promise);
+        const heldMode = { mode: 'ExclusiveLock', granted: true };
+        expect(await relationLocks(source, blocker.pid, lessonTable)).toEqual([heldMode]);
+        listed = readLearningPage(app, actor);
+        void listed.catch(() => undefined);
+        let readerPid: number | undefined;
+        if (valid) {
+          readerPid = await expectDatabaseBlock(source, null, blocker.pid, LESSON_LOCK);
+          const [runner] = ownedAttemptRunners(trace, actor.id);
+          const pending = statementsForAttempt(trace, runner);
+          expectWaitingKey(pending, LESSON_LOCK, first.revisionId);
+          expectNoEnrollment(pending, firstTarget);
+          expect(await relationLocks(source, readerPid, lessonTable)).toEqual([
+            { mode: 'RowShareLock', granted: false },
+          ]);
+          held.release();
+          await blocker.promise;
+        }
+        const response = await listed;
+        const [runner] = ownedAttemptRunners(trace, actor.id);
+        const statements = statementsForAttempt(trace, runner);
+        expect(runner?.isReleased).toBe(true);
+        const decision = expectExactCurrentDecision(statements, first, latest, valid);
+        if (valid) {
+          const lesson = statements.find(
+            ({ sql, parameters }) => LESSON_LOCK.test(sql) && parameters.includes(first.revisionId),
+          );
+          expect(lesson?.completedAt).toBeGreaterThan(decision.completedAt ?? Infinity);
+          expect(response.status).toBe(200);
+          expect(response.body.data).toEqual(
+            [secondTarget, firstTarget].map((enrollmentTarget) =>
+              expect.objectContaining({ enrollmentTarget, accessState: 'AVAILABLE' }),
+            ),
+          );
+          expect(statements.at(-1)?.sql).toBe('commit');
+        } else {
+          expectSafeListFailure(response);
+          expect(
+            statements.some(({ sql }) => sql.includes('catalog_course_revision_lessons')),
+          ).toBe(false);
+          expectNoLessonOrEnrollment(statements, first.revisionId, firstTarget);
+          expect(statements.at(-1)?.sql).toBe('rollback');
+          expect(await relationLocks(source, blocker.pid, lessonTable)).toEqual([heldMode]);
+        }
+        expect(statements.every(({ errorCode }) => errorCode === undefined)).toBe(true);
+        held.release();
+        await blocker.promise;
+        await expectEnrollmentBinding(database, firstCapture, firstTarget, 'ACTIVE');
+        await expectEnrollmentBinding(database, secondCapture, secondTarget, 'ACTIVE');
+        reportLearningStatementTrace('lesson relation block, selection valid ' + valid, statements);
+        reportSchedule({
+          schedule: 'lesson relation block, selection valid ' + valid,
+          readerPid,
+          blockerPid: blocker.pid,
+          relation: lessonTable,
+          key: first.revisionId,
+          heldMode,
+          status: response.status,
+        });
+      } finally {
+        held.release();
+        await Promise.allSettled([blocker.promise, listed]);
+        trace.restore();
+      }
+    },
+  );
+
+  it.each([
+    { reason: 'rechecks committed lifecycle', timeout: false },
+    { reason: 'rolls back on acquired lock timeout', timeout: true },
+  ])('$reason before reading lessons or locking Enrollment', async ({ reason, timeout }) => {
+    const { source, schema } = database;
+    const actor = await authenticateLearningActor(app, source);
+    const [first, second] = await orderedInitialCourses(source);
+    const firstCapture = captureFor(actor.id, first);
+    const secondCapture = captureFor(actor.id, second);
+    const firstTarget = await grantLearningFixture(source, firstCapture);
+    const secondTarget = await grantLearningFixture(source, secondCapture);
+    await setLearningPageOrder(source, schema, [secondTarget, firstTarget]);
+    const revisions = schema + '.catalog_course_revisions';
+    const held = testLatch();
+    const blocker = await startWriterTransaction(source, async (manager) => {
+      if (timeout) {
+        await expect(
+          manager.query('SELECT id FROM ' + revisions + ' WHERE id = $1 FOR UPDATE', [
+            second.revisionId,
+          ]),
+        ).resolves.toEqual([{ id: second.revisionId }]);
+      } else {
+        await manager.query(
+          'UPDATE ' + revisions + " SET lifecycle = 'RETURNED' WHERE id = $1 AND course_id = $2",
+          [second.revisionId, second.id],
+        );
+      }
+      await held.pause();
+    });
+    void blocker.promise.catch(() => undefined);
+    let observedReaderPid: number | undefined;
+    const trace = traceLearningStatements(app.get(DataSource), {
+      before: async ({ sql, parameters, runner }) => {
+        if (!ACQUIRED_LOCK.test(sql) || !parameters.includes(second.revisionId)) return;
+        observedReaderPid = await backendPid(runner);
+        if (timeout) await runner.query("SET LOCAL lock_timeout = '3s'");
+      },
+    });
+    let listed: Promise<Response> | undefined;
+    try {
+      await awaitTestLatch(held, blocker.promise);
+      await expect(
+        source.query('SELECT lifecycle, kind FROM ' + revisions + ' WHERE id = $1', [
+          second.revisionId,
+        ]),
+      ).resolves.toEqual([{ lifecycle: 'ACCEPTED', kind: 'INITIAL' }]);
+      listed = readLearningPage(app, actor);
+      void listed.catch(() => undefined);
+      // PostgreSQL may truncate pg_stat_activity.query before the acquired SELECT reaches FROM.
+      // Match the waiting backend to the same runner that recorded the complete keyed statement.
+      const readerPid = await expectDatabaseBlock(source, null, blocker.pid, /^select\b/u);
+      expect(observedReaderPid).toBe(readerPid);
+      const [runner] = ownedAttemptRunners(trace, actor.id);
+      const waiting = statementsForAttempt(trace, runner);
+      expectWaitingKey(waiting, ACQUIRED_LOCK, second.id, second.revisionId, 'ACCEPTED');
+      expect(
+        waiting.some(
+          ({ sql, parameters, completedAt }) =>
+            ENROLLMENT_LOCK.test(sql) &&
+            parameters.includes(firstTarget) &&
+            completedAt !== undefined,
+        ),
+      ).toBe(true);
+      expectNoLessonOrEnrollment(waiting, second.revisionId, secondTarget);
+      const waitEvent = await backendWaitEvent(source, readerPid);
+      expect(waitEvent).toEqual([{ wait_event_type: 'Lock', wait_event: 'transactionid' }]);
+      if (!timeout) {
+        held.release();
+        await blocker.promise;
+      }
+      const response = await listed;
+      expectSafeListFailure(response);
+      const statements = statementsForAttempt(trace, runner);
+      const acquired = acquiredLockFor(statements, second.id, second.revisionId);
+      if (timeout) {
+        expect(acquired.errorCode).toBe('55P03');
+        expect(acquired.completedAt).toBeUndefined();
+      } else {
+        expect(acquired.errorCode).toBeUndefined();
+        expect(acquired.completedAt).toBeDefined();
+        expect(queryRecords(acquired.result)).toEqual([]);
+      }
+      expect(statements.at(-1)?.sql).toBe('rollback');
+      expect(runner?.isReleased).toBe(true);
+      expectNoLessonOrEnrollment(statements, second.revisionId, secondTarget);
+      expect(
+        statements.some(
+          (statement) =>
+            isScalarCurrentSelection(statement) && statement.parameters.includes(second.revisionId),
+        ),
+      ).toBe(false);
+      const firstCourse = schema + '.catalog_courses';
+      expect(await relationLocks(source, readerPid, firstCourse)).toEqual([]);
+      held.release();
+      await blocker.promise;
+      await expectEnrollmentBinding(database, firstCapture, firstTarget, 'ACTIVE');
+      await expectEnrollmentBinding(database, secondCapture, secondTarget, 'ACTIVE');
+      await expect(
+        source.query('SELECT lifecycle, kind FROM ' + revisions + ' WHERE id = $1', [
+          second.revisionId,
+        ]),
+      ).resolves.toEqual([{ lifecycle: timeout ? 'ACCEPTED' : 'RETURNED', kind: 'INITIAL' }]);
+      reportLearningStatementTrace(reason, statements);
+      reportSchedule({
+        schedule: reason,
+        readerPid,
+        blockerPid: blocker.pid,
+        relation: revisions,
+        key: second.revisionId,
+        waitEvent,
+        sqlState: acquired.errorCode,
+        releaseOrder: timeout
+          ? ['reader rollback', 'blocker commit']
+          : ['writer commit', 'reader rollback'],
+        status: response.status,
+      });
+    } finally {
+      held.release();
+      await Promise.allSettled([blocker.promise, listed]);
+      trace.restore();
+    }
+  });
+
+  it('keeps empty selected revision lessons and non-marker scalar selection distinct', async () => {
+    const { source, schema } = database;
+    const actor = await authenticateLearningActor(app, source);
+    const empty = await publishInitialFixture(source, []);
+    const moderated = await publishInitialFixture(source, [learningFixtureLesson()]);
+    await source.transaction((manager) => restrictLearningCourse(manager, moderated));
+    const emptyTarget = await grantLearningFixture(source, captureFor(actor.id, empty));
+    const moderatedTarget = await grantLearningFixture(source, captureFor(actor.id, moderated));
+    await setLearningPageOrder(source, schema, [moderatedTarget, emptyTarget]);
+    await expect(
+      source.query(
+        'SELECT source_kind FROM ' +
+          schema +
+          '.catalog_course_public_visibility_states WHERE course_id = $1',
+        [moderated.id],
+      ),
+    ).resolves.toEqual([{ source_kind: 'MODERATION_EVENT' }]);
+
+    const trace = traceLearningStatements(app.get(DataSource));
+    try {
+      const response = await readLearningPage(app, actor);
+      expect(response.status).toBe(200);
+      expect(response.body.data).toEqual([
+        expect.objectContaining({ enrollmentTarget: moderatedTarget, accessState: 'RESTRICTED' }),
+        expect.objectContaining({
+          enrollmentTarget: emptyTarget,
+          authorizedContentRevisionId: empty.revisionId,
+          accessState: 'AVAILABLE',
+        }),
+      ]);
+      const [runner] = ownedAttemptRunners(trace, actor.id);
+      const statements = statementsForAttempt(trace, runner);
+      expect(statements.at(-1)?.sql).toBe('commit');
+      expectExactCurrentDecision(statements, empty, empty, true);
+      const emptyLessons = statements.find(
+        ({ sql, parameters }) => LESSON_LOCK.test(sql) && parameters.includes(empty.revisionId),
+      );
+      expect(emptyLessons?.completedAt).toBeDefined();
+      expect(queryRecords(emptyLessons?.result)).toEqual([]);
+      expect(
+        isProjectedCurrentSelection(
+          acquiredLockFor(statements, moderated.id, moderated.revisionId),
+        ),
+      ).toBe(false);
+      const nonMarkerSelection = expectExactCurrentDecision(statements, moderated, moderated, true);
+      expect(isScalarCurrentSelection(nonMarkerSelection)).toBe(true);
+      reportLearningStatementTrace('empty membership and moderation scalar selection', statements);
     } finally {
       trace.restore();
     }
@@ -1476,6 +1829,104 @@ function expectSafeListFailure(response: Response): void {
     requestId: expect.any(String),
   });
   expect(response.headers['x-request-id']).toBe(response.body.requestId);
+}
+
+function lockedListRelation({ sql }: LearningListStatement): string | undefined {
+  if (/\bfor share of acquired\s*$/u.test(sql)) return 'catalog_course_revisions';
+  if (/\bfor share of listing\s*$/u.test(sql)) return 'catalog_course_public_listings';
+  return /\bfrom\s+\S+\.(\w+)\b/u.exec(sql)?.[1];
+}
+
+function expectExactCurrentDecision(
+  statements: readonly LearningListStatement[],
+  acquired: FixtureCourse,
+  latest: FixtureCourse,
+  allowed: boolean,
+): LearningListStatement {
+  const acquiredLock = acquiredLockFor(statements, acquired.id, acquired.revisionId);
+  const standalone = statements.filter(
+    (statement) =>
+      isScalarCurrentSelection(statement) && statement.parameters.includes(acquired.revisionId),
+  );
+  if (isProjectedCurrentSelection(acquiredLock)) {
+    expectProjectedHistory(acquiredLock, latest.revisionId, latest.version);
+    expect(standalone).toEqual([]);
+    return acquiredLock;
+  }
+  expect(standalone).toHaveLength(1);
+  const [selection] = standalone;
+  if (selection === undefined) throw new Error('Expected the standalone current selection.');
+  expect(selection.parameters).toEqual([acquired.id, acquired.revisionId]);
+  expect(selection.completedAt).toBeGreaterThan(acquiredLock.completedAt ?? Infinity);
+  expect(selection.sql).not.toMatch(/\bfor (?:update|share)\b/u);
+  expect(selection.result).toEqual(
+    allowed ? [{ selectedCourseId: acquired.id, selectedRevisionId: acquired.revisionId }] : [],
+  );
+  return selection;
+}
+
+function expectNoEnrollment(statements: readonly LearningListStatement[], target: string): void {
+  expect(
+    statements.some(
+      ({ sql, parameters }) => ENROLLMENT_LOCK.test(sql) && parameters.includes(target),
+    ),
+  ).toBe(false);
+}
+
+function expectNoLessonOrEnrollment(
+  statements: readonly LearningListStatement[],
+  revisionId: string,
+  target: string,
+): void {
+  expect(
+    statements.some(
+      ({ sql, parameters }) =>
+        sql.includes('catalog_course_revision_lessons') && parameters.includes(revisionId),
+    ),
+  ).toBe(false);
+  expectNoEnrollment(statements, target);
+}
+
+interface RelationLock {
+  readonly mode: string;
+  readonly granted: boolean;
+}
+
+function relationLocks(source: DataSource, pid: number, relation: string): Promise<RelationLock[]> {
+  return source.query(
+    'SELECT mode, granted FROM pg_locks WHERE pid = $1 AND relation = to_regclass($2) ORDER BY mode',
+    [pid, relation],
+  );
+}
+
+interface BackendWaitEvent {
+  readonly wait_event_type: string | null;
+  readonly wait_event: string | null;
+}
+
+function backendWaitEvent(source: DataSource, pid: number): Promise<BackendWaitEvent[]> {
+  return source.query('SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = $1', [
+    pid,
+  ]);
+}
+
+interface LearningLockScheduleReceipt {
+  readonly schedule: string;
+  readonly readerPid: number | undefined;
+  readonly blockerPid: number;
+  readonly relation: string;
+  readonly key: string;
+  readonly readerModes?: RelationLock[];
+  readonly queuedMode?: RelationLock;
+  readonly heldMode?: RelationLock;
+  readonly waitEvent?: BackendWaitEvent[];
+  readonly sqlState?: string | undefined;
+  readonly releaseOrder?: string[];
+  readonly status: number;
+}
+
+function reportSchedule(receipt: LearningLockScheduleReceipt): void {
+  process.stdout.write(JSON.stringify(receipt) + '\n');
 }
 
 type OrderedInitialCourses = readonly [FixtureCourse, FixtureCourse];
