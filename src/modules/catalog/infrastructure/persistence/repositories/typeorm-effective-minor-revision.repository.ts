@@ -4,8 +4,29 @@ import {
   EffectiveMinorRevision,
   EffectiveMinorRevisionQuery,
 } from '../../../application/contracts/catalog-effective-minor.contracts';
+import type { CatalogLearningAcquiredRevisionKey } from '../../../application/contracts/catalog-learning-snapshot.contracts';
 import { EffectiveMinorRevisionPort } from '../../../application/interfaces/catalog-effective-minor.port';
+import type { CatalogRevisionKind } from '../../../domain/catalog.types';
+import { CourseRevisionEntity } from '../entities/course-revision.entity';
+import type { CourseEntity } from '../entities/course.entity';
 import type { Nullable, Optional } from '#shared/types/absence.types';
+
+const CURRENT_SELECTION_KINDS: readonly CatalogRevisionKind[] = [
+  'INITIAL',
+  'MINOR',
+  'ADDITIVE',
+  'SUBSTANTIAL',
+];
+
+export interface LatestCatalogPublication {
+  readonly revisionId: string;
+  readonly courseVersion: number;
+}
+
+interface LockedAcquiredWithLatestPublication {
+  readonly revision: CourseRevisionEntity;
+  readonly latestPublication: Nullable<LatestCatalogPublication>;
+}
 
 interface EffectiveMinorRevisionCurrentSelectionUnavailableLookup {
   readonly outcome: 'CURRENT_SELECTION_UNAVAILABLE';
@@ -74,6 +95,56 @@ export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRe
     );
   }
 
+  /**
+   * Requires the Course UPDATE lock and trusted initial-marker history SHARE lock.
+   * The Course lock fences history inserts, and the row mark locks only the acquired revision.
+   */
+  public async lockAcquiredWithLatestPublication({
+    courseId,
+    acquiredCourseRevisionId,
+  }: CatalogLearningAcquiredRevisionKey): Promise<Nullable<LockedAcquiredWithLatestPublication>> {
+    const histories = historyTable(this.schema());
+    const { entities, raw } = await this.entityManager
+      .getRepository(CourseRevisionEntity)
+      .createQueryBuilder('acquired')
+      .addSelect(
+        `(SELECT json_build_object(
+                  'revisionId', selection.published_revision_id,
+                  'courseVersion', selection.course_version
+                )
+           FROM ${histories} selection
+           WHERE selection.course_id = :courseId
+             AND selection.course_version = (${latestHistoryVersion(histories, ':courseId')}))`,
+        'latestPublication',
+      )
+      .where('acquired.id = :acquiredCourseRevisionId', { acquiredCourseRevisionId })
+      .andWhere('acquired.courseId = :courseId', { courseId })
+      .andWhere('acquired.lifecycle = :lifecycle', { lifecycle: 'ACCEPTED' })
+      .take(1)
+      .setLock('pessimistic_read', undefined, ['acquired'])
+      .getRawAndEntities<unknown>();
+    const [revision] = entities;
+    if (entities.length !== 1 || revision === undefined) return null;
+    return { revision, latestPublication: readLatestPublication(raw) };
+  }
+
+  /** Evaluates current selection using the Course and acquired revision returned under lock. */
+  public matchesLockedCurrentSelection(
+    course: CourseEntity,
+    acquired: CourseRevisionEntity,
+    latestPublication: Nullable<LatestCatalogPublication>,
+  ): boolean {
+    return (
+      latestPublication !== null &&
+      course.currentPublishedRevisionId === acquired.id &&
+      acquired.courseId === course.id &&
+      acquired.lifecycle === 'ACCEPTED' &&
+      CURRENT_SELECTION_KINDS.some((kind) => kind === acquired.kind) &&
+      latestPublication.revisionId === acquired.id &&
+      latestPublication.courseVersion <= course.courseVersion
+    );
+  }
+
   private async lookup(query: EffectiveMinorRevisionQuery): Promise<EffectiveMinorRevisionLookup> {
     const schema = this.schema();
     const revisions = `"${schema}".catalog_course_revisions`;
@@ -133,8 +204,8 @@ export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRe
     );
     if (rows.length !== 1) return { outcome: 'CURRENT_SELECTION_UNAVAILABLE', revision: null };
     const row = rows[0] as Optional<{ effectiveRevisionId?: unknown; effectiveKind?: unknown }>;
-    const kind = row?.effectiveKind;
-    if (kind === 'INITIAL' || kind === 'MINOR' || kind === 'ADDITIVE' || kind === 'SUBSTANTIAL') {
+    const kind = CURRENT_SELECTION_KINDS.find((candidate) => candidate === row?.effectiveKind);
+    if (kind !== undefined) {
       if (typeof row?.effectiveRevisionId !== 'string')
         return { outcome: 'ACQUIRED_REVISION_UNAVAILABLE', revision: null };
       return {
@@ -157,20 +228,47 @@ export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRe
 function currentSelectionSource(schema: string): string {
   const courses = `"${schema}".catalog_courses`;
   const revisions = `"${schema}".catalog_course_revisions`;
-  const histories = `"${schema}".catalog_course_publication_history`;
+  const histories = historyTable(schema);
   return `FROM ${courses} course
          JOIN ${revisions} revision ON revision.id = $2 AND revision.course_id = course.id
          WHERE course.current_published_revision_id = $2
            AND revision.lifecycle = 'ACCEPTED'
-           AND revision.kind IN ('INITIAL','MINOR','ADDITIVE','SUBSTANTIAL')
+           AND revision.kind IN (${CURRENT_SELECTION_KINDS.map((kind) => `'${kind}'`).join(',')})
            AND EXISTS (
              SELECT 1 FROM ${histories} selection
              WHERE selection.course_id = course.id
                AND selection.published_revision_id = revision.id
                AND selection.course_version = (
-                 SELECT max(latest.course_version) FROM ${histories} latest
-                 WHERE latest.course_id = course.id
+                 ${latestHistoryVersion(histories, 'course.id')}
                )
                AND selection.course_version <= course.course_version
            )`;
+}
+
+function historyTable(schema: string): string {
+  return `"${schema}".catalog_course_publication_history`;
+}
+
+function latestHistoryVersion(histories: string, courseIdSql: string): string {
+  return `SELECT max(latest.course_version) FROM ${histories} latest
+                 WHERE latest.course_id = ${courseIdSql}`;
+}
+
+function readLatestPublication(rows: readonly unknown[]): Nullable<LatestCatalogPublication> {
+  const [row] = rows;
+  if (rows.length !== 1 || typeof row !== 'object' || row === null || !('latestPublication' in row))
+    return null;
+  const publication = row.latestPublication;
+  if (
+    typeof publication !== 'object' ||
+    publication === null ||
+    !('revisionId' in publication) ||
+    typeof publication.revisionId !== 'string' ||
+    !('courseVersion' in publication) ||
+    typeof publication.courseVersion !== 'number' ||
+    !Number.isSafeInteger(publication.courseVersion) ||
+    publication.courseVersion < 1
+  )
+    return null;
+  return { revisionId: publication.revisionId, courseVersion: publication.courseVersion };
 }
