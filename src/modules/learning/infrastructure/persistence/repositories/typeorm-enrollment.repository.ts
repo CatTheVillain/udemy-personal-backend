@@ -1,14 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import { IsNull, type EntityManager } from 'typeorm';
+import {
+  IsNull,
+  PessimisticLockTransactionRequiredError,
+  type EntityManager,
+  type SelectQueryBuilder,
+} from 'typeorm';
 import { paginate } from 'nestjs-paginate';
 
 import type { Nullable, Optional } from '#shared/types/absence.types';
 import { CapturedAcquisitionPersistenceUnavailableError } from '../../../application/contracts/captured-acquisition.contracts';
 import type {
+  FindActorEnrollmentTargetHintInput,
   FindEnrollmentByAcquisitionIdInput,
   FindEnrollmentByAcquisitionIdResult,
   InsertActiveEnrollmentIfAbsentInput,
   InsertActiveEnrollmentIfAbsentResult,
+  LockedActorEnrollment,
   LockActorEnrollmentForMediaInput,
   LockActorEnrollmentForMediaResult,
   LockEnrollmentByAcquisitionIdInput,
@@ -38,7 +45,10 @@ import type { EnrollmentRepository } from '../../../application/interfaces/enrol
 import { AcquisitionBindingConflict } from '../../../domain/learning.errors';
 import type { EnrollmentOrganizationState } from '../../../domain/learning.types';
 import { EnrollmentEntity } from '../entities/enrollment.entity';
-import type { EnrollmentPersistenceMapper } from '../mappers/enrollment.persistence-mapper';
+import type {
+  EnrollmentPersistenceMapper,
+  LockedActorEnrollmentRow,
+} from '../mappers/enrollment.persistence-mapper';
 
 export interface TypeOrmEnrollmentRepositoryConstructorInput {
   readonly manager: EntityManager;
@@ -107,13 +117,28 @@ export class TypeOrmEnrollmentRepository
   public async lockActorEnrollmentForMedia(
     input: LockActorEnrollmentForMediaInput,
   ): Promise<LockActorEnrollmentForMediaResult> {
-    const row = await this.dependencies.manager.getRepository(EnrollmentEntity).findOne({
-      where: { learnerId: input.actorId, enrollmentId: input.enrollmentTarget },
-      lock: { mode: 'pessimistic_write' },
-    });
+    const row = await this.actorEnrollmentLock(input).getOne();
     return {
       enrollment: row === null ? null : this.dependencies.mapper.toLockedActorEnrollment(row),
     };
+  }
+
+  /** Rereads the exact, paid-or-free actor row without hydrating an Enrollment. */
+  public async lockActorEnrollmentForList(
+    input: FindActorEnrollmentTargetHintInput,
+  ): Promise<Nullable<LockedActorEnrollment>> {
+    // TypeORM checks the transaction for getOne, but not for raw reads.
+    if (!this.dependencies.manager.queryRunner?.isTransactionActive) {
+      throw new PessimisticLockTransactionRequiredError();
+    }
+    const row = await this.actorEnrollmentLock(input)
+      .select('EnrollmentEntity.learnerId', 'learnerId')
+      .addSelect('EnrollmentEntity.enrollmentId', 'enrollmentId')
+      .addSelect('EnrollmentEntity.courseId', 'courseId')
+      .addSelect('EnrollmentEntity.acquiredCourseRevisionId', 'acquiredCourseRevisionId')
+      .addSelect('EnrollmentEntity.status', 'status')
+      .getRawOne<LockedActorEnrollmentRow>();
+    return row === undefined ? null : this.dependencies.mapper.toLockedActorEnrollment(row);
   }
 
   public async findActiveReviewCandidates(
@@ -241,6 +266,19 @@ export class TypeOrmEnrollmentRepository
       },
     );
     if (result.affected !== 1) throw new Error('Locked enrollment could not be revoked.');
+  }
+
+  private actorEnrollmentLock(
+    input: FindActorEnrollmentTargetHintInput,
+  ): SelectQueryBuilder<EnrollmentEntity> {
+    return this.dependencies.manager
+      .getRepository(EnrollmentEntity)
+      .createQueryBuilder('EnrollmentEntity')
+      .setFindOptions({
+        where: { learnerId: input.actorId, enrollmentId: input.enrollmentTarget },
+        lock: { mode: 'pessimistic_write' },
+        take: 1,
+      });
   }
 }
 

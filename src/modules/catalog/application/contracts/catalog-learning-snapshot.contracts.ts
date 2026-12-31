@@ -21,13 +21,18 @@ export interface CatalogLearningRestrictionFact {
   readonly affectedStableLessonIds: readonly string[];
 }
 
-export interface CatalogLearningSnapshot {
-  readonly courseId: string;
-  readonly acquiredCourseRevisionId: string;
+export interface CatalogLearningSnapshotBinding extends CatalogLearningAcquiredRevisionKey {
+  readonly authorizedContentRevisionId: string;
+  readonly restriction: CatalogLearningRestrictionFact;
+}
+
+export interface CatalogLearningSnapshot extends CatalogLearningSnapshotBinding {
   readonly courseOwnerId: string;
   readonly currentPublishedRevisionId: Nullable<string>;
-  readonly authorizedContentRevisionId: string;
   readonly authorizedContentKind: CatalogRevisionKind;
-  readonly restriction: CatalogLearningRestrictionFact;
   readonly lessons: readonly CatalogLearningLessonDescriptor[];
+}
+
+export interface CatalogLearningListSnapshot extends CatalogLearningSnapshotBinding {
+  readonly stableLessonIds: readonly string[];
 }

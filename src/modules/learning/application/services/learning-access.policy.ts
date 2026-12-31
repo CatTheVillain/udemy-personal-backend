@@ -1,5 +1,5 @@
 import type { Nullable } from '#shared/types/absence.types';
-import type { CatalogLearningSnapshot } from '../../../catalog/application/contracts/catalog-learning-snapshot.contracts';
+import type { CatalogLearningSnapshotBinding } from '../../../catalog/application/contracts/catalog-learning-snapshot.contracts';
 import type { CatalogSelectedMinorExactBinding } from '../../../catalog/application/contracts/catalog-selected-minor-readiness.contracts';
 import type { CatalogLearningScopedPorts } from '../../../catalog/application/interfaces/catalog-learning-scoped-ports';
 import type { CatalogLearningSnapshotPort } from '../../../catalog/application/interfaces/catalog-learning-snapshot.port';
@@ -177,7 +177,7 @@ export class LearningAccessPolicy {
   }
 
   public static isLessonRestricted(
-    snapshot: CatalogLearningSnapshot,
+    snapshot: CatalogLearningSnapshotBinding,
     stableLessonId: string,
   ): boolean {
     return (
