@@ -10,14 +10,16 @@ import type {
   CatalogLearningListSnapshotPort,
   CatalogLearningSnapshotPort,
 } from '../../../application/interfaces/catalog-learning-snapshot.port';
-import { CourseEntity } from '../entities/course.entity';
 import { CourseRevisionEntity } from '../entities/course-revision.entity';
 import { CourseRevisionLessonEntity } from '../entities/course-revision-lesson.entity';
 import {
   CatalogLearningPublicationProofReader,
   type HasCatalogLearningPagePublicationProof,
 } from './catalog-learning-publication-proof.reader';
-import { CatalogLearningVisibilityReader } from './catalog-learning-visibility.reader';
+import {
+  CatalogLearningVisibilityReader,
+  type CatalogLearningVisibilityContext,
+} from './catalog-learning-visibility.reader';
 import {
   type LatestCatalogPublication,
   TypeOrmEffectiveMinorRevisionRepository,
@@ -28,6 +30,7 @@ import {
 } from '../mappers/catalog-learning-snapshot.persistence-mapper';
 import type {
   CatalogLearningAcquiredRevision,
+  CatalogLearningCourse,
   CatalogLearningLessonMembership,
   CatalogLearningProjection,
   CatalogLearningSelectedRevision,
@@ -74,7 +77,10 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
     input: ResolveCatalogLearningSnapshotInput,
     pageProof?: HasCatalogLearningPagePublicationProof,
   ): Promise<Nullable<CatalogLearningSnapshot>> {
-    const authority = await this.resolveSnapshotAuthority(input, 'FULL', pageProof);
+    const visibility = await new CatalogLearningVisibilityReader(this.entityManager).resolve(
+      input.courseId,
+    );
+    const authority = await this.resolveSnapshotAuthority(input, visibility, 'FULL', pageProof);
     if (authority === null) return null;
     const lessons = await this.lockedLessons(authority.authorizedRevision.id).getMany();
     return CatalogLearningSnapshotPersistenceMapper.toContract(authority, lessons);
@@ -84,7 +90,10 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
     input: ResolveCatalogLearningSnapshotInput,
     pageProof?: HasCatalogLearningPagePublicationProof,
   ): Promise<Nullable<CatalogLearningListSnapshot>> {
-    const authority = await this.resolveSnapshotAuthority(input, 'LIST', pageProof);
+    const visibility = await new CatalogLearningVisibilityReader(this.entityManager).resolveList(
+      input.courseId,
+    );
+    const authority = await this.resolveSnapshotAuthority(input, visibility, 'LIST', pageProof);
     if (authority === null) return null;
     // Retain every lesson row lock in snapshot order even when restriction does not use membership.
     const lessons = await this.lockedLessons(authority.authorizedRevision.id)
@@ -93,15 +102,12 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
     return CatalogLearningSnapshotPersistenceMapper.toListContract(authority, lessons);
   }
 
-  private async resolveSnapshotAuthority(
+  private async resolveSnapshotAuthority<TCourse extends CatalogLearningCourse>(
     input: ResolveCatalogLearningSnapshotInput,
+    visibility: Nullable<CatalogLearningVisibilityContext<TCourse>>,
     projection: CatalogLearningProjection,
     pageProof?: HasCatalogLearningPagePublicationProof,
-  ): Promise<Nullable<CatalogLearningSnapshotAuthority>> {
-    const visibility = await new CatalogLearningVisibilityReader(this.entityManager).resolve(
-      input.courseId,
-      projection,
-    );
+  ): Promise<Nullable<CatalogLearningSnapshotAuthority<TCourse>>> {
     if (visibility === null || visibility.restriction === null) return null;
     const { course } = visibility;
     const staged =
@@ -149,7 +155,7 @@ export class TypeOrmCatalogLearningSnapshotRepository implements CatalogLearning
   }
 
   private async resolveAuthorizedRevision(
-    course: CourseEntity,
+    course: CatalogLearningCourse,
     acquired: CatalogLearningAcquiredRevision,
     hasPageProof: boolean,
     latestPublication: Optional<Nullable<LatestCatalogPublication>>,

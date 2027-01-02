@@ -8,9 +8,9 @@ import type { CatalogLearningAcquiredRevisionKey } from '../../../application/co
 import { EffectiveMinorRevisionPort } from '../../../application/interfaces/catalog-effective-minor.port';
 import type { CatalogRevisionKind } from '../../../domain/catalog.types';
 import { CourseRevisionEntity } from '../entities/course-revision.entity';
-import type { CourseEntity } from '../entities/course.entity';
 import type {
   CatalogLearningAcquiredRevision,
+  CatalogLearningCourse,
   CatalogLearningProjection,
 } from '../read-models/catalog-learning-projection.read-model';
 import type { Nullable, Optional } from '#shared/types/absence.types';
@@ -156,7 +156,7 @@ export class TypeOrmEffectiveMinorRevisionRepository implements EffectiveMinorRe
 
   /** Evaluates current selection using the Course and acquired revision returned under lock. */
   public matchesLockedCurrentSelection(
-    course: CourseEntity,
+    course: CatalogLearningCourse,
     acquired: CatalogLearningAcquiredRevision,
     latestPublication: Nullable<LatestCatalogPublication>,
   ): boolean {

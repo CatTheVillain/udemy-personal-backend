@@ -781,14 +781,12 @@ describe('Learning HTTP contract', () => {
       );
       const observed = courseLocks.flatMap(({ result }) =>
         queryRecords(result).map((row) => {
-          if (
-            typeof row !== 'object' ||
-            row === null ||
-            !('CourseEntity_current_published_revision_id' in row)
-          ) {
-            throw new Error('Expected the locked Course publication pointer.');
+          if (typeof row === 'object' && row !== null) {
+            if ('currentPublishedRevisionId' in row) return row.currentPublishedRevisionId;
+            if ('CourseEntity_current_published_revision_id' in row)
+              return row.CourseEntity_current_published_revision_id;
           }
-          return row.CourseEntity_current_published_revision_id;
+          throw new Error('Expected the locked Course publication pointer.');
         }),
       );
       expect(observed).toEqual([null]);
