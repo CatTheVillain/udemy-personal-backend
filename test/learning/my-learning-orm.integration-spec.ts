@@ -54,9 +54,9 @@ interface PgColumn {
 interface SourceField {
   readonly name: string;
   readonly column: string;
-  readonly tableId: unknown;
-  readonly columnId: unknown;
-  readonly source: string;
+  readonly tableId: number;
+  readonly columnId: number;
+  readonly source: 'pg-catalog';
 }
 
 interface PgRows {
@@ -126,13 +126,27 @@ describe('My Learning Course and visibility ORM reads on PostgreSQL', () => {
     await expect(source.query('SHOW server_version_num')).resolves.toEqual([
       { server_version_num: '180004' },
     ]);
-    columns = await source.query(
-      'SELECT c.oid::int AS "tableId", a.attnum::int AS "columnId", c.relname AS relation, a.attname AS "column" ' +
+    // The fixture supplies a validated SQL identifier. pg_namespace stores its unquoted name.
+    const schemaName = schema.slice(1, -1);
+    columns = await source.query<PgColumn[]>(
+      'SELECT c.oid AS "tableId", a.attnum AS "columnId", c.relname AS relation, a.attname AS "column" ' +
         'FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ' +
         'JOIN pg_attribute a ON a.attrelid = c.oid ' +
         'WHERE n.nspname = $1 AND c.relname = ANY($2::text[]) AND a.attnum > 0 AND NOT a.attisdropped',
-      [schema, [COURSE, STATE]],
+      [schemaName, [COURSE, STATE]],
     );
+    expect(
+      columns
+        .filter(({ relation }) => relation === COURSE)
+        .map(({ column }) => column)
+        .sort(),
+    ).toEqual(FULL_COURSE_FIELDS);
+    expect(
+      columns
+        .filter(({ relation }) => relation === STATE)
+        .map(({ column }) => column)
+        .sort(),
+    ).toEqual(FULL_STATE_FIELDS);
 
     const prepared: FixtureCourse[] = [];
     for (let index = 0; index < 3; index++) {
@@ -714,18 +728,16 @@ function readPgRows(raw: unknown, columns: readonly PgColumn[], relation: string
       if (!isRow(field) || typeof field.name !== 'string')
         throw new Error('Expected a native pg field.');
       const source = columns.find(
-        ({ tableId, columnId }) =>
-          Number(tableId) === field.tableID && Number(columnId) === field.columnID,
+        ({ tableId, columnId }) => tableId === field.tableID && columnId === field.columnID,
       );
-      const column = source?.column ?? readColumnAlias(field.name, relation);
-      if (column === undefined || (source !== undefined && source.relation !== relation))
+      if (source === undefined || source.relation !== relation)
         throw new Error('Unexpected source column on ' + relation + ': ' + field.name);
       return {
         name: field.name,
-        column,
-        tableId: field.tableID,
-        columnId: field.columnID,
-        source: source === undefined ? 'alias' : 'pg-catalog',
+        column: source.column,
+        tableId: source.tableId,
+        columnId: source.columnId,
+        source: 'pg-catalog',
       };
     }),
     rows: raw.rows.map((row: unknown) => {
@@ -733,16 +745,6 @@ function readPgRows(raw: unknown, columns: readonly PgColumn[], relation: string
       return row;
     }),
   };
-}
-
-function readColumnAlias(name: string, relation: string): string | undefined {
-  const alias = relation === COURSE ? 'CourseEntity_' : 'CoursePublicVisibilityStateEntity_';
-  const column = (name.startsWith(alias) ? name.slice(alias.length) : name).replace(
-    /[A-Z]/gu,
-    (letter) => '_' + letter.toLowerCase(),
-  );
-  const allowed = relation === COURSE ? FULL_COURSE_FIELDS : FULL_STATE_FIELDS;
-  return allowed.includes(column) ? column : undefined;
 }
 
 function isRow(value: unknown): value is Row {
