@@ -8,8 +8,10 @@ import { CoursePublicVisibilityEventEntity } from '../entities/course-public-vis
 import { CoursePublicVisibilityStateEntity } from '../entities/course-public-visibility-state.entity';
 import type { Nullable, Optional } from '#shared/types/absence.types';
 import type {
+  CatalogLearningCourse,
   CatalogLearningInitialPublicationMarker,
   CatalogLearningProjection,
+  CatalogLearningVisibilityState,
 } from '../read-models/catalog-learning-projection.read-model';
 
 /** Replays persisted visibility provenance before a Catalog consumer trusts restriction state. */
@@ -40,8 +42,8 @@ interface InitialListingEvidence {
  */
 export async function readTrustedVisibilityEvidence(
   entityManager: EntityManager,
-  course: CourseEntity,
-  state: CoursePublicVisibilityStateEntity,
+  course: CatalogLearningCourse,
+  state: CatalogLearningVisibilityState,
   lockAffectedLessons: boolean,
   projection: CatalogLearningProjection = 'FULL',
 ): Promise<Nullable<TrustedVisibilityEvidence>> {

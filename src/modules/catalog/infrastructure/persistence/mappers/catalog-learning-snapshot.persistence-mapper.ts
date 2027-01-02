@@ -4,25 +4,26 @@ import {
   CatalogLearningSnapshot,
 } from '../../../application/contracts/catalog-learning-snapshot.contracts';
 import { CatalogRevisionKind, CatalogRevisionPersistenceKind } from '../../../domain/catalog.types';
-import { CourseEntity } from '../entities/course.entity';
+import type { CourseEntity } from '../entities/course.entity';
 import { CourseRevisionLessonEntity } from '../entities/course-revision-lesson.entity';
 import type { Nullable } from '#shared/types/absence.types';
 import type {
+  CatalogLearningCourse,
   CatalogLearningLessonMembership,
   CatalogLearningSelectedRevision,
 } from '../read-models/catalog-learning-projection.read-model';
 
-export interface CatalogLearningSnapshotAuthority {
+export interface CatalogLearningSnapshotAuthority<TCourse extends CatalogLearningCourse> {
   readonly acquiredRevisionId: string;
   readonly authorizedRevision: CatalogLearningSelectedRevision;
-  readonly course: CourseEntity;
+  readonly course: TCourse;
   readonly restriction: CatalogLearningRestrictionFact;
 }
 
 /** Maps locked persistence rows to the narrow Catalog-to-Learning read contract. */
 export class CatalogLearningSnapshotPersistenceMapper {
   public static toContract(
-    input: CatalogLearningSnapshotAuthority,
+    input: CatalogLearningSnapshotAuthority<CourseEntity>,
     lessons: readonly CourseRevisionLessonEntity[],
   ): Nullable<CatalogLearningSnapshot> {
     const authorizedContentKind = toRevisionKind(input.authorizedRevision.kind);
@@ -44,7 +45,7 @@ export class CatalogLearningSnapshotPersistenceMapper {
   }
 
   public static toListContract(
-    input: CatalogLearningSnapshotAuthority,
+    input: CatalogLearningSnapshotAuthority<CatalogLearningCourse>,
     lessons: readonly CatalogLearningLessonMembership[],
   ): Nullable<CatalogLearningListSnapshot> {
     if (toRevisionKind(input.authorizedRevision.kind) === null) return null;

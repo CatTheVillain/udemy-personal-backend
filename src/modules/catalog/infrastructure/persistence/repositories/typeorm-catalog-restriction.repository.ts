@@ -12,7 +12,7 @@ export class TypeOrmCatalogRestrictionRepository implements CatalogRestrictionPo
 
   public async resolve(input: ResolveCatalogRestrictionInput): Promise<CatalogRestriction> {
     void input.actorId;
-    const visibility = await new CatalogLearningVisibilityReader(this.entityManager).resolve(
+    const visibility = await new CatalogLearningVisibilityReader(this.entityManager).resolveList(
       input.courseId,
     );
     if (visibility === null || visibility.restriction === null)
